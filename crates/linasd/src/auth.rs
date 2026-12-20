@@ -2689,6 +2689,21 @@ pub async fn init_app(
             "/api/v1/settings/auth-policy",
             get(crate::admin::get_auth_policy).put(crate::admin::update_auth_policy),
         )
+        .route(
+            "/api/v1/account/profile",
+            get(crate::account::get_profile).patch(crate::account::update_profile),
+        )
+        .route(
+            "/api/v1/account/preferences",
+            axum::routing::put(crate::account::update_preferences),
+        )
+        .route(
+            "/api/v1/account/avatar",
+            get(crate::account::get_avatar)
+                .put(crate::account::upload_avatar)
+                .delete(crate::account::delete_avatar)
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024 + 1)),
+        )
         .route("/api/v1/account/password", post(change_password))
         .route("/api/v1/account/sessions", get(list_sessions))
         .route(
