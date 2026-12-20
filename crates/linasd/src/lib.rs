@@ -1,9 +1,11 @@
+pub mod admin;
 pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod groups;
 pub mod policy;
 pub mod request_id;
 pub mod totp;

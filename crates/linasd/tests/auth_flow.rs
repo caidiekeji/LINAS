@@ -526,3 +526,316 @@ async fn mfa_login_replay_recovery_and_password_change() {
     assert_eq!(new_pass.status, StatusCode::OK);
     assert_eq!(new_pass.body["status"], "mfa_required");
 }
+
+fn policy_body() -> Value {
+    json!({
+        "login_failure_threshold": 5,
+        "lock_minutes": 15,
+        "owner_local_unlock": true,
+        "admin_mfa_required": true,
+        "operator_mfa_required": false,
+        "user_mfa_required": false,
+        "passkey_enabled": true,
+        "web_idle_minutes": 30,
+        "desktop_idle_minutes": 10,
+        "session_absolute_hours": 12,
+        "remember_device_days": 30,
+        "max_concurrent_sessions": 32,
+        "api_token_enabled": true,
+        "api_token_max_validity_days": 365,
+        "api_token_allow_never_expire": false
+    })
+}
+
+async fn send_with_headers(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    extra: &[(&str, &str)],
+    body: Option<Value>,
+) -> Resp {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, format!("linas_session={cookie}"));
+    }
+    for (name, value) in extra {
+        builder = builder.header(*name, *value);
+    }
+    let request = if let Some(body) = body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let cookie = headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .and_then(|v| v.strip_prefix("linas_session="))
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    Resp {
+        status,
+        headers,
+        body,
+        cookie,
+    }
+}
+
+#[tokio::test]
+async fn auth_policy_fixed_fields_version_reverify_and_recent_mfa() {
+    let t = boot().await;
+    assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);
+    let first = login(&t, OWNER_PASS, false).await;
+    let cookie = first.cookie.clone().unwrap();
+    let (secret, _codes, step) = enroll_totp(&t, &cookie).await;
+
+    let get = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(get.status, StatusCode::OK, "{}", get.body);
+    assert_eq!(get.body["version"], 1);
+    assert_eq!(get.body["policy"]["login_failure_threshold"], 5);
+    assert_eq!(get.body["policy"]["admin_mfa_required"], true);
+    assert_eq!(get.body["policy"]["owner_local_unlock"], true);
+    assert_eq!(get.headers.get(header::ETAG).unwrap(), "\"1\"");
+
+    let mut fixed = policy_body();
+    fixed["admin_mfa_required"] = json!(false);
+    let denied = send_with_headers(
+        &t.app,
+        Method::PUT,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        &[("if-match", "\"1\"")],
+        Some(fixed),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(denied.body["code"], "LINAS-POLICY-FIXED");
+    let after_denied = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(after_denied.body["version"], 1);
+    assert_eq!(after_denied.body["policy"]["admin_mfa_required"], true);
+    let denied_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'settings.auth_policy.update' AND outcome = 'denied'",
+    )
+    .fetch_one(&t.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(denied_audits, 1);
+
+    let missing_version = send(
+        &t.app,
+        Method::PUT,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        Some(policy_body()),
+    )
+    .await;
+    assert_eq!(missing_version.status, StatusCode::BAD_REQUEST);
+    assert_eq!(missing_version.body["code"], "LINAS-VALID-001");
+
+    let stale = send_with_headers(
+        &t.app,
+        Method::PUT,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        &[("if-match", "99")],
+        Some(policy_body()),
+    )
+    .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(stale.body["code"], "LINAS-VERSION-001");
+    assert_eq!(stale.body["version"], 1);
+    assert_eq!(stale.body["current"]["version"], 1);
+    assert_eq!(
+        stale.body["current"]["policy"]["login_failure_threshold"],
+        5
+    );
+
+    let mut invalid = policy_body();
+    invalid["login_failure_threshold"] = json!(2);
+    let invalid_resp = send_with_headers(
+        &t.app,
+        Method::PUT,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        &[("if-match", "1")],
+        Some(invalid),
+    )
+    .await;
+    assert_eq!(invalid_resp.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        invalid_resp.body["field_errors"][0]["field"],
+        "login_failure_threshold"
+    );
+
+    let mut changed = policy_body();
+    changed["login_failure_threshold"] = json!(7);
+    changed["lock_minutes"] = json!(20);
+    changed["operator_mfa_required"] = json!(true);
+    changed["remember_device_days"] = json!(7);
+    let updated = send_with_headers(
+        &t.app,
+        Method::PUT,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        &[("if-match", "1")],
+        Some(changed),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["version"], 2);
+    assert_eq!(updated.body["policy"]["login_failure_threshold"], 7);
+    assert_eq!(updated.headers.get(header::ETAG).unwrap(), "\"2\"");
+    let stored: String =
+        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'auth.policy'")
+            .fetch_one(&t.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap()["operator_mfa_required"],
+        true
+    );
+
+    let user_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = ?")
+        .bind(OWNER_USER)
+        .fetch_one(&t.state.pool)
+        .await
+        .unwrap();
+    let old = (chrono::Utc::now() - chrono::Duration::minutes(30))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("UPDATE sessions SET mfa_verified_at = ? WHERE user_id = ?")
+        .bind(&old)
+        .bind(&user_id)
+        .execute(&t.state.pool)
+        .await
+        .unwrap();
+    let reverify_required = send_with_headers(
+        &t.app,
+        Method::PUT,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        &[("if-match", "2")],
+        Some(policy_body()),
+    )
+    .await;
+    assert_eq!(reverify_required.status, StatusCode::FORBIDDEN);
+    assert_eq!(reverify_required.body["code"], "LINAS-POLICY-DENIED");
+    assert_eq!(reverify_required.body["reverify_required"], true);
+
+    let neither = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/reverify",
+        Some(&cookie),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(neither.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let wrong_pw = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/reverify",
+        Some(&cookie),
+        Some(json!({"password": "wrong-password-xyz"})),
+    )
+    .await;
+    assert_eq!(wrong_pw.status, StatusCode::FORBIDDEN);
+    assert_eq!(wrong_pw.body["code"], "LINAS-AUTH-001");
+    let reverified = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/reverify",
+        Some(&cookie),
+        Some(json!({"password": OWNER_PASS})),
+    )
+    .await;
+    assert_eq!(reverified.status, StatusCode::OK, "{}", reverified.body);
+    assert_eq!(reverified.body["verified"], true);
+    assert_eq!(reverified.body["method"], "password");
+    let updated3 = send_with_headers(
+        &t.app,
+        Method::PUT,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        &[("if-match", "2")],
+        Some(policy_body()),
+    )
+    .await;
+    assert_eq!(updated3.status, StatusCode::OK, "{}", updated3.body);
+    assert_eq!(updated3.body["version"], 3);
+
+    let old_again = (chrono::Utc::now() - chrono::Duration::minutes(30))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("UPDATE sessions SET mfa_verified_at = ?, failed_mfa_count = 0 WHERE user_id = ?")
+        .bind(&old_again)
+        .bind(&user_id)
+        .execute(&t.state.pool)
+        .await
+        .unwrap();
+    let totp_code = totp::code_at(&secret, step + 1).unwrap();
+    let totp_reverify = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/reverify",
+        Some(&cookie),
+        Some(json!({"code": totp_code})),
+    )
+    .await;
+    assert_eq!(
+        totp_reverify.status,
+        StatusCode::OK,
+        "{}",
+        totp_reverify.body
+    );
+    assert_eq!(totp_reverify.body["method"], "totp");
+    let replay = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/reverify",
+        Some(&cookie),
+        Some(json!({"code": totp_code})),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(replay.body["code"], "LINAS-AUTH-002");
+    let invalid_code = totp::code_at(&secret, step + 10).unwrap();
+    for _ in 0..2 {
+        let failed = send(
+            &t.app,
+            Method::POST,
+            "/api/v1/auth/reverify",
+            Some(&cookie),
+            Some(json!({"code": invalid_code})),
+        )
+        .await;
+        assert_eq!(failed.status, StatusCode::UNAUTHORIZED);
+    }
+    let revoked = send(&t.app, Method::GET, "/api/v1/auth/me", Some(&cookie), None).await;
+    assert_eq!(revoked.status, StatusCode::UNAUTHORIZED);
+}

@@ -167,7 +167,10 @@ fn user_select(where_clause: &str) -> String {
     format!("SELECT {USER_COLUMNS} FROM users WHERE {where_clause}")
 }
 
-async fn load_user_by_id(pool: &SqlitePool, id: &str) -> Result<Option<UserRow>, sqlx::Error> {
+pub(crate) async fn load_user_by_id(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<UserRow>, sqlx::Error> {
     let row = sqlx::query(&user_select("id = ?"))
         .bind(id)
         .fetch_optional(pool)
@@ -237,7 +240,7 @@ fn iso(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn parse_iso(value: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_iso(value: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|dt| dt.with_timezone(&Utc))
@@ -2350,6 +2353,284 @@ pub async fn regenerate_recovery_codes(
     })))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReverifyReq {
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+async fn record_reverify_failure(
+    state: &AppState,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+    trace_id: &str,
+    method: &str,
+    password_error: bool,
+) -> ApiError {
+    let ip = client_ip(headers, &state.config);
+    let ua = user_agent(headers);
+    let _guard = state.audit_lock.lock().await;
+    let mut tx = match state.pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!(error = %e, "begin reverify failure failed");
+            return ApiError::internal(trace_id);
+        }
+    };
+    let attempts: i64 = match sqlx::query_scalar::<_, i64>(
+        "SELECT failed_mfa_count FROM sessions WHERE id = ? AND state = 'active'",
+    )
+    .bind(&ctx.session.id)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(Some(v)) => v + 1,
+        Ok(None) => {
+            return ApiError::unauthorized(trace_id, "会话已失效，请重新登录");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "load reverify failure counter failed");
+            return ApiError::internal(trace_id);
+        }
+    };
+    let locked = attempts >= 3;
+    let current = iso(now());
+    let update_sql = if locked {
+        "UPDATE sessions SET failed_mfa_count = ?, state = 'revoked', revoked_reason = 'reverify_failed_limit', updated_at = ? WHERE id = ? AND state = 'active'"
+    } else {
+        "UPDATE sessions SET failed_mfa_count = ?, updated_at = ? WHERE id = ? AND state = 'active'"
+    };
+    if let Err(e) = sqlx::query(update_sql)
+        .bind(attempts)
+        .bind(&current)
+        .bind(&ctx.session.id)
+        .execute(&mut *tx)
+        .await
+    {
+        tracing::error!(error = %e, "update reverify failure counter failed");
+        return ApiError::internal(trace_id);
+    }
+    if let Err(e) = audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&ip),
+            user_agent: Some(&ua),
+            action: "auth.reverify.failure",
+            resource_type: "session",
+            resource_id: Some(&ctx.session.id),
+            outcome: "failure",
+            reason: Some(if locked {
+                "attempt_limit"
+            } else if password_error {
+                "invalid_password"
+            } else {
+                "invalid_code"
+            }),
+            metadata: json!({"method": method, "attempt": attempts, "revoked": locked}),
+        },
+    )
+    .await
+    {
+        tracing::error!(error = %e, "write reverify failure audit failed");
+        return ApiError::internal(trace_id);
+    }
+    if let Err(e) = tx.commit().await {
+        tracing::error!(error = %e, "commit reverify failure failed");
+        return ApiError::internal(trace_id);
+    }
+    if locked {
+        return ApiError::new(
+            trace_id,
+            StatusCode::UNAUTHORIZED,
+            "LINAS-AUTH-002",
+            "认证失败",
+            "重验失败次数过多，请重新登录",
+        );
+    }
+    if password_error {
+        ApiError::new(
+            trace_id,
+            StatusCode::FORBIDDEN,
+            "LINAS-AUTH-001",
+            "认证失败",
+            format!("当前口令错误，还可尝试 {} 次", 3 - attempts),
+        )
+    } else {
+        ApiError::auth_error(
+            trace_id,
+            "LINAS-AUTH-002",
+            format!("验证码错误或已使用，还可尝试 {} 次", 3 - attempts),
+        )
+    }
+}
+
+async fn complete_reverify(
+    state: &AppState,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+    trace_id: &str,
+    method: &str,
+    totp_step: Option<i64>,
+) -> ApiResult<Json<Value>> {
+    let ip = client_ip(headers, &state.config);
+    let ua = user_agent(headers);
+    let current_dt = now();
+    let current = iso(current_dt);
+    let _guard = state.audit_lock.lock().await;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "begin reverify failed");
+        ApiError::internal(trace_id)
+    })?;
+    if let Some(step) = totp_step {
+        let updated = sqlx::query(
+            "UPDATE users SET totp_last_step = ?, updated_at = ? \
+             WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)",
+        )
+        .bind(step)
+        .bind(&current)
+        .bind(&ctx.user.id)
+        .bind(step)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "update reverify totp step failed");
+            ApiError::internal(trace_id)
+        })?;
+        if updated.rows_affected() == 0 {
+            return Err(ApiError::auth_error(
+                trace_id,
+                "LINAS-AUTH-002",
+                "验证码已使用，请等待下一个新的验证码",
+            ));
+        }
+    }
+    let session_update = sqlx::query(
+        "UPDATE sessions SET mfa_state = 'passed', mfa_verified_at = ?, failed_mfa_count = 0, updated_at = ? \
+         WHERE id = ? AND state = 'active'",
+    )
+    .bind(&current)
+    .bind(&current)
+    .bind(&ctx.session.id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "update reverify session failed");
+        ApiError::internal(trace_id)
+    })?;
+    if session_update.rows_affected() == 0 {
+        return Err(ApiError::unauthorized(trace_id, "会话已失效，请重新登录"));
+    }
+    audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&ip),
+            user_agent: Some(&ua),
+            action: "auth.reverify.success",
+            resource_type: "session",
+            resource_id: Some(&ctx.session.id),
+            outcome: "success",
+            reason: None,
+            metadata: json!({"method": method}),
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "write reverify audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, "commit reverify failed");
+        ApiError::internal(trace_id)
+    })?;
+    let expires_at = iso(current_dt + Duration::minutes(15));
+    Ok(Json(json!({
+        "verified": true,
+        "method": method,
+        "verified_at": current,
+        "valid_until": expires_at
+    })))
+}
+
+pub async fn reverify(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+    payload: Result<Json<ReverifyReq>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    ensure_enrolled(&ctx, trace_id)?;
+    let Json(body) = payload.map_err(|_| {
+        ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
+    })?;
+    let password = body.password.as_deref().filter(|v| !v.is_empty());
+    let code = body
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if password.is_some() == code.is_some() {
+        return Err(ApiError::validation(
+            trace_id,
+            "必须且只能提供 password 或 code 之一",
+            vec![FieldError::new("password", "与 code 必须二选一")],
+        ));
+    }
+    let user = load_user_by_id(&state.pool, &ctx.user.id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "load reverify user failed");
+            ApiError::internal(trace_id)
+        })?
+        .ok_or_else(|| ApiError::unauthorized(trace_id, "账户不存在"))?;
+
+    if let Some(password) = password {
+        let Some(hash) = user.password_hash.as_deref() else {
+            return Err(record_reverify_failure(
+                &state, &ctx, &headers, trace_id, "password", true,
+            )
+            .await);
+        };
+        if !verify_password(password, hash) {
+            return Err(record_reverify_failure(
+                &state, &ctx, &headers, trace_id, "password", true,
+            )
+            .await);
+        }
+        return complete_reverify(&state, &ctx, &headers, trace_id, "password", None).await;
+    }
+
+    let code = code.unwrap_or_default();
+    let Some(sealed) = user.totp_secret_enc.as_deref() else {
+        return Err(record_reverify_failure(&state, &ctx, &headers, trace_id, "totp", false).await);
+    };
+    let secret = state.master_key.open(sealed).map_err(|e| {
+        tracing::error!(error = %e, "decrypt reverify totp secret failed");
+        ApiError::internal(trace_id)
+    })?;
+    let secret = String::from_utf8(secret).map_err(|e| {
+        tracing::error!(error = %e, "decode reverify totp secret failed");
+        ApiError::internal(trace_id)
+    })?;
+    let matched = totp::verify(
+        &secret,
+        code,
+        user.totp_last_step.map(|v| v as u64),
+        now().timestamp() as u64,
+    );
+    let Some(step) = matched else {
+        return Err(record_reverify_failure(&state, &ctx, &headers, trace_id, "totp", false).await);
+    };
+    complete_reverify(&state, &ctx, &headers, trace_id, "totp", Some(step as i64)).await
+}
+
 async fn fallback_not_found(Extension(req_id): Extension<RequestId>) -> ApiError {
     ApiError::not_found(&req_id.0)
 }
@@ -2379,6 +2660,34 @@ pub async fn init_app(
         .route(
             "/api/v1/auth/mfa/recovery-codes/regenerate",
             post(regenerate_recovery_codes),
+        )
+        .route("/api/v1/auth/reverify", post(reverify))
+        .route(
+            "/api/v1/groups",
+            get(crate::groups::list_groups).post(crate::groups::create_group),
+        )
+        .route(
+            "/api/v1/groups/{id}",
+            get(crate::groups::get_group)
+                .patch(crate::groups::update_group)
+                .delete(crate::groups::delete_group),
+        )
+        .route(
+            "/api/v1/groups/{id}/role",
+            axum::routing::put(crate::groups::bind_group_role)
+                .delete(crate::groups::unbind_group_role),
+        )
+        .route(
+            "/api/v1/groups/{id}/members",
+            post(crate::groups::add_group_member),
+        )
+        .route(
+            "/api/v1/groups/{id}/members/{user_id}",
+            axum::routing::delete(crate::groups::remove_group_member),
+        )
+        .route(
+            "/api/v1/settings/auth-policy",
+            get(crate::admin::get_auth_policy).put(crate::admin::update_auth_policy),
         )
         .route("/api/v1/account/password", post(change_password))
         .route("/api/v1/account/sessions", get(list_sessions))
