@@ -1,0 +1,60 @@
+use std::{fs, net::SocketAddr, path::PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub addr: SocketAddr,
+    pub data_dir: PathBuf,
+    pub cookie_secure: bool,
+    pub trust_proxy: bool,
+    pub hostname: String,
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        let addr = std::env::var("LINASD_ADDR")
+            .unwrap_or_else(|_| "127.0.0.1:8443".into())
+            .parse()
+            .expect("LINASD_ADDR must be a socket address");
+        let data_dir = std::env::var("LINAS_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("./data"));
+        let cookie_secure = std::env::var("LINAS_COOKIE_SECURE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let trust_proxy = std::env::var("LINAS_TRUST_PROXY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let hostname = std::env::var("LINAS_HOSTNAME").unwrap_or_else(|_| {
+            fs::read_to_string("/etc/hostname")
+                .map(|s| s.trim().to_string())
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "linas".into())
+        });
+        Self {
+            addr,
+            data_dir,
+            cookie_secure,
+            trust_proxy,
+            hostname,
+        }
+    }
+
+    pub fn for_test(data_dir: PathBuf) -> Self {
+        Self {
+            addr: "127.0.0.1:0".parse().expect("valid test address"),
+            data_dir,
+            cookie_secure: false,
+            trust_proxy: false,
+            hostname: "linas-test".into(),
+        }
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("linas.db")
+    }
+
+    pub fn master_key_path(&self) -> PathBuf {
+        self.data_dir.join("keys").join("master.key")
+    }
+}
