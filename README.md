@@ -61,6 +61,11 @@ LINAS_DATA_DIR=./data LINAS_COOKIE_SECURE=0 cargo run -p linasd
 curl http://127.0.0.1:8443/api/v1/health
 ```
 
-已实现的 P0 接口均位于 `/api/v1`：初始化 Owner（`/setup/status`、`/setup/owner`）、口令登录与 MFA（`/auth/login`、`/auth/mfa/verify`、`/auth/mfa/recovery`）、TOTP 绑定与恢复码（`/auth/mfa/totp/setup|enable`、`/auth/mfa/recovery-codes/regenerate`）、会话管理（`/auth/me`、`/auth/logout`、`/account/sessions*`）、修改口令（`/account/password`）。
+已实现的 P0 接口均位于 `/api/v1`：
+- 初始化与认证：`/setup/status`、`/setup/owner`、`/auth/login`、`/auth/mfa/verify`、`/auth/mfa/recovery`、`/auth/logout`、`/auth/me`、`/auth/reverify`。
+- TOTP 与恢复码：`/auth/mfa/totp/setup`、`/auth/mfa/totp/enable`、`/auth/mfa/recovery-codes/regenerate`。
+- 个人账户（F-80/F-81）：`/account/profile`、`/account/preferences`、`/account/avatar`、`/account/password`、`/account/sessions*`。
+- 认证策略（A-33）：`GET/PUT /settings/auth-policy`（`If-Match` 乐观锁、固定项保护、15 分钟 MFA 重验）。
+- 用户组与角色（A-31）：`GET/POST /groups`、`GET/PATCH/DELETE /groups/{id}`、`PUT/DELETE /groups/{id}/role`、`POST/DELETE /groups/{id}/members*`。
 
 环境变量：`LINASD_ADDR`（监听地址，默认 `127.0.0.1:8443`）、`LINAS_DATA_DIR`（默认 `./data`）、`LINAS_COOKIE_SECURE`（默认 `true`，本地 HTTP 调试可设 `0`）、`LINAS_TRUST_PROXY`（默认 `false`）、`LINAS_HOSTNAME`（默认读 `/etc/hostname`）。
