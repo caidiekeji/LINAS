@@ -205,9 +205,14 @@ async fn timezone_apply_time_query_and_dependency_failure() {
     let priv_root_path = priv_root.path().to_path_buf();
     let _priv_connection = serve(
         PrivConfig {
+            chrony_conf_dir: priv_root_path.join("etc/chrony/conf.d"),
             root: priv_root_path.clone(),
             zoneinfo_dir: PathBuf::from("/usr/share/zoneinfo"),
             allowed_uid: unsafe { libc::getuid() },
+            chronyc_path: PathBuf::from("/usr/bin/chronyc"),
+            systemctl_path: PathBuf::from("/usr/bin/systemctl"),
+            date_path: PathBuf::from("/usr/bin/date"),
+            hwclock_path: PathBuf::from("/usr/sbin/hwclock"),
         },
         Some(&bus.address),
     )

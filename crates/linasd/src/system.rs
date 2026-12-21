@@ -6,8 +6,8 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, SecondsFormat, Utc};
-use serde::Deserialize;
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -17,6 +17,7 @@ use crate::{
     AppState, audit,
     audit::AuditEntry,
     auth::{AuthContext, Role, ensure_enrolled},
+    crypto::verify_password,
     error::{ApiError, ApiResult, FieldError},
     request_id::RequestId,
 };
@@ -24,6 +25,10 @@ use crate::{
 const LOCALE_KEY: &str = "system.locale";
 const DEVICE_NAME_KEY: &str = "system.device_name";
 const TIMEZONE_KEY: &str = "system.timezone";
+const NTP_KEY: &str = "system.ntp";
+const NTP_RUNTIME_KEY: &str = "system.ntp.runtime";
+const NTP_UNSYNCED_RULE_ID: &str = "019a0000-0000-7000-8000-000000000020";
+const NTP_ALERT_RESOURCE_ID: &str = "ntp";
 const INSTALLATION_UUID_KEY: &str = "system.installation_id";
 
 fn iso(dt: DateTime<Utc>) -> String {
@@ -564,6 +569,884 @@ async fn priv_set_timezone(state: &AppState, timezone: &str, trace_id: &str) -> 
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NtpConfig {
+    enabled: bool,
+    servers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct NtpRuntime {
+    last_attempt_at: Option<String>,
+    last_sync_at: Option<String>,
+    last_sync_offset_seconds: Option<f64>,
+    last_result: Option<String>,
+    last_error: Option<String>,
+}
+
+fn valid_ntp_hostname(value: &str) -> bool {
+    if value.is_empty() || value.len() > 253 || !value.contains('.') {
+        return false;
+    }
+    if value.bytes().any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'.')) {
+        return false;
+    }
+    let labels: Vec<&str> = value.split('.').collect();
+    if labels.iter().any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+    }) {
+        return false;
+    }
+    labels.last().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+fn validate_ntp_servers(servers: &[String]) -> Result<(), &'static str> {
+    if servers.is_empty() || servers.len() > 4 {
+        return Err("NTP 服务器数量必须为 1–4 个");
+    }
+    let mut all_loopback = true;
+    for server in servers {
+        let ip = server.parse::<std::net::IpAddr>().ok();
+        if ip.is_none() && !valid_ntp_hostname(server) {
+            return Err("每项必须是合法域名或纯 IP 地址，不接受协议前缀、端口或空白");
+        }
+        if let Some(ip) = ip {
+            if !ip.is_loopback() {
+                all_loopback = false;
+            }
+        } else if !matches!(
+            server.to_ascii_lowercase().as_str(),
+            "localhost" | "localhost.localdomain"
+        ) {
+            all_loopback = false;
+        }
+    }
+    if all_loopback {
+        return Err("NTP 服务器不能全部为本机地址");
+    }
+    Ok(())
+}
+
+fn parse_ntp_config(raw: &str, trace_id: &str) -> ApiResult<NtpConfig> {
+    serde_json::from_str::<NtpConfig>(raw).map_err(|e| {
+        tracing::error!(error = %e, "decode system.ntp setting failed");
+        ApiError::internal(trace_id)
+    })
+}
+
+fn parse_ntp_runtime(raw: &str, trace_id: &str) -> ApiResult<NtpRuntime> {
+    serde_json::from_str::<NtpRuntime>(raw).map_err(|e| {
+        tracing::error!(error = %e, "decode system.ntp.runtime setting failed");
+        ApiError::internal(trace_id)
+    })
+}
+
+fn parse_chrony_ref_time(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    NaiveDateTime::parse_from_str(raw, "%a %b %e %H:%M:%S %Y")
+        .or_else(|_| NaiveDateTime::parse_from_str(raw, "%a %b %d %H:%M:%S %Y"))
+        .ok()
+        .map(|dt| iso(dt.and_utc()))
+}
+
+async fn priv_get_ntp_snapshot(state: &AppState, trace_id: &str) -> Value {
+    let address = state.config.priv_bus_address.clone();
+    let call = async move {
+        let builder = match address.as_deref() {
+            Some(address) => zbus::connection::Builder::address(address)?,
+            None => zbus::connection::Builder::system()?,
+        };
+        let connection = builder.build().await?;
+        let reply = connection
+            .call_method(
+                Some("org.linas.Priv1"),
+                "/org/linas/Priv1",
+                Some("org.linas.Priv1"),
+                "GetNtpStatus",
+                &(),
+            )
+            .await?;
+        let raw: String = reply.body().deserialize()?;
+        Ok::<String, zbus::Error>(raw)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(8), call).await;
+    let parsed = match result {
+        Ok(Ok(raw)) => serde_json::from_str::<Value>(&raw).ok(),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, trace_id, "query linasd-priv NTP status failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(trace_id, "query linasd-priv NTP status timed out");
+            None
+        }
+    };
+    parsed.unwrap_or_else(|| {
+        json!({
+            "tracking_ok": false,
+            "leap_status": null,
+            "offset_seconds": null,
+            "ref_time": null,
+            "sources_total": 0,
+            "sources_reachable": 0,
+            "error": "linasd-priv 不可用或响应超时"
+        })
+    })
+}
+
+fn ntp_view(
+    config: &NtpConfig,
+    row: &SettingRow,
+    runtime: &NtpRuntime,
+    snapshot: &Value,
+) -> Value {
+    let tracking_ok = snapshot["tracking_ok"].as_bool().unwrap_or(false);
+    let leap_status = snapshot["leap_status"].as_str();
+    let reachable = snapshot["sources_reachable"].as_i64().unwrap_or(0);
+    let now = Utc::now();
+    let config_age = DateTime::parse_from_rfc3339(&row.updated_at)
+        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
+        .unwrap_or(i64::MAX);
+    let failed_recently = runtime.last_result.as_deref() == Some("failed")
+        && runtime
+            .last_attempt_at
+            .as_deref()
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .is_some_and(|dt| (now - dt.with_timezone(&Utc)).num_seconds().abs() <= 30);
+    let status = if !config.enabled {
+        "unsynchronized"
+    } else if tracking_ok && leap_status == Some("Normal") {
+        "synchronized"
+    } else if !tracking_ok {
+        "error"
+    } else if reachable > 0 {
+        "syncing"
+    } else if failed_recently {
+        "error"
+    } else if config_age <= 30 {
+        "syncing"
+    } else {
+        "error"
+    };
+    let last_sync_at = runtime
+        .last_sync_at
+        .clone()
+        .or_else(|| snapshot["ref_time"].as_str().and_then(parse_chrony_ref_time));
+    let last_error = if status == "error" {
+        runtime
+            .last_error
+            .clone()
+            .or_else(|| snapshot["error"].as_str().map(str::to_string))
+            .or_else(|| Some("NTP 服务器全部不可达或时钟尚未同步".to_string()))
+    } else {
+        None
+    };
+    json!({
+        "enabled": config.enabled,
+        "servers": config.servers,
+        "status": status,
+        "offset_seconds": snapshot["offset_seconds"],
+        "last_sync_at": last_sync_at,
+        "last_sync_offset_seconds": runtime.last_sync_offset_seconds,
+        "last_attempt_at": runtime.last_attempt_at,
+        "last_result": runtime.last_result,
+        "last_error": last_error,
+        "sources_total": snapshot["sources_total"],
+        "sources_reachable": snapshot["sources_reachable"],
+        "version": row.version,
+        "updated_at": row.updated_at,
+        "updated_by": row.updated_by
+    })
+}
+
+async fn evaluate_ntp_alert(state: &AppState, view: &Value, trace_id: &str) {
+    let status = view["status"].as_str().unwrap_or("error");
+    let now = iso(Utc::now());
+    if status == "error" {
+        let servers = view["servers"].clone();
+        let last_error = view["last_error"].clone();
+        let summary = "NTP 时间同步异常";
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO alerts \
+             (id, rule_id, severity, state, resource_type, resource_id, summary, details, occurrence_count, \
+              first_seen_at, last_seen_at, created_at, updated_at) \
+             VALUES (?, ?, 'warning', 'active', 'system', ?, ?, ?, 1, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(NTP_UNSYNCED_RULE_ID)
+        .bind(NTP_ALERT_RESOURCE_ID)
+        .bind(summary)
+        .bind(json!({"last_error": last_error, "servers": servers}).to_string())
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, trace_id, code = "NTP_UNSYNCED", "record NTP unsynced alert failed");
+        } else {
+            tracing::warn!(trace_id, code = "NTP_UNSYNCED", "NTP 未同步，已触发 warning 告警");
+        }
+    } else if let Err(error) = sqlx::query(
+        "UPDATE alerts SET state = 'resolved', resolved_at = ?, updated_at = ? \
+         WHERE rule_id = ? AND resource_type = 'system' AND resource_id = ? AND state IN ('active', 'acknowledged')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .bind(NTP_UNSYNCED_RULE_ID)
+    .bind(NTP_ALERT_RESOURCE_ID)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!(%error, trace_id, "resolve NTP unsynced alert failed");
+    }
+}
+
+async fn load_ntp_state(
+    state: &AppState,
+    trace_id: &str,
+) -> ApiResult<(NtpConfig, SettingRow, NtpRuntime)> {
+    let config_row = load_setting(state, NTP_KEY, trace_id).await?;
+    let config = parse_ntp_config(&config_row.value, trace_id)?;
+    let runtime_row = load_setting(state, NTP_RUNTIME_KEY, trace_id).await?;
+    let runtime = parse_ntp_runtime(&runtime_row.value, trace_id)?;
+    Ok((config, config_row, runtime))
+}
+
+pub async fn get_ntp(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    ctx: AuthContext,
+) -> ApiResult<Response> {
+    let trace_id = &req_id.0;
+    require_read(&ctx, trace_id)?;
+    let (config, row, runtime) = load_ntp_state(&state, trace_id).await?;
+    let snapshot = priv_get_ntp_snapshot(&state, trace_id).await;
+    let view = ntp_view(&config, &row, &runtime, &snapshot);
+    evaluate_ntp_alert(&state, &view, trace_id).await;
+    Ok(with_etag(StatusCode::OK, &view, row.version))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtpConfigReq {
+    pub enabled: bool,
+    pub servers: Vec<String>,
+}
+
+async fn priv_set_ntp(
+    state: &AppState,
+    enabled: bool,
+    servers: &[String],
+    trace_id: &str,
+) -> ApiResult<()> {
+    let address = state.config.priv_bus_address.clone();
+    let servers = servers.to_vec();
+    let call = async move {
+        let builder = match address.as_deref() {
+            Some(address) => zbus::connection::Builder::address(address)?,
+            None => zbus::connection::Builder::system()?,
+        };
+        let connection = builder.build().await?;
+        let reply = connection
+            .call_method(
+                Some("org.linas.Priv1"),
+                "/org/linas/Priv1",
+                Some("org.linas.Priv1"),
+                "SetNtp",
+                &(enabled, servers),
+            )
+            .await?;
+        let _: () = reply.body().deserialize()?;
+        Ok::<(), zbus::Error>(())
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(15), call).await;
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            tracing::error!(%error, trace_id, "call linasd-priv SetNtp failed");
+            Err(ntp_dependency_error(trace_id, "特权代理 linasd-priv 配置 NTP 失败，系统时间配置未修改"))
+        }
+        Err(_) => {
+            tracing::error!(trace_id, "call linasd-priv SetNtp timed out");
+            Err(ntp_dependency_error(trace_id, "特权代理 linasd-priv 响应超时，系统时间配置未修改"))
+        }
+    }
+}
+
+fn ntp_dependency_error(trace_id: &str, detail: &str) -> ApiError {
+    ApiError::new(
+        trace_id,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "LINAS-DEPENDENCY",
+        "外部依赖不可用",
+        detail,
+    )
+    .with_extra("dependency", "chrony")
+    .retryable()
+}
+
+pub async fn put_ntp(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+    payload: Result<Json<NtpConfigReq>, JsonRejection>,
+) -> ApiResult<Response> {
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    let Json(body) = payload.map_err(|_| {
+        ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
+    })?;
+    if let Err(reason) = validate_ntp_servers(&body.servers) {
+        return Err(ApiError::field(trace_id, "servers", reason));
+    }
+    let expected_version = parse_if_match(&headers, trace_id)?;
+    let _guard = state.audit_lock.lock().await;
+    let old_row = load_setting(&state, NTP_KEY, trace_id).await?;
+    let old_config = parse_ntp_config(&old_row.value, trace_id)?;
+    if old_row.version != expected_version {
+        return Err(ApiError::new(
+            trace_id,
+            StatusCode::CONFLICT,
+            "LINAS-VERSION-001",
+            "版本冲突",
+            "NTP 配置已被其他操作修改，请刷新后重试",
+        )
+        .with_extra("version", old_row.version)
+        .with_extra("current", json!({
+            "enabled": old_config.enabled,
+            "servers": old_config.servers,
+            "version": old_row.version,
+            "updated_at": old_row.updated_at,
+            "updated_by": old_row.updated_by
+        })));
+    }
+    priv_set_ntp(&state, body.enabled, &body.servers, trace_id).await?;
+    let current_dt = Utc::now();
+    let current = iso(current_dt);
+    let new_config = NtpConfig {
+        enabled: body.enabled,
+        servers: body.servers,
+    };
+    let new_json = serde_json::to_string(&new_config).map_err(|e| {
+        tracing::error!(error = %e, "encode ntp setting failed");
+        ApiError::internal(trace_id)
+    })?;
+    let runtime_row = load_setting(&state, NTP_RUNTIME_KEY, trace_id).await?;
+    let mut runtime = parse_ntp_runtime(&runtime_row.value, trace_id)?;
+    if body.enabled {
+        runtime.last_attempt_at = Some(current.clone());
+        runtime.last_result = Some("pending".into());
+        runtime.last_error = None;
+    } else {
+        runtime.last_result = Some("disabled".into());
+        runtime.last_error = None;
+    }
+    let runtime_json = serde_json::to_string(&runtime).map_err(|e| {
+        tracing::error!(error = %e, "encode ntp runtime failed");
+        ApiError::internal(trace_id)
+    })?;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "begin ntp update failed");
+        ApiError::internal(trace_id)
+    })?;
+    let updated = sqlx::query(
+        "UPDATE system_settings SET value = ?, updated_by = ?, updated_at = ?, version = version + 1 \
+         WHERE key = ? AND version = ?",
+    )
+    .bind(&new_json)
+    .bind(&ctx.user.id)
+    .bind(&current)
+    .bind(NTP_KEY)
+    .bind(expected_version)
+    .execute(&mut *tx)
+    .await;
+    let updated = match updated {
+        Ok(result) if result.rows_affected() == 1 => result,
+        Ok(_) => {
+            drop(tx);
+            let _ = priv_set_ntp(&state, old_config.enabled, &old_config.servers, trace_id).await;
+            return Err(ApiError::internal(trace_id));
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "update ntp setting failed");
+            drop(tx);
+            let _ = priv_set_ntp(&state, old_config.enabled, &old_config.servers, trace_id).await;
+            return Err(ApiError::internal(trace_id));
+        }
+    };
+    let _ = updated;
+    let runtime_updated = sqlx::query(
+        "UPDATE system_settings SET value = ?, updated_at = ?, version = version + 1 WHERE key = ?",
+    )
+    .bind(&runtime_json)
+    .bind(&current)
+    .bind(NTP_RUNTIME_KEY)
+    .execute(&mut *tx)
+    .await;
+    if let Err(e) = runtime_updated {
+        tracing::error!(error = %e, "update ntp runtime failed");
+        drop(tx);
+        let _ = priv_set_ntp(&state, old_config.enabled, &old_config.servers, trace_id).await;
+        return Err(ApiError::internal(trace_id));
+    }
+    let audit_result = audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&client_ip(&headers, &state)),
+            user_agent: Some(&user_agent(&headers)),
+            action: "system.ntp.updated",
+            resource_type: "system_setting",
+            resource_id: Some(NTP_KEY),
+            outcome: "success",
+            reason: None,
+            metadata: json!({
+                "from": {"enabled": old_config.enabled, "servers": old_config.servers},
+                "to": {"enabled": new_config.enabled, "servers": new_config.servers}
+            }),
+        },
+    )
+    .await;
+    if let Err(e) = audit_result {
+        tracing::error!(error = %e, "write ntp audit failed");
+        drop(tx);
+        let _ = priv_set_ntp(&state, old_config.enabled, &old_config.servers, trace_id).await;
+        return Err(ApiError::internal(trace_id));
+    }
+    if let Err(e) = tx.commit().await {
+        tracing::error!(error = %e, "commit ntp update failed");
+        let _ = priv_set_ntp(&state, old_config.enabled, &old_config.servers, trace_id).await;
+        return Err(ApiError::internal(trace_id));
+    }
+    let new_row = SettingRow {
+        value: new_json,
+        version: expected_version + 1,
+        updated_at: current.clone(),
+        updated_by: Some(ctx.user.id.clone()),
+    };
+    let snapshot = priv_get_ntp_snapshot(&state, trace_id).await;
+    let view = ntp_view(&new_config, &new_row, &runtime, &snapshot);
+    evaluate_ntp_alert(&state, &view, trace_id).await;
+    Ok(with_etag(StatusCode::OK, &view, new_row.version))
+}
+
+pub async fn sync_ntp_now(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+) -> ApiResult<Response> {
+    let trace_id = &req_id.0;
+    require_read(&ctx, trace_id)?;
+    let _guard = state.audit_lock.lock().await;
+    let (config, _config_row, runtime) = load_ntp_state(&state, trace_id).await?;
+    if !config.enabled {
+        return Err(ApiError::new(
+            trace_id,
+            StatusCode::CONFLICT,
+            "LINAS-STATE-001",
+            "当前状态不允许",
+            "NTP 未启用，无法立即同步",
+        ));
+    }
+    let now = Utc::now();
+    if let Some(raw) = runtime.last_attempt_at.as_deref()
+        && let Ok(previous) = DateTime::parse_from_rfc3339(raw)
+    {
+        let elapsed = (now - previous.with_timezone(&Utc)).num_seconds();
+        if elapsed < 5 {
+            let wait = 5 - elapsed;
+            return Err(ApiError::new(
+                trace_id,
+                StatusCode::CONFLICT,
+                "LINAS-BUSY",
+                "对象忙",
+                "距上次同步不足 5 秒，请稍后重试",
+            )
+            .with_extra("retry_after_seconds", wait));
+        }
+    }
+    let address = state.config.priv_bus_address.clone();
+    let call = async move {
+        let builder = match address.as_deref() {
+            Some(address) => zbus::connection::Builder::address(address)?,
+            None => zbus::connection::Builder::system()?,
+        };
+        let connection = builder.build().await?;
+        let reply = connection
+            .call_method(
+                Some("org.linas.Priv1"),
+                "/org/linas/Priv1",
+                Some("org.linas.Priv1"),
+                "SyncNtp",
+                &(),
+            )
+            .await?;
+        let raw: String = reply.body().deserialize()?;
+        Ok::<String, zbus::Error>(raw)
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(15), call).await;
+    let (ok, offset, message) = match outcome {
+        Ok(Ok(raw)) => match serde_json::from_str::<Value>(&raw) {
+            Ok(value) => (
+                value["ok"].as_bool().unwrap_or(false),
+                value["offset_seconds"].as_f64(),
+                value["message"].as_str().unwrap_or("").to_string(),
+            ),
+            Err(error) => {
+                tracing::error!(%error, trace_id, "decode linasd-priv SyncNtp response failed");
+                (false, None, "特权代理返回结果无法解析".to_string())
+            }
+        },
+        Ok(Err(error)) => {
+            tracing::error!(%error, trace_id, "call linasd-priv SyncNtp failed");
+            (false, None, "特权代理 linasd-priv 调用失败".to_string())
+        }
+        Err(_) => {
+            tracing::error!(trace_id, "call linasd-priv SyncNtp timed out");
+            (false, None, "特权代理 linasd-priv 响应超时".to_string())
+        }
+    };
+    let current = iso(now);
+    let mut updated_runtime = runtime;
+    updated_runtime.last_attempt_at = Some(current.clone());
+    if ok {
+        updated_runtime.last_sync_at = Some(current.clone());
+        updated_runtime.last_sync_offset_seconds = offset;
+        updated_runtime.last_result = Some("success".into());
+        updated_runtime.last_error = None;
+    } else {
+        updated_runtime.last_result = Some("failed".into());
+        updated_runtime.last_error = Some(if message.is_empty() {
+            "NTP 同步失败".into()
+        } else {
+            message.clone()
+        });
+    }
+    let runtime_json = serde_json::to_string(&updated_runtime).map_err(|e| {
+        tracing::error!(error = %e, "encode ntp runtime failed");
+        ApiError::internal(trace_id)
+    })?;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "begin ntp sync update failed");
+        ApiError::internal(trace_id)
+    })?;
+    sqlx::query("UPDATE system_settings SET value = ?, updated_at = ?, version = version + 1 WHERE key = ?")
+        .bind(&runtime_json)
+        .bind(&current)
+        .bind(NTP_RUNTIME_KEY)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "update ntp runtime failed");
+            ApiError::internal(trace_id)
+        })?;
+    audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&client_ip(&headers, &state)),
+            user_agent: Some(&user_agent(&headers)),
+            action: "system.ntp.synced",
+            resource_type: "system_setting",
+            resource_id: Some(NTP_KEY),
+            outcome: if ok { "success" } else { "failure" },
+            reason: if ok { None } else { Some("sync_failed") },
+            metadata: json!({
+                "offset_seconds": offset,
+                "result": if ok { "success" } else { "failed" },
+                "message": if message.is_empty() { None } else { Some(&message) }
+            }),
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "write ntp sync audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, "commit ntp sync update failed");
+        ApiError::internal(trace_id)
+    })?;
+    if !ok {
+        let reason = if message.is_empty() { "NTP 同步失败".to_string() } else { message };
+        return Err(ApiError::new(
+            trace_id,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LINAS-DEPENDENCY",
+            "外部依赖不可用",
+            format!("NTP 同步失败：{reason}"),
+        )
+        .with_extra("dependency", "ntp")
+        .with_extra("result", "failed")
+        .retryable());
+    }
+    Ok(Json(json!({
+        "result": "success",
+        "offset_seconds": offset,
+        "synced_at": current,
+        "status": "synchronized"
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSystemTimeReq {
+    pub utc_time: String,
+    pub current_password: String,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+async fn record_manual_time_failure(
+    state: &AppState,
+    ctx: &AuthContext,
+    source_ip: &str,
+    user_agent: &str,
+    trace_id: &str,
+    requested: DateTime<Utc>,
+    delta_seconds: i64,
+    reason: &str,
+) -> ApiResult<()> {
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, trace_id, "begin manual time failure audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(source_ip),
+            user_agent: Some(user_agent),
+            action: "system.time.manual_set",
+            resource_type: "system_setting",
+            resource_id: Some("system.clock"),
+            outcome: "failure",
+            reason: Some(reason),
+            metadata: json!({
+                "severity": "critical",
+                "requested_utc_time": iso(requested),
+                "delta_seconds": delta_seconds
+            }),
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, trace_id, "write manual time failure audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, trace_id, "commit manual time failure audit failed");
+        ApiError::internal(trace_id)
+    })
+}
+
+pub async fn set_system_time(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+    payload: Result<Json<SetSystemTimeReq>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    let Json(body) = payload.map_err(|_| {
+        ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
+    })?;
+    let parsed = DateTime::parse_from_rfc3339(body.utc_time.trim()).map_err(|_| {
+        ApiError::field(trace_id, "utc_time", "必须是带时区的 RFC 3339 时间")
+    })?;
+    let requested = parsed.with_timezone(&Utc);
+    let year = chrono::Datelike::year(&requested);
+    if !(2000..=2100).contains(&year) {
+        return Err(ApiError::field(trace_id, "utc_time", "年份必须在 2000–2100 之间"));
+    }
+    let previous = Utc::now();
+    let delta_seconds = requested.timestamp() - previous.timestamp();
+    if delta_seconds.abs() > 300 && !body.confirm {
+        return Err(ApiError::field(
+            trace_id,
+            "confirm",
+            "新时间与当前时间相差超过 5 分钟，需要二次确认",
+        ));
+    }
+    let source_ip = client_ip(&headers, &state);
+    let user_agent = user_agent(&headers);
+    let _guard = state.audit_lock.lock().await;
+    let (ntp_config, _config_row, _runtime) = load_ntp_state(&state, trace_id).await?;
+    if ntp_config.enabled {
+        return Err(ApiError::new(
+            trace_id,
+            StatusCode::CONFLICT,
+            "LINAS-STATE-001",
+            "当前状态不允许",
+            "NTP 已启用，请先关闭 NTP 再手动设置时间",
+        ));
+    }
+    let hash = ctx.user.password_hash.as_deref().unwrap_or("");
+    if hash.is_empty() || !verify_password(&body.current_password, hash) {
+        let mut tx = state.pool.begin().await.map_err(|e| {
+            tracing::error!(error = %e, trace_id, "begin manual time denied audit failed");
+            ApiError::internal(trace_id)
+        })?;
+        audit::append_tx(
+            &mut tx,
+            AuditEntry {
+                actor_type: "user",
+                actor_id: Some(&ctx.user.id),
+                source_ip: Some(&source_ip),
+                user_agent: Some(&user_agent),
+                action: "system.time.manual_set",
+                resource_type: "system_setting",
+                resource_id: Some("system.clock"),
+                outcome: "denied",
+                reason: Some("bad_password"),
+                metadata: json!({"requested_utc_time": iso(requested)}),
+            },
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, trace_id, "write manual time denied audit failed");
+            ApiError::internal(trace_id)
+        })?;
+        tx.commit().await.map_err(|e| {
+            tracing::error!(error = %e, trace_id, "commit manual time denied audit failed");
+            ApiError::internal(trace_id)
+        })?;
+        return Err(ApiError::forbidden(
+            trace_id,
+            "LINAS-AUTH-001",
+            "当前口令不正确",
+        ));
+    }
+    let address = state.config.priv_bus_address.clone();
+    let unix_millis = requested.timestamp_millis();
+    let call = async move {
+        let builder = match address.as_deref() {
+            Some(address) => zbus::connection::Builder::address(address)?,
+            None => zbus::connection::Builder::system()?,
+        };
+        let connection = builder.build().await?;
+        let reply = connection
+            .call_method(
+                Some("org.linas.Priv1"),
+                "/org/linas/Priv1",
+                Some("org.linas.Priv1"),
+                "SetSystemTime",
+                &(unix_millis,),
+            )
+            .await?;
+        let warning: String = reply.body().deserialize()?;
+        Ok::<String, zbus::Error>(warning)
+    };
+    let warning = match tokio::time::timeout(Duration::from_secs(15), call).await {
+        Ok(Ok(warning)) => warning,
+        Ok(Err(error)) => {
+            tracing::error!(%error, trace_id, "call linasd-priv SetSystemTime failed");
+            record_manual_time_failure(
+                &state,
+                &ctx,
+                &source_ip,
+                &user_agent,
+                trace_id,
+                requested,
+                delta_seconds,
+                "privileged_agent_failed",
+            )
+            .await?;
+            return Err(ntp_dependency_error(
+                trace_id,
+                "特权代理 linasd-priv 设置系统时间失败，系统时钟未修改",
+            ));
+        }
+        Err(_) => {
+            tracing::error!(trace_id, "call linasd-priv SetSystemTime timed out");
+            record_manual_time_failure(
+                &state,
+                &ctx,
+                &source_ip,
+                &user_agent,
+                trace_id,
+                requested,
+                delta_seconds,
+                "privileged_agent_timeout",
+            )
+            .await?;
+            return Err(ntp_dependency_error(
+                trace_id,
+                "特权代理 linasd-priv 响应超时，系统时钟未修改",
+            ));
+        }
+    };
+    let rtc_updated = warning.is_empty();
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, trace_id, "begin manual time audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&source_ip),
+            user_agent: Some(&user_agent),
+            action: "system.time.manual_set",
+            resource_type: "system_setting",
+            resource_id: Some("system.clock"),
+            outcome: "success",
+            reason: None,
+            metadata: json!({
+                "severity": "critical",
+                "previous_utc_time": iso(previous),
+                "new_utc_time": iso(requested),
+                "delta_seconds": delta_seconds,
+                "rtc_updated": rtc_updated,
+                "warning": if warning.is_empty() { None } else { Some(&warning) }
+            }),
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, trace_id, "write manual time audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, trace_id, "commit manual time audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    let resolve_now = iso(Utc::now());
+    if let Err(error) = sqlx::query(
+        "UPDATE alerts SET state = 'resolved', resolved_at = ?, updated_at = ? \
+         WHERE rule_id = ? AND resource_type = 'system' AND resource_id = ? AND state IN ('active', 'acknowledged')",
+    )
+    .bind(&resolve_now)
+    .bind(&resolve_now)
+    .bind(NTP_UNSYNCED_RULE_ID)
+    .bind(NTP_ALERT_RESOURCE_ID)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!(%error, trace_id, "resolve NTP unsynced alert after manual time failed");
+    }
+    Ok(Json(json!({
+        "utc_time": iso(requested),
+        "unix_timestamp": requested.timestamp(),
+        "delta_seconds": delta_seconds,
+        "rtc_updated": rtc_updated,
+        "warnings": if warning.is_empty() { Vec::<String>::new() } else { vec![warning] }
+    })))
+}
+
 static TZ_LOCK: Mutex<()> = Mutex::new(());
 
 fn restore_tz(previous: Option<std::ffi::OsString>) {
@@ -793,6 +1676,10 @@ pub async fn get_system_time(
     let timezone = parse_setting_string(&row.value, trace_id)?;
     let utc = Utc::now();
     let preview = preview_json(utc, &timezone, trace_id)?;
+    let (ntp_config, ntp_row, ntp_runtime) = load_ntp_state(&state, trace_id).await?;
+    let snapshot = priv_get_ntp_snapshot(&state, trace_id).await;
+    let ntp = ntp_view(&ntp_config, &ntp_row, &ntp_runtime, &snapshot);
+    evaluate_ntp_alert(&state, &ntp, trace_id).await;
     Ok(Json(json!({
         "utc_time": iso(utc),
         "unix_timestamp": utc.timestamp(),
@@ -800,6 +1687,7 @@ pub async fn get_system_time(
         "timezone_version": row.version,
         "local_time": preview["local_time"],
         "utc_offset_seconds": preview["utc_offset_seconds"],
-        "timezone_abbreviation": preview["timezone_abbreviation"]
+        "timezone_abbreviation": preview["timezone_abbreviation"],
+        "ntp": ntp
     })))
 }

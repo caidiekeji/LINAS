@@ -1,10 +1,15 @@
 use std::{
     fs,
     io::Write,
+    net::IpAddr,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
+
+use serde_json::json;
+use tokio::sync::Mutex;
 
 use zbus::{
     Connection, fdo,
@@ -18,6 +23,11 @@ pub struct PrivConfig {
     pub root: PathBuf,
     pub zoneinfo_dir: PathBuf,
     pub allowed_uid: u32,
+    pub chrony_conf_dir: PathBuf,
+    pub chronyc_path: PathBuf,
+    pub systemctl_path: PathBuf,
+    pub date_path: PathBuf,
+    pub hwclock_path: PathBuf,
 }
 
 impl PrivConfig {
@@ -34,12 +44,31 @@ impl PrivConfig {
                 .map_err(|_| PrivError::InvalidArgument("LINAS_PRIV_ALLOWED_UID 不是有效 UID".into()))?,
             Err(_) => lookup_uid(&root.join("etc/passwd"), "linas")?,
         };
+        let chrony_conf_dir = std::env::var_os("LINAS_PRIV_CHRONY_CONF_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("etc/chrony/conf.d"));
+        let chronyc_path = env_path("LINAS_PRIV_CHRONYC", "/usr/bin/chronyc");
+        let systemctl_path = env_path("LINAS_PRIV_SYSTEMCTL", "/usr/bin/systemctl");
+        let date_path = env_path("LINAS_PRIV_DATE", "/usr/bin/date");
+        let hwclock_path = env_path("LINAS_PRIV_HWCLOCK", "/usr/sbin/hwclock");
         Ok(Self {
             root,
             zoneinfo_dir,
             allowed_uid,
+            chrony_conf_dir,
+            chronyc_path,
+            systemctl_path,
+            date_path,
+            hwclock_path,
         })
     }
+}
+
+fn env_path(name: &str, default: &str) -> PathBuf {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default))
 }
 
 fn lookup_uid(passwd_path: &Path, user: &str) -> Result<u32, PrivError> {
@@ -63,12 +92,15 @@ fn lookup_uid(passwd_path: &Path, user: &str) -> Result<u32, PrivError> {
 pub enum PrivError {
     InvalidArgument(String),
     Io(String),
+    Dependency(String),
 }
 
 impl std::fmt::Display for PrivError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidArgument(message) | Self::Io(message) => f.write_str(message),
+            Self::InvalidArgument(message) | Self::Io(message) | Self::Dependency(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -79,7 +111,7 @@ impl From<PrivError> for fdo::Error {
     fn from(value: PrivError) -> Self {
         match value {
             PrivError::InvalidArgument(message) => fdo::Error::InvalidArgs(message),
-            PrivError::Io(message) => fdo::Error::Failed(message),
+            PrivError::Io(message) | PrivError::Dependency(message) => fdo::Error::Failed(message),
         }
     }
 }
@@ -87,12 +119,14 @@ impl From<PrivError> for fdo::Error {
 #[derive(Clone)]
 pub struct PrivService {
     config: Arc<PrivConfig>,
+    ops: Arc<Mutex<()>>,
 }
 
 impl PrivService {
     pub fn new(config: PrivConfig) -> Self {
         Self {
             config: Arc::new(config),
+            ops: Arc::new(Mutex::new(())),
         }
     }
 
@@ -188,6 +222,167 @@ impl PrivService {
         }
         Ok(())
     }
+
+    async fn run(
+        program: &Path,
+        args: &[String],
+        timeout_secs: u64,
+    ) -> Result<(bool, String, String), PrivError> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            tokio::process::Command::new(program)
+                .args(args)
+                .env("LC_ALL", "C")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| PrivError::Dependency(format!("{} 执行超时", program.display())))?
+        .map_err(|e| PrivError::Dependency(format!("无法执行 {}: {e}", program.display())))?;
+        Ok((
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+
+    async fn set_ntp(&self, enabled: bool, servers: Vec<String>) -> Result<(), PrivError> {
+        validate_ntp_servers(&servers)?;
+        let _guard = self.ops.lock().await;
+        let config = self.config.clone();
+        let target = config.chrony_conf_dir.join("linas.sources");
+        let previous = fs::read(&target).ok();
+        tokio::task::spawn_blocking(move || write_chrony_config(&config, &servers))
+            .await
+            .map_err(|e| PrivError::Io(format!("写入 chrony 配置任务失败: {e}")))??;
+        let args: Vec<String> = if enabled {
+            let enable = match Self::run(&self.config.systemctl_path, &["enable".into(), "chrony".into()], 15).await {
+                Ok(result) if result.0 => result,
+                Ok(result) => {
+                    restore_chrony_config(&self.config, previous);
+                    return Err(PrivError::Dependency(format!("启用 chrony 服务失败: {}", command_error(&result))));
+                }
+                Err(error) => {
+                    restore_chrony_config(&self.config, previous);
+                    return Err(error);
+                }
+            };
+            let _ = enable;
+            vec!["restart".into(), "chrony".into()]
+        } else {
+            vec!["disable".into(), "--now".into(), "chrony".into()]
+        };
+        let result = match Self::run(&self.config.systemctl_path, &args, 15).await {
+            Ok(result) if result.0 => result,
+            Ok(result) => {
+                restore_chrony_config(&self.config, previous);
+                return Err(PrivError::Dependency(format!(
+                    "{} chrony 服务失败: {}",
+                    if enabled { "重启" } else { "停止" },
+                    command_error(&result)
+                )));
+            }
+            Err(error) => {
+                restore_chrony_config(&self.config, previous);
+                return Err(error);
+            }
+        };
+        let _ = result;
+        if enabled {
+            // 保存后立即触发一次同步；服务器不可达不阻断配置保存，状态由后续查询反映。
+            let _ = Self::run(&self.config.chronyc_path, &["-n".into(), "makestep".into()], 5).await;
+        }
+        Ok(())
+    }
+
+    async fn get_ntp_status(&self) -> String {
+        let tracking = Self::run(&self.config.chronyc_path, &["-n".into(), "tracking".into()], 5).await;
+        let (tracking_ok, leap_status, offset_seconds, ref_time, error) = match tracking {
+            Ok((true, stdout, _)) => {
+                let parsed = parse_tracking(&stdout);
+                (true, parsed.0, parsed.1, parsed.2, None)
+            }
+            Ok((false, stdout, stderr)) => (
+                false,
+                None,
+                None,
+                None,
+                Some(truncate(&format!("{stdout} {stderr}").trim().to_string(), 300)),
+            ),
+            Err(e) => (false, None, None, None, Some(e.to_string())),
+        };
+        let (mut sources_total, mut sources_reachable) = (0i64, 0i64);
+        if let Ok((true, stdout, _)) =
+            Self::run(&self.config.chronyc_path, &["-n".into(), "sources".into()], 5).await
+        {
+            (sources_total, sources_reachable) = parse_sources(&stdout);
+        }
+        json!({
+            "tracking_ok": tracking_ok,
+            "leap_status": leap_status,
+            "offset_seconds": offset_seconds,
+            "ref_time": ref_time,
+            "sources_total": sources_total,
+            "sources_reachable": sources_reachable,
+            "error": error,
+        })
+        .to_string()
+    }
+
+    async fn sync_ntp(&self) -> String {
+        let _guard = self.ops.lock().await;
+        let result = Self::run(&self.config.chronyc_path, &["-n".into(), "makestep".into()], 10).await;
+        let (ok, message) = match &result {
+            Ok((true, stdout, stderr)) => {
+                let combined = format!("{stdout} {stderr}");
+                if combined.contains("200") {
+                    (true, None)
+                } else {
+                    (false, Some(truncate(combined.trim(), 300)))
+                }
+            }
+            Ok((false, stdout, stderr)) => {
+                (false, Some(truncate(format!("{stdout} {stderr}").trim(), 300)))
+            }
+            Err(e) => (false, Some(e.to_string())),
+        };
+        let mut offset_seconds = None;
+        if ok
+            && let Ok((true, stdout, _)) =
+                Self::run(&self.config.chronyc_path, &["-n".into(), "tracking".into()], 5).await
+        {
+            offset_seconds = parse_tracking(&stdout).1;
+        }
+        json!({"ok": ok, "offset_seconds": offset_seconds, "message": message}).to_string()
+    }
+
+    async fn set_system_time(&self, unix_millis: i64) -> Result<String, PrivError> {
+        if !(946_684_800_000..=4_102_444_800_000).contains(&unix_millis) {
+            return Err(PrivError::InvalidArgument("时间超出允许范围".into()));
+        }
+        let _guard = self.ops.lock().await;
+        let seconds = unix_millis / 1000;
+        let millis = unix_millis.rem_euclid(1000);
+        let stamp = format!("@{seconds}.{millis:03}");
+        let result = Self::run(&self.config.date_path, &["-u".into(), format!("--set={stamp}")], 10).await?;
+        if !result.0 {
+            return Err(PrivError::Dependency(format!("设置系统时钟失败: {}", command_error(&result))));
+        }
+        let rtc_exists = ["dev/rtc0", "dev/rtc"]
+            .iter()
+            .any(|path| self.config.root.join(path).exists());
+        if !rtc_exists {
+            return Ok("未检测到 RTC 设备，仅更新系统时钟".into());
+        }
+        match Self::run(&self.config.hwclock_path, &["--systohc".into()], 10).await {
+            Ok((true, _, _)) => Ok(String::new()),
+            Ok((false, stdout, stderr)) => Ok(format!(
+                "系统时钟已更新，写入 RTC 失败: {}",
+                truncate(format!("{stdout} {stderr}").trim(), 200)
+            )),
+            Err(e) => Ok(format!("系统时钟已更新，写入 RTC 失败: {e}")),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -251,11 +446,189 @@ impl PrivInterface {
     ) -> fdo::Result<()> {
         AuthorizedCaller::check(&self.service, connection, &header).await?;
         let service = self.service.clone();
-        tokio::task::spawn_blocking(move || service.set_timezone(&timezone))
+        let _guard = service.ops.lock().await;
+        let worker = service.clone();
+        tokio::task::spawn_blocking(move || worker.set_timezone(&timezone))
             .await
             .map_err(|e| fdo::Error::Failed(format!("时区设置任务失败: {e}")))?
             .map_err(Into::into)
     }
+
+    async fn get_ntp_status(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<String> {
+        AuthorizedCaller::check(&self.service, connection, &header).await?;
+        Ok(self.service.get_ntp_status().await)
+    }
+
+    async fn set_ntp(
+        &self,
+        enabled: bool,
+        servers: Vec<String>,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<()> {
+        AuthorizedCaller::check(&self.service, connection, &header).await?;
+        self.service.set_ntp(enabled, servers).await.map_err(Into::into)
+    }
+
+    async fn sync_ntp(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<String> {
+        AuthorizedCaller::check(&self.service, connection, &header).await?;
+        Ok(self.service.sync_ntp().await)
+    }
+
+    async fn set_system_time(
+        &self,
+        unix_millis: i64,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<String> {
+        AuthorizedCaller::check(&self.service, connection, &header).await?;
+        self.service.set_system_time(unix_millis).await.map_err(Into::into)
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn command_error((_, stdout, stderr): &(bool, String, String)) -> String {
+    let text = format!("{} {}", stdout.trim(), stderr.trim());
+    let text = text.trim();
+    if text.is_empty() {
+        "命令退出状态非 0".into()
+    } else {
+        truncate(text, 300)
+    }
+}
+
+fn validate_ntp_servers(servers: &[String]) -> Result<(), PrivError> {
+    if servers.is_empty() || servers.len() > 4 {
+        return Err(PrivError::InvalidArgument("NTP 服务器数量必须为 1–4 个".into()));
+    }
+    let mut all_loopback = true;
+    for server in servers {
+        let is_ip = server.parse::<IpAddr>().ok();
+        let is_hostname = is_ip.is_none() && valid_ntp_hostname(server);
+        if is_ip.is_none() && !is_hostname {
+            return Err(PrivError::InvalidArgument("NTP 服务器必须是纯 IP 地址或域名".into()));
+        }
+        if let Some(ip) = is_ip {
+            if !ip.is_loopback() {
+                all_loopback = false;
+            }
+        } else if !matches!(server.to_ascii_lowercase().as_str(), "localhost" | "localhost.localdomain") {
+            all_loopback = false;
+        }
+    }
+    if all_loopback {
+        return Err(PrivError::InvalidArgument("NTP 服务器不能全部为本机地址".into()));
+    }
+    Ok(())
+}
+
+fn valid_ntp_hostname(value: &str) -> bool {
+    if value.is_empty() || value.len() > 253 || !value.contains('.') {
+        return false;
+    }
+    if value.bytes().any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'.')) {
+        return false;
+    }
+    let labels: Vec<&str> = value.split('.').collect();
+    if labels.iter().any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+    }) {
+        return false;
+    }
+    labels.last().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+fn write_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".linas.tmp.{}", std::process::id()));
+    let result = (|| -> Result<(), std::io::Error> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
+        fs::rename(&tmp, target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_chrony_config(config: &PrivConfig, servers: &[String]) -> Result<(), PrivError> {
+    let mut content = String::from("# Managed by LINAS linasd-priv. Do not edit.\n");
+    for server in servers {
+        content.push_str(&format!("server {server} iburst\n"));
+    }
+    write_atomic(&config.chrony_conf_dir.join("linas.sources"), content.as_bytes())
+        .map_err(|e| PrivError::Io(format!("写入 chrony 配置失败: {e}")))
+}
+
+fn restore_chrony_config(config: &PrivConfig, previous: Option<Vec<u8>>) {
+    let target = config.chrony_conf_dir.join("linas.sources");
+    let result = match previous {
+        Some(content) => write_atomic(&target, &content),
+        None => match fs::remove_file(&target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+    };
+    if let Err(error) = result {
+        tracing::error!(%error, "恢复 chrony 配置失败");
+    }
+}
+
+fn parse_tracking(output: &str) -> (Option<String>, Option<f64>, Option<String>) {
+    let mut leap = None;
+    let mut offset = None;
+    let mut ref_time = None;
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "Leap status" => leap = Some(value.to_string()),
+            "System time" => {
+                let number = value.split_whitespace().next().and_then(|v| v.parse::<f64>().ok());
+                offset = number.map(|v| if value.contains("slow of") { -v } else { v });
+            }
+            "Ref time (UTC)" => ref_time = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    (leap, offset, ref_time)
+}
+
+fn parse_sources(output: &str) -> (i64, i64) {
+    let mut total = 0;
+    let mut reachable = 0;
+    for line in output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first().is_some_and(|token| token.starts_with('^')) {
+            total += 1;
+            if tokens.get(4).is_some_and(|reach| *reach != "0") {
+                reachable += 1;
+            }
+        }
+    }
+    (total, reachable)
 }
 
 pub async fn serve(
@@ -283,9 +656,14 @@ mod tests {
 
     fn config(root: PathBuf) -> PrivConfig {
         PrivConfig {
+            chrony_conf_dir: root.join("etc/chrony/conf.d"),
             root,
             zoneinfo_dir: PathBuf::from("/usr/share/zoneinfo"),
             allowed_uid: unsafe { libc::getuid() },
+            chronyc_path: PathBuf::from("/usr/bin/chronyc"),
+            systemctl_path: PathBuf::from("/usr/bin/systemctl"),
+            date_path: PathBuf::from("/usr/bin/date"),
+            hwclock_path: PathBuf::from("/usr/sbin/hwclock"),
         }
     }
 
@@ -309,5 +687,30 @@ mod tests {
 
         service.set_timezone("America/New_York").unwrap();
         assert_eq!(service.get_timezone().unwrap(), "America/New_York");
+    }
+
+    #[test]
+    fn ntp_validation_and_parsing() {
+        assert!(validate_ntp_servers(&["pool.ntp.org".into()]).is_ok());
+        assert!(validate_ntp_servers(&["192.0.2.10".into(), "time.example.com".into()]).is_ok());
+        for bad in [
+            vec![],
+            vec!["localhost".into()],
+            vec!["127.0.0.1".into(), "::1".into()],
+            vec!["http://pool.ntp.org".into()],
+            vec!["pool.ntp.org:123".into()],
+            vec!["bad host".into()],
+            vec!["a".into()],
+            vec!["pool.ntp.org".into(), "a.example".into(), "b.example".into(), "c.example".into(), "d.example".into()],
+        ] {
+            assert!(validate_ntp_servers(&bad).is_err(), "{bad:?} should be rejected");
+        }
+        let tracking = "Reference ID    : 7F7F0101 (localhost)\nLeap status     : Normal\nSystem time     : 0.001500000 seconds fast of NTP time\nRef time (UTC)  : Mon Dec 21 08:00:00 2026\n";
+        let (leap, offset, ref_time) = parse_tracking(tracking);
+        assert_eq!(leap.as_deref(), Some("Normal"));
+        assert_eq!(offset, Some(0.0015));
+        assert_eq!(ref_time.as_deref(), Some("Mon Dec 21 08:00:00 2026"));
+        let sources = "MS Name/IP address         Stratum Poll Reach LastRx Last sample\n===============================================================================\n^* 192.0.2.1  2 6 377 10 +1ms\n^? 192.0.2.2  0 6 0 - +0ns\n";
+        assert_eq!(parse_sources(sources), (2, 1));
     }
 }

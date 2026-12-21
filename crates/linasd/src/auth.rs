@@ -2718,7 +2718,15 @@ pub async fn init_app(
         )
         .route(
             "/api/v1/system/time",
-            get(crate::system::get_system_time),
+            get(crate::system::get_system_time).put(crate::system::set_system_time),
+        )
+        .route(
+            "/api/v1/settings/ntp",
+            get(crate::system::get_ntp).put(crate::system::put_ntp),
+        )
+        .route(
+            "/api/v1/system/ntp/sync",
+            post(crate::system::sync_ntp_now),
         )
         .route(
             "/api/v1/system/identity",
