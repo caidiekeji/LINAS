@@ -301,7 +301,7 @@ fn client_type_from_request(value: Option<&str>, trace_id: &str) -> Result<Strin
     }
 }
 
-fn client_ip(headers: &HeaderMap, config: &Config) -> String {
+pub(crate) fn client_ip(headers: &HeaderMap, config: &Config) -> String {
     if config.trust_proxy
         && let Some(raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
         && let Some(first) = raw.split(',').next()
@@ -314,7 +314,7 @@ fn client_ip(headers: &HeaderMap, config: &Config) -> String {
     "127.0.0.1".into()
 }
 
-fn user_agent(headers: &HeaderMap) -> String {
+pub(crate) fn user_agent(headers: &HeaderMap) -> String {
     headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -324,7 +324,7 @@ fn user_agent(headers: &HeaderMap) -> String {
         .collect()
 }
 
-fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
     if let Some(raw) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -586,7 +586,7 @@ pub fn ensure_enrolled(ctx: &AuthContext, trace_id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-async fn load_pending_session(
+pub(crate) async fn load_pending_session(
     state: &AppState,
     headers: &HeaderMap,
     trace_id: &str,
@@ -862,7 +862,7 @@ async fn create_active_session(
     ))
 }
 
-async fn finish_pending_session(
+pub(crate) async fn finish_pending_session(
     state: &AppState,
     session: &SessionRow,
     user: &UserRow,
@@ -871,6 +871,7 @@ async fn finish_pending_session(
     trace_id: &str,
     totp_step: Option<i64>,
     recovery_code_id: Option<&str>,
+    passkey_update: Option<(&str, &str)>,
 ) -> ApiResult<Response> {
     let policy = policy::load(&state.pool).await.map_err(|e| {
         tracing::error!(error = %e, "load auth policy failed");
@@ -944,6 +945,29 @@ async fn finish_pending_session(
             })?,
         );
     }
+    if let Some((passkey_id, passkey_json)) = passkey_update {
+        let updated_passkey = sqlx::query(
+            "UPDATE passkeys SET passkey_json = ?, last_used_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+        )
+        .bind(passkey_json)
+        .bind(iso(current))
+        .bind(iso(current))
+        .bind(passkey_id)
+        .bind(&user.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "update passkey counter failed");
+            ApiError::internal(trace_id)
+        })?;
+        if updated_passkey.rows_affected() == 0 {
+            return Err(ApiError::auth_error(
+                trace_id,
+                "LINAS-AUTH-002",
+                "通行密钥已失效，请重新登录",
+            ));
+        }
+    }
     let activated = sqlx::query(
         "UPDATE sessions SET state = 'active', mfa_state = 'passed', mfa_expires_at = NULL,          mfa_verified_at = ?, failed_mfa_count = 0, last_seen_at = ?, expires_at = ?, updated_at = ?          WHERE id = ? AND state = 'pending'",
     )
@@ -992,6 +1016,13 @@ async fn finish_pending_session(
             metadata: json!({
                 "client_type": session.client_type,
                 "mfa_verified": true,
+                "mfa_method": if passkey_update.is_some() {
+                    "passkey"
+                } else if recovery_remaining.is_some() {
+                    "recovery_code"
+                } else {
+                    "totp"
+                },
                 "recovery_code_used": recovery_remaining.is_some()
             }),
         },
@@ -1468,7 +1499,7 @@ pub struct MfaCodeReq {
     pub code: String,
 }
 
-async fn fail_mfa_attempt(
+pub(crate) async fn fail_mfa_attempt(
     state: &AppState,
     session: &SessionRow,
     user: &UserRow,
@@ -1590,6 +1621,7 @@ pub async fn mfa_verify(
         trace_id,
         Some(step as i64),
         None,
+        None,
     )
     .await
 }
@@ -1647,6 +1679,7 @@ pub async fn mfa_recovery(
         trace_id,
         None,
         Some(&code_id),
+        None,
     )
     .await
 }
@@ -2176,12 +2209,27 @@ pub async fn totp_enable(
         tracing::error!(error = %e, "begin totp enable failed");
         ApiError::internal(trace_id)
     })?;
+    let methods_raw: String = sqlx::query_scalar("SELECT mfa_methods FROM users WHERE id = ?")
+        .bind(&ctx.user.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "load mfa methods failed");
+            ApiError::internal(trace_id)
+        })?;
+    let prior_methods: Vec<String> = serde_json::from_str(&methods_raw).unwrap_or_default();
+    let mut methods = vec!["totp".to_string()];
+    if prior_methods.iter().any(|m| m == "passkey") {
+        methods.push("passkey".to_string());
+    }
+    let methods_json = serde_json::to_string(&methods).unwrap_or_else(|_| "[\"totp\"]".into());
     sqlx::query(
         "UPDATE users SET totp_secret_enc = ?, totp_pending_secret_enc = NULL, totp_pending_expires_at = NULL, \
-         totp_last_step = ?, mfa_methods = '[\"totp\"]', mfa_required = 1, updated_at = ? WHERE id = ?",
+         totp_last_step = ?, mfa_methods = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&sealed)
     .bind(step as i64)
+    .bind(&methods_json)
     .bind(iso(current))
     .bind(&ctx.user.id)
     .execute(&mut *tx)
@@ -2640,11 +2688,13 @@ pub async fn init_app(
 ) -> Result<(Router, AppState), Box<dyn std::error::Error + Send + Sync>> {
     let pool = db::connect(&config).await?;
     let master_key = MasterKey::load_or_create(&config.master_key_path())?;
+    let webauthn = crate::passkeys::build_webauthn(&config)?;
     let state = AppState {
         pool,
         config: Arc::new(config),
         master_key: Arc::new(master_key),
         audit_lock: Arc::new(Mutex::new(())),
+        webauthn: Arc::new(webauthn),
     };
     let router = Router::new()
         .route("/api/v1/health", get(health))
@@ -2657,6 +2707,34 @@ pub async fn init_app(
         .route("/api/v1/auth/me", get(me))
         .route("/api/v1/auth/mfa/totp/setup", post(totp_setup))
         .route("/api/v1/auth/mfa/totp/enable", post(totp_enable))
+        .route(
+            "/api/v1/account/mfa/totp/disable",
+            post(crate::passkeys::totp_disable),
+        )
+        .route(
+            "/api/v1/auth/mfa/passkey/start",
+            post(crate::passkeys::login_passkey_start),
+        )
+        .route(
+            "/api/v1/auth/mfa/passkey/finish",
+            post(crate::passkeys::login_passkey_finish),
+        )
+        .route(
+            "/api/v1/account/passkeys",
+            get(crate::passkeys::list_passkeys),
+        )
+        .route(
+            "/api/v1/account/passkeys/registration/start",
+            post(crate::passkeys::register_passkey_start),
+        )
+        .route(
+            "/api/v1/account/passkeys/registration/finish",
+            post(crate::passkeys::register_passkey_finish),
+        )
+        .route(
+            "/api/v1/account/passkeys/{id}/remove",
+            post(crate::passkeys::remove_passkey),
+        )
         .route(
             "/api/v1/auth/mfa/recovery-codes/regenerate",
             post(regenerate_recovery_codes),
@@ -2724,10 +2802,7 @@ pub async fn init_app(
             "/api/v1/settings/ntp",
             get(crate::system::get_ntp).put(crate::system::put_ntp),
         )
-        .route(
-            "/api/v1/system/ntp/sync",
-            post(crate::system::sync_ntp_now),
-        )
+        .route("/api/v1/system/ntp/sync", post(crate::system::sync_ntp_now))
         .route(
             "/api/v1/system/identity",
             get(crate::system::get_system_identity),
@@ -2745,7 +2820,10 @@ pub async fn init_app(
             "/api/v1/users/{id}/reset-password",
             post(crate::users::reset_user_password),
         )
-        .route("/api/v1/users/{id}/disable", post(crate::users::disable_user))
+        .route(
+            "/api/v1/users/{id}/disable",
+            post(crate::users::disable_user),
+        )
         .route("/api/v1/users/{id}/enable", post(crate::users::enable_user))
         .route(
             "/api/v1/users/{id}/revoke-sessions",

@@ -24,6 +24,7 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7", "serde"] }
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation"] }
 zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
@@ -31,3 +32,5 @@ http-body-util = "0.1"
 linasd-priv = { path = "../linasd-priv" }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+webauthn-authenticator-rs = { version = "0.6.3", default-features = false, features = ["softpasskey"] }
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation"] }

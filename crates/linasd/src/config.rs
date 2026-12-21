@@ -8,6 +8,8 @@ pub struct Config {
     pub trust_proxy: bool,
     pub hostname: String,
     pub priv_bus_address: Option<String>,
+    pub webauthn_rp_id: String,
+    pub webauthn_origins: Vec<String>,
 }
 
 impl Config {
@@ -35,6 +37,21 @@ impl Config {
         let priv_bus_address = std::env::var("LINAS_PRIV_BUS_ADDRESS")
             .ok()
             .filter(|value| !value.trim().is_empty());
+        let webauthn_rp_id = std::env::var("LINAS_WEBAUTHN_RP_ID")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "linas.local".into());
+        let webauthn_origins = std::env::var("LINAS_WEBAUTHN_ORIGINS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|v| v.trim().trim_end_matches('/').to_string())
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|values| !values.is_empty())
+            .unwrap_or_else(|| vec![format!("https://{webauthn_rp_id}")]);
         Self {
             addr,
             data_dir,
@@ -42,6 +59,8 @@ impl Config {
             trust_proxy,
             hostname,
             priv_bus_address,
+            webauthn_rp_id,
+            webauthn_origins,
         }
     }
 
@@ -53,6 +72,8 @@ impl Config {
             trust_proxy: false,
             hostname: "linas-test".into(),
             priv_bus_address: None,
+            webauthn_rp_id: "linas.test".into(),
+            webauthn_origins: vec!["https://linas.test".into()],
         }
     }
 

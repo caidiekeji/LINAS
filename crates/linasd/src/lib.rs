@@ -7,11 +7,12 @@ pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod groups;
+pub mod passkeys;
 pub mod policy;
 pub mod request_id;
+pub mod system;
 pub mod totp;
 pub mod users;
-pub mod system;
 
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub master_key: Arc<MasterKey>,
     pub audit_lock: Arc<Mutex<()>>,
+    pub webauthn: Arc<webauthn_rs::Webauthn>,
 }
 
 pub use auth::init_app;
