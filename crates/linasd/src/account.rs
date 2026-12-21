@@ -88,7 +88,7 @@ impl Default for Preferences {
     }
 }
 
-fn valid_timezone(tz: &str) -> bool {
+pub(crate) fn valid_timezone(tz: &str) -> bool {
     if tz.is_empty()
         || tz.len() > 64
         || tz.starts_with('/')

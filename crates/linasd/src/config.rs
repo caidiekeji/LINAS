@@ -7,6 +7,7 @@ pub struct Config {
     pub cookie_secure: bool,
     pub trust_proxy: bool,
     pub hostname: String,
+    pub priv_bus_address: Option<String>,
 }
 
 impl Config {
@@ -31,12 +32,16 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "linas".into())
         });
+        let priv_bus_address = std::env::var("LINAS_PRIV_BUS_ADDRESS")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
         Self {
             addr,
             data_dir,
             cookie_secure,
             trust_proxy,
             hostname,
+            priv_bus_address,
         }
     }
 
@@ -47,6 +52,7 @@ impl Config {
             cookie_secure: false,
             trust_proxy: false,
             hostname: "linas-test".into(),
+            priv_bus_address: None,
         }
     }
 

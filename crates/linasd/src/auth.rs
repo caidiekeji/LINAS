@@ -2713,6 +2713,14 @@ pub async fn init_app(
             get(crate::system::get_device_name).patch(crate::system::patch_device_name),
         )
         .route(
+            "/api/v1/settings/timezone",
+            get(crate::system::get_timezone).put(crate::system::put_timezone),
+        )
+        .route(
+            "/api/v1/system/time",
+            get(crate::system::get_system_time),
+        )
+        .route(
             "/api/v1/system/identity",
             get(crate::system::get_system_identity),
         )

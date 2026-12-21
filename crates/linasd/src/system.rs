@@ -1,4 +1,4 @@
-use std::{fs, sync::OnceLock};
+use std::{ffi::{CStr, CString}, fs, sync::{Mutex, OnceLock}, time::Duration};
 
 use axum::{
     Extension, Json,
@@ -23,6 +23,7 @@ use crate::{
 
 const LOCALE_KEY: &str = "system.locale";
 const DEVICE_NAME_KEY: &str = "system.device_name";
+const TIMEZONE_KEY: &str = "system.timezone";
 const INSTALLATION_UUID_KEY: &str = "system.installation_id";
 
 fn iso(dt: DateTime<Utc>) -> String {
@@ -511,5 +512,294 @@ pub async fn get_system_identity(
         "machine_id_available": machine.is_some(),
         "installation_uuid": installation_uuid,
         "default_locale": default_locale
+    })))
+}
+
+
+async fn priv_set_timezone(state: &AppState, timezone: &str, trace_id: &str) -> ApiResult<()> {
+    let address = state.config.priv_bus_address.clone();
+    let timezone = timezone.to_string();
+    let call = async move {
+        let builder = match address.as_deref() {
+            Some(address) => zbus::connection::Builder::address(address)?,
+            None => zbus::connection::Builder::system()?,
+        };
+        let connection = builder.build().await?;
+        let reply = connection
+            .call_method(
+                Some("org.linas.Priv1"),
+                "/org/linas/Priv1",
+                Some("org.linas.Priv1"),
+                "SetTimezone",
+                &(timezone,),
+            )
+            .await?;
+        let _: () = reply.body().deserialize()?;
+        Ok::<(), zbus::Error>(())
+    };
+    match tokio::time::timeout(Duration::from_secs(10), call).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            tracing::error!(%error, "call linasd-priv SetTimezone failed");
+            Err(ApiError::new(
+                trace_id,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "LINAS-DEPENDENCY",
+                "外部依赖不可用",
+                "特权代理 linasd-priv 调用失败，系统时区未修改",
+            )
+            .with_extra("dependency", "linasd-priv"))
+        }
+        Err(_) => {
+            tracing::error!("call linasd-priv SetTimezone timed out");
+            Err(ApiError::new(
+                trace_id,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "LINAS-DEPENDENCY",
+                "外部依赖不可用",
+                "特权代理 linasd-priv 响应超时，系统时区未修改",
+            )
+            .with_extra("dependency", "linasd-priv"))
+        }
+    }
+}
+
+static TZ_LOCK: Mutex<()> = Mutex::new(());
+
+fn restore_tz(previous: Option<std::ffi::OsString>) {
+    unsafe {
+        if let Some(previous) = previous
+            && let Ok(value) = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(previous.as_os_str()))
+        {
+            libc::setenv(c"TZ".as_ptr(), value.as_ptr(), 1);
+        } else {
+            libc::unsetenv(c"TZ".as_ptr());
+        }
+        libc::tzset();
+    }
+}
+
+fn local_time_preview(
+    timezone: &str,
+    utc: DateTime<Utc>,
+    trace_id: &str,
+) -> ApiResult<(String, i32, String)> {
+    // glibc does not expose a thread-local IANA timezone API; serialize TZ mutation and restore it.
+    let _tz_guard = TZ_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let c_tz = CString::new(timezone).map_err(|_| ApiError::internal(trace_id))?;
+    let previous_tz = std::env::var_os("TZ");
+    let seconds = utc.timestamp() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        if libc::setenv(c"TZ".as_ptr(), c_tz.as_ptr(), 1) != 0 {
+            None
+        } else {
+            libc::tzset();
+            let pointer = libc::localtime_r(&seconds, &mut tm);
+            if pointer.is_null() {
+                None
+            } else {
+                let offset = tm.tm_gmtoff as i32;
+                let abbreviation = if tm.tm_zone.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(tm.tm_zone).to_string_lossy().into_owned()
+                };
+                Some((offset, abbreviation))
+            }
+        }
+    };
+    restore_tz(previous_tz);
+    let (offset_seconds, abbreviation) = result.ok_or_else(|| {
+        tracing::error!(timezone, "localtime_r failed for configured timezone");
+        ApiError::internal(trace_id)
+    })?;
+    let fixed = chrono::FixedOffset::east_opt(offset_seconds).ok_or_else(|| {
+        tracing::error!(offset_seconds, "invalid utc offset from tzdata");
+        ApiError::internal(trace_id)
+    })?;
+    let local_time = utc
+        .with_timezone(&fixed)
+        .to_rfc3339_opts(SecondsFormat::Millis, false);
+    Ok((local_time, offset_seconds, abbreviation))
+}
+
+fn preview_json(utc: DateTime<Utc>, timezone: &str, trace_id: &str) -> ApiResult<Value> {
+    let (local_time, utc_offset_seconds, timezone_abbreviation) =
+        local_time_preview(timezone, utc, trace_id)?;
+    Ok(json!({
+        "utc_time": iso(utc),
+        "local_time": local_time,
+        "utc_offset_seconds": utc_offset_seconds,
+        "timezone_abbreviation": timezone_abbreviation,
+        "affected_scheduled_tasks": 0
+    }))
+}
+
+pub async fn get_timezone(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    ctx: AuthContext,
+) -> ApiResult<Response> {
+    let trace_id = &req_id.0;
+    require_read(&ctx, trace_id)?;
+    let row = load_setting(&state, TIMEZONE_KEY, trace_id).await?;
+    let timezone = parse_setting_string(&row.value, trace_id)?;
+    Ok(with_etag(
+        StatusCode::OK,
+        &setting_body("timezone", &timezone, &row),
+        row.version,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimezoneReq {
+    pub timezone: String,
+}
+
+pub async fn put_timezone(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+    payload: Result<Json<TimezoneReq>, JsonRejection>,
+) -> ApiResult<Response> {
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    let Json(body) = payload.map_err(|_| ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段"))?;
+    if !crate::account::valid_timezone(&body.timezone) {
+        return Err(ApiError::validation(
+            trace_id,
+            "系统时区不符合约束",
+            vec![FieldError::new("timezone", "必须是系统 tzdata 中存在的 IANA 时区")],
+        ));
+    }
+    let expected_version = parse_if_match(&headers, trace_id)?;
+    let _guard = state.audit_lock.lock().await;
+    let row = sqlx::query("SELECT value, version, updated_at, updated_by FROM system_settings WHERE key = ?")
+        .bind(TIMEZONE_KEY)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "load timezone setting failed");
+            ApiError::internal(trace_id)
+        })?
+        .ok_or_else(|| ApiError::internal(trace_id))?;
+    let current_version: i64 = row.try_get("version").unwrap_or_default();
+    let old_raw: String = row.try_get("value").unwrap_or_default();
+    let old_timezone = parse_setting_string(&old_raw, trace_id)?;
+    if current_version != expected_version {
+        return Err(ApiError::new(
+            trace_id,
+            StatusCode::CONFLICT,
+            "LINAS-VERSION-001",
+            "版本冲突",
+            "系统时区已被其他操作修改，请刷新后重试",
+        )
+        .with_extra("version", current_version)
+        .with_extra("current", json!({
+            "value": old_timezone,
+            "version": current_version,
+            "updated_at": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+            "updated_by": row.try_get::<Option<String>, _>("updated_by").unwrap_or(None)
+        })));
+    }
+
+    priv_set_timezone(&state, &body.timezone, trace_id).await?;
+    let current_dt = Utc::now();
+    let current = iso(current_dt);
+    let preview = preview_json(current_dt, &body.timezone, trace_id)?;
+    let new_json = serde_json::to_string(&body.timezone).map_err(|e| {
+        tracing::error!(error = %e, "encode timezone setting failed");
+        ApiError::internal(trace_id)
+    })?;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "begin timezone update failed");
+        ApiError::internal(trace_id)
+    })?;
+    let updated = sqlx::query(
+        "UPDATE system_settings SET value = ?, updated_by = ?, updated_at = ?, version = version + 1 \
+         WHERE key = ? AND version = ?",
+    )
+    .bind(&new_json)
+    .bind(&ctx.user.id)
+    .bind(&current)
+    .bind(TIMEZONE_KEY)
+    .bind(expected_version)
+    .execute(&mut *tx)
+    .await;
+    let updated = match updated {
+        Ok(result) if result.rows_affected() == 1 => result,
+        Ok(_) => {
+            drop(tx);
+            let _ = priv_set_timezone(&state, &old_timezone, trace_id).await;
+            return Err(ApiError::internal(trace_id));
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "update timezone setting failed");
+            drop(tx);
+            let _ = priv_set_timezone(&state, &old_timezone, trace_id).await;
+            return Err(ApiError::internal(trace_id));
+        }
+    };
+    let audit_result = audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&client_ip(&headers, &state)),
+            user_agent: Some(&user_agent(&headers)),
+            action: "system.timezone.updated",
+            resource_type: "system_setting",
+            resource_id: Some(TIMEZONE_KEY),
+            outcome: "success",
+            reason: None,
+            metadata: json!({"from": old_timezone, "to": body.timezone, "preview": preview}),
+        },
+    )
+    .await;
+    if let Err(e) = audit_result {
+        tracing::error!(error = %e, "write timezone audit failed");
+        drop(tx);
+        let _ = priv_set_timezone(&state, &old_timezone, trace_id).await;
+        return Err(ApiError::internal(trace_id));
+    }
+    if let Err(e) = tx.commit().await {
+        tracing::error!(error = %e, "commit timezone update failed");
+        let _ = priv_set_timezone(&state, &old_timezone, trace_id).await;
+        return Err(ApiError::internal(trace_id));
+    }
+    let _ = updated;
+    let version = expected_version + 1;
+    let response = json!({
+        "timezone": body.timezone,
+        "version": version,
+        "updated_at": current,
+        "updated_by": ctx.user.id,
+        "preview": preview
+    });
+    Ok(with_etag(StatusCode::OK, &response, version))
+}
+
+pub async fn get_system_time(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_read(&ctx, trace_id)?;
+    let row = load_setting(&state, TIMEZONE_KEY, trace_id).await?;
+    let timezone = parse_setting_string(&row.value, trace_id)?;
+    let utc = Utc::now();
+    let preview = preview_json(utc, &timezone, trace_id)?;
+    Ok(Json(json!({
+        "utc_time": iso(utc),
+        "unix_timestamp": utc.timestamp(),
+        "timezone": timezone,
+        "timezone_version": row.version,
+        "local_time": preview["local_time"],
+        "utc_offset_seconds": preview["utc_offset_seconds"],
+        "timezone_abbreviation": preview["timezone_abbreviation"]
     })))
 }
