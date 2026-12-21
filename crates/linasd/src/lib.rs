@@ -10,6 +10,7 @@ pub mod groups;
 pub mod policy;
 pub mod request_id;
 pub mod totp;
+pub mod users;
 
 use std::sync::Arc;
 

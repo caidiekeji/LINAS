@@ -1219,6 +1219,39 @@ pub async fn remove_group_member(
         &ctx,
         trace_id,
     )?;
+    let member_guard = sqlx::query(
+        "SELECT u.gid AS user_gid, (SELECT COUNT(*) FROM group_members gm2 WHERE gm2.user_id = gm.user_id) AS member_count \
+         FROM group_members gm JOIN users u ON u.id = gm.user_id WHERE gm.group_id = ? AND gm.user_id = ?",
+    )
+    .bind(&id)
+    .bind(&user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "load target group member failed");
+        ApiError::internal(trace_id)
+    })?
+    .ok_or_else(|| ApiError::not_found(trace_id))?;
+    let user_gid: i64 = member_guard.try_get("user_gid").unwrap_or_default();
+    let member_count: i64 = member_guard.try_get("member_count").unwrap_or_default();
+    if user_gid == group.gid {
+        return Err(ApiError::new(
+            trace_id,
+            StatusCode::CONFLICT,
+            "LINAS-STATE-001",
+            "当前状态不允许",
+            "不能移除用户的主组；请先调整用户主组后再移除",
+        ));
+    }
+    if member_count <= 1 {
+        return Err(ApiError::new(
+            trace_id,
+            StatusCode::CONFLICT,
+            "LINAS-STATE-001",
+            "当前状态不允许",
+            "用户必须至少保留一个用户组",
+        ));
+    }
     let deleted = sqlx::query("DELETE FROM group_members WHERE group_id = ? AND user_id = ?")
         .bind(&id)
         .bind(&user_id)

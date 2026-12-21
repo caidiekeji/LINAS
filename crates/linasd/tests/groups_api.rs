@@ -182,6 +182,12 @@ async fn insert_user(
     .execute(&t.state.pool)
     .await
     .unwrap();
+    sqlx::query("INSERT INTO group_members (group_id, user_id, created_at) VALUES ('019a0000-0000-7000-8000-000000000004', ?, ?)")
+        .bind(&id)
+        .bind(&now)
+        .execute(&t.state.pool)
+        .await
+        .unwrap();
     id
 }
 

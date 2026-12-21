@@ -1,0 +1,920 @@
+use std::collections::HashMap;
+
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode, header},
+};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use data_encoding::BASE64URL_NOPAD;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+
+use crate::{
+    AppState, audit,
+    audit::AuditEntry,
+    auth::{AuthContext, Role, effective_role, ensure_enrolled},
+    crypto::{generate_temp_password, hash_password, validate_display_name},
+    error::{ApiError, ApiResult},
+    request_id::RequestId,
+};
+
+fn now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+fn iso(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn client_ip(headers: &HeaderMap, state: &AppState) -> String {
+    if state.config.trust_proxy
+        && let Some(raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(first) = raw.split(',').next()
+    {
+        let candidate = first.trim();
+        if candidate.parse::<std::net::IpAddr>().is_ok() {
+            return candidate.to_string();
+        }
+    }
+    "127.0.0.1".into()
+}
+
+fn user_agent(headers: &HeaderMap) -> String {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(512)
+        .collect()
+}
+
+fn parse_if_match(headers: &HeaderMap, trace_id: &str) -> ApiResult<i64> {
+    let raw = headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .ok_or_else(|| ApiError::bad_request(trace_id, "缺少 If-Match 版本号"))?;
+    raw.trim_start_matches("W/")
+        .trim_matches('"')
+        .parse::<i64>()
+        .map_err(|_| ApiError::bad_request(trace_id, "If-Match 版本号格式不正确"))
+}
+
+fn require_read(ctx: &AuthContext, trace_id: &str) -> ApiResult<()> {
+    ensure_enrolled(ctx, trace_id)?;
+    if ctx.effective_role == Role::User {
+        return Err(ApiError::forbidden(
+            trace_id,
+            "LINAS-AUTHZ-001",
+            "缺少查看用户列表的权限",
+        ));
+    }
+    Ok(())
+}
+
+fn require_write(ctx: &AuthContext, trace_id: &str) -> ApiResult<()> {
+    ensure_enrolled(ctx, trace_id)?;
+    if !ctx.capabilities.contains(&"system.manage") {
+        return Err(ApiError::forbidden(
+            trace_id,
+            "LINAS-AUTHZ-001",
+            "缺少 system.manage 能力",
+        ));
+    }
+    Ok(())
+}
+
+fn state_error(trace_id: &str, detail: impl Into<String>) -> ApiError {
+    ApiError::new(
+        trace_id,
+        StatusCode::CONFLICT,
+        "LINAS-STATE-001",
+        "当前状态不允许",
+        detail,
+    )
+}
+
+struct TargetUser {
+    id: String,
+    username: String,
+    display_name: String,
+    role: Role,
+    auth_source: String,
+    status: String,
+    version: i64,
+}
+
+async fn target_from_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+) -> Result<Option<TargetUser>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id, username, display_name, role, auth_source, status, version FROM users WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|row| TargetUser {
+        id: row.try_get("id").unwrap_or_default(),
+        username: row.try_get("username").unwrap_or_default(),
+        display_name: row.try_get("display_name").unwrap_or_default(),
+        role: Role::parse(&row.try_get::<String, _>("role").unwrap_or_default()),
+        auth_source: row.try_get("auth_source").unwrap_or_default(),
+        status: row.try_get("status").unwrap_or_default(),
+        version: row.try_get("version").unwrap_or_default(),
+    }))
+}
+
+async fn can_manage_target(
+    state: &AppState,
+    ctx: &AuthContext,
+    target: &TargetUser,
+    allow_admin_self: bool,
+    trace_id: &str,
+) -> ApiResult<Role> {
+    let target_effective = effective_role(&state.pool, &target.id, target.role)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "compute target effective role failed");
+            ApiError::internal(trace_id)
+        })?;
+    if ctx.effective_role == Role::Owner {
+        return Ok(target_effective);
+    }
+    if allow_admin_self && target.id == ctx.user.id {
+        return Ok(target_effective);
+    }
+    if target.role.rank() >= Role::Admin.rank() || target_effective.rank() >= Role::Admin.rank() {
+        return Err(ApiError::forbidden(
+            trace_id,
+            "LINAS-OWNER-REQUIRED",
+            "Admin 不能管理 Admin 或 Owner 账户",
+        ));
+    }
+    Ok(target_effective)
+}
+
+async fn load_user_groups(pool: &SqlitePool, user_id: &str, trace_id: &str) -> ApiResult<(Vec<Value>, Vec<Value>)> {
+    let rows = sqlx::query(
+        "SELECT g.id, g.name, g.description, g.kind, g.gid, g.system_role, g.version, rb.role AS role_binding_role \
+         FROM group_members gm JOIN groups g ON g.id = gm.group_id \
+         LEFT JOIN role_bindings rb ON rb.subject_type = 'group' AND rb.subject_id = g.id \
+         WHERE gm.user_id = ? ORDER BY g.kind DESC, g.name COLLATE NOCASE ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "load target user groups failed");
+        ApiError::internal(trace_id)
+    })?;
+    let mut groups = Vec::with_capacity(rows.len());
+    let mut bindings = Vec::new();
+    for row in &rows {
+        let binding_role: Option<String> = row.try_get("role_binding_role").unwrap_or(None);
+        let group_id: String = row.try_get("id").unwrap_or_default();
+        let group_name: String = row.try_get("name").unwrap_or_default();
+        groups.push(json!({
+            "id": group_id,
+            "name": group_name,
+            "description": row.try_get::<String, _>("description").unwrap_or_default(),
+            "kind": row.try_get::<String, _>("kind").unwrap_or_default(),
+            "gid": row.try_get::<i64, _>("gid").unwrap_or_default(),
+            "system_role": row.try_get::<Option<String>, _>("system_role").unwrap_or(None),
+            "role_binding_role": binding_role,
+            "version": row.try_get::<i64, _>("version").unwrap_or_default()
+        }));
+        if let Some(role) = binding_role {
+            bindings.push(json!({"group_id": group_id, "group_name": group_name, "role": role}));
+        }
+    }
+    Ok((groups, bindings))
+}
+
+async fn load_user_detail(state: &AppState, id: &str, trace_id: &str) -> ApiResult<Value> {
+    let row = sqlx::query(
+        "SELECT id, username, display_name, role, auth_source, status, uid, gid, home_dataset_id, \
+         quota_bytes, used_bytes, mfa_required, mfa_methods, must_change_password, temp_password_expires_at, \
+         failed_login_count, locked_until, last_login_at, password_changed_at, version, created_at, updated_at \
+         FROM users WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "load user detail failed");
+        ApiError::internal(trace_id)
+    })?
+    .ok_or_else(|| ApiError::not_found(trace_id))?;
+    let direct = Role::parse(&row.try_get::<String, _>("role").unwrap_or_default());
+    let effective = effective_role(&state.pool, id, direct)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "compute user detail effective role failed");
+            ApiError::internal(trace_id)
+        })?;
+    let (groups, group_bindings) = load_user_groups(&state.pool, id, trace_id).await?;
+    let mfa_methods: Vec<String> = serde_json::from_str(
+        &row.try_get::<String, _>("mfa_methods").unwrap_or_else(|_| "[]".into()),
+    )
+    .unwrap_or_default();
+    Ok(json!({
+        "id": id,
+        "username": row.try_get::<String, _>("username").unwrap_or_default(),
+        "display_name": row.try_get::<String, _>("display_name").unwrap_or_default(),
+        "role": direct,
+        "effective_role": effective,
+        "auth_source": row.try_get::<String, _>("auth_source").unwrap_or_default(),
+        "status": row.try_get::<String, _>("status").unwrap_or_default(),
+        "uid": row.try_get::<i64, _>("uid").unwrap_or_default(),
+        "gid": row.try_get::<i64, _>("gid").unwrap_or_default(),
+        "home_dataset_id": row.try_get::<Option<String>, _>("home_dataset_id").unwrap_or(None),
+        "quota_bytes": row.try_get::<i64, _>("quota_bytes").unwrap_or_default(),
+        "used_bytes": row.try_get::<i64, _>("used_bytes").unwrap_or_default(),
+        "mfa_required": row.try_get::<i64, _>("mfa_required").unwrap_or(0) != 0,
+        "mfa_methods": mfa_methods,
+        "must_change_password": row.try_get::<i64, _>("must_change_password").unwrap_or(0) != 0,
+        "temp_password_expires_at": row.try_get::<Option<String>, _>("temp_password_expires_at").unwrap_or(None),
+        "failed_login_count": row.try_get::<i64, _>("failed_login_count").unwrap_or_default(),
+        "locked_until": row.try_get::<Option<String>, _>("locked_until").unwrap_or(None),
+        "last_login_at": row.try_get::<Option<String>, _>("last_login_at").unwrap_or(None),
+        "password_changed_at": row.try_get::<Option<String>, _>("password_changed_at").unwrap_or(None),
+        "version": row.try_get::<i64, _>("version").unwrap_or_default(),
+        "created_at": row.try_get::<String, _>("created_at").unwrap_or_default(),
+        "updated_at": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+        "capabilities": effective.capabilities(),
+        "groups": groups,
+        "role_sources": {"direct": direct, "group_bindings": group_bindings}
+    }))
+}
+
+pub async fn list_users(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    Query(params): Query<HashMap<String, String>>,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_read(&ctx, trace_id)?;
+    let allowed = ["page_size", "cursor", "sort", "status", "role", "auth_source"];
+    if let Some(key) = params.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(ApiError::bad_request(trace_id, format!("未知查询参数: {key}")));
+    }
+    let sort = params.get("sort").map(String::as_str).unwrap_or("created_at:desc");
+    let (column, dir) = match sort {
+        "created_at:asc" => ("created_at", "ASC"),
+        "created_at:desc" => ("created_at", "DESC"),
+        "username:asc" => ("username", "ASC"),
+        "username:desc" => ("username", "DESC"),
+        "uid:asc" => ("uid", "ASC"),
+        "uid:desc" => ("uid", "DESC"),
+        _ => return Err(ApiError::bad_request(trace_id, "不支持的排序字段")),
+    };
+    let page_size: usize = match params.get("page_size") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=200).contains(n))
+            .ok_or_else(|| ApiError::bad_request(trace_id, "page_size 允许范围为 1–200"))?,
+        None => 50,
+    };
+    let offset: i64 = match params.get("cursor") {
+        Some(raw) => {
+            let decoded = BASE64URL_NOPAD
+                .decode(raw.as_bytes())
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| ApiError::bad_request(trace_id, "cursor 格式不正确"))?;
+            let parts: Vec<&str> = decoded.split('|').collect();
+            if parts.len() != 3 || parts[0] != "v1" || parts[2] != sort {
+                return Err(ApiError::bad_request(trace_id, "cursor 与当前排序不匹配或格式不正确"));
+            }
+            parts[1]
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| ApiError::bad_request(trace_id, "cursor 偏移无效"))?
+        }
+        None => 0,
+    };
+
+    let mut clauses = Vec::new();
+    let mut binds: Vec<String> = Vec::new();
+    let filters = [
+        ("status", &["active", "disabled", "deleting"][..]),
+        ("role", &["owner", "admin", "operator", "user"][..]),
+        ("auth_source", &["local", "directory"][..]),
+    ];
+    for (name, allowed_values) in filters {
+        if let Some(raw) = params.get(name) {
+            let values: Vec<&str> = raw.split(',').map(str::trim).collect();
+            if values.is_empty() || values.iter().any(|v| v.is_empty() || !allowed_values.contains(v)) {
+                return Err(ApiError::field(trace_id, name, "筛选值不在允许范围内"));
+            }
+            let placeholders = vec!["?"; values.len()].join(",");
+            clauses.push(format!("{name} IN ({placeholders})"));
+            for value in values {
+                binds.push(value.to_string());
+            }
+        }
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let count_sql = format!("SELECT COUNT(*) FROM users{where_sql}");
+    let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
+    for value in &binds {
+        count_query = count_query.bind(value);
+    }
+    let total = count_query.fetch_one(&state.pool).await.map_err(|e| {
+        tracing::error!(error = %e, "count users failed");
+        ApiError::internal(trace_id)
+    })?;
+    let list_sql = format!(
+        "SELECT id FROM users{where_sql} ORDER BY {column} {dir}, id {dir} LIMIT ? OFFSET ?"
+    );
+    let mut list_query = sqlx::query_scalar::<_, String>(&list_sql);
+    for value in &binds {
+        list_query = list_query.bind(value);
+    }
+    let ids = list_query
+        .bind((page_size + 1) as i64)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "list users failed");
+            ApiError::internal(trace_id)
+        })?;
+    let has_more = ids.len() > page_size;
+    let mut items = Vec::with_capacity(ids.len().min(page_size));
+    for id in ids.iter().take(page_size) {
+        items.push(load_user_detail(&state, id, trace_id).await?);
+    }
+    let next_cursor = if has_more {
+        let next_offset = offset + page_size as i64;
+        Some(BASE64URL_NOPAD.encode(format!("v1|{next_offset}|{sort}").as_bytes()))
+    } else {
+        None
+    };
+    Ok(Json(json!({"items": items, "next_cursor": next_cursor, "total": total})))
+}
+
+pub async fn get_user(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    Path(id): Path<String>,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_read(&ctx, trace_id)?;
+    Ok(Json(load_user_detail(&state, &id, trace_id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateUserReq {
+    pub display_name: String,
+}
+
+pub async fn update_user(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+    payload: Result<Json<UpdateUserReq>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    let Json(body) = payload.map_err(|_| ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段"))?;
+    validate_display_name(&body.display_name)
+        .map_err(|reason| ApiError::field(trace_id, "display_name", reason))?;
+    let expected_version = parse_if_match(&headers, trace_id)?;
+    let _guard = state.audit_lock.lock().await;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "begin update user failed");
+        ApiError::internal(trace_id)
+    })?;
+    let target = target_from_tx(&mut tx, &id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "load target user failed");
+            ApiError::internal(trace_id)
+        })?
+        .ok_or_else(|| ApiError::not_found(trace_id))?;
+    let _ = can_manage_target(&state, &ctx, &target, false, trace_id).await?;
+    if target.version != expected_version {
+        drop(tx);
+        let current = load_user_detail(&state, &id, trace_id).await?;
+        return Err(ApiError::new(
+            trace_id,
+            StatusCode::CONFLICT,
+            "LINAS-VERSION-001",
+            "版本冲突",
+            "用户资料已被其他操作修改，请刷新后重试",
+        )
+        .with_extra("version", target.version)
+        .with_extra("current", current));
+    }
+    let current_time = iso(now());
+    sqlx::query("UPDATE users SET display_name = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?")
+        .bind(&body.display_name)
+        .bind(&current_time)
+        .bind(&id)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "update target display name failed");
+            ApiError::internal(trace_id)
+        })?;
+    audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&client_ip(&headers, &state)),
+            user_agent: Some(&user_agent(&headers)),
+            action: "user.profile.updated",
+            resource_type: "user",
+            resource_id: Some(&id),
+            outcome: "success",
+            reason: None,
+            metadata: json!({"field": "display_name", "from": target.display_name, "to": body.display_name}),
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "write user profile audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, "commit update user failed");
+        ApiError::internal(trace_id)
+    })?;
+    Ok(Json(load_user_detail(&state, &id, trace_id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRoleReq {
+    pub role: String,
+}
+
+pub async fn update_user_role(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+    payload: Result<Json<UpdateRoleReq>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    let Json(body) = payload.map_err(|_| ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段"))?;
+    if !matches!(body.role.as_str(), "admin" | "operator" | "user") {
+        return Err(ApiError::field(trace_id, "role", "允许值为 admin、operator、user；Owner 角色不可通过接口授予"));
+    }
+    let expected_version = parse_if_match(&headers, trace_id)?;
+    let new_role = Role::parse(&body.role);
+    let _guard = state.audit_lock.lock().await;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "begin update role failed");
+        ApiError::internal(trace_id)
+    })?;
+    let target = target_from_tx(&mut tx, &id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "load target user failed");
+            ApiError::internal(trace_id)
+        })?
+        .ok_or_else(|| ApiError::not_found(trace_id))?;
+    if target.role == Role::Owner {
+        return Err(ApiError::forbidden(
+            trace_id,
+            "LINAS-OWNER-REQUIRED",
+            "不能修改 Owner 的角色",
+        ));
+    }
+    let target_effective = can_manage_target(&state, &ctx, &target, false, trace_id).await?;
+    if ctx.effective_role != Role::Owner && (new_role == Role::Admin || target.role == Role::Admin || target_effective == Role::Admin) {
+        return Err(ApiError::forbidden(
+            trace_id,
+            "LINAS-OWNER-REQUIRED",
+            "Admin 不能授予或撤销 admin 角色，也不能修改 Admin",
+        ));
+    }
+    if target.version != expected_version {
+        drop(tx);
+        let current = load_user_detail(&state, &id, trace_id).await?;
+        return Err(ApiError::new(
+            trace_id,
+            StatusCode::CONFLICT,
+            "LINAS-VERSION-001",
+            "版本冲突",
+            "用户资料已被其他操作修改，请刷新后重试",
+        )
+        .with_extra("version", target.version)
+        .with_extra("current", current));
+    }
+    if target.role != new_role {
+        let current_time = iso(now());
+        sqlx::query("UPDATE users SET role = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?")
+            .bind(new_role.as_str())
+            .bind(&current_time)
+            .bind(&id)
+            .bind(expected_version)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "update user role failed");
+                ApiError::internal(trace_id)
+            })?;
+        audit::append_tx(
+            &mut tx,
+            AuditEntry {
+                actor_type: "user",
+                actor_id: Some(&ctx.user.id),
+                source_ip: Some(&client_ip(&headers, &state)),
+                user_agent: Some(&user_agent(&headers)),
+                action: "user.role.updated",
+                resource_type: "user",
+                resource_id: Some(&id),
+                outcome: "success",
+                reason: None,
+                metadata: json!({"from": target.role, "to": new_role}),
+            },
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "write role audit failed");
+            ApiError::internal(trace_id)
+        })?;
+    }
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, "commit update role failed");
+        ApiError::internal(trace_id)
+    })?;
+    Ok(Json(load_user_detail(&state, &id, trace_id).await?))
+}
+
+async fn revoke_user_sessions_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: &str,
+    reason: &str,
+    current: &str,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE sessions SET state = 'revoked', revoked_reason = ?, updated_at = ? \
+         WHERE user_id = ? AND state IN ('active', 'pending')",
+    )
+    .bind(reason)
+    .bind(current)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+pub async fn reset_user_password(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    let _guard = state.audit_lock.lock().await;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "begin reset password failed");
+        ApiError::internal(trace_id)
+    })?;
+    let target = target_from_tx(&mut tx, &id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "load target user failed");
+            ApiError::internal(trace_id)
+        })?
+        .ok_or_else(|| ApiError::not_found(trace_id))?;
+    if target.role == Role::Owner {
+        return Err(ApiError::forbidden(
+            trace_id,
+            "LINAS-OWNER-REQUIRED",
+            "不能通过该接口重置 Owner 口令",
+        ));
+    }
+    let _ = can_manage_target(&state, &ctx, &target, false, trace_id).await?;
+    if target.auth_source != "local" {
+        return Err(ApiError::field(
+            trace_id,
+            "auth_source",
+            "目录用户口令请在目录服务器修改，不能本地重置",
+        ));
+    }
+    let temp_password = generate_temp_password();
+    let password_hash = hash_password(&temp_password).map_err(|e| {
+        tracing::error!(error = %e, "hash temporary password failed");
+        ApiError::internal(trace_id)
+    })?;
+    let current_dt = now();
+    let current = iso(current_dt);
+    let expires = iso(current_dt + Duration::hours(24));
+    sqlx::query(
+        "UPDATE users SET password_hash = ?, password_changed_at = ?, must_change_password = 1, \
+         temp_password_expires_at = ?, failed_login_count = 0, locked_until = NULL, version = version + 1, \
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(&password_hash)
+    .bind(&current)
+    .bind(&expires)
+    .bind(&current)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "update temporary password failed");
+        ApiError::internal(trace_id)
+    })?;
+    let revoked = revoke_user_sessions_tx(&mut tx, &id, "password_reset", &current)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "revoke sessions after reset failed");
+            ApiError::internal(trace_id)
+        })?;
+    audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&client_ip(&headers, &state)),
+            user_agent: Some(&user_agent(&headers)),
+            action: "user.password.reset",
+            resource_type: "user",
+            resource_id: Some(&id),
+            outcome: "success",
+            reason: None,
+            metadata: json!({"username": target.username, "revoked_sessions": revoked, "expires_at": expires}),
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "write reset password audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, "commit reset password failed");
+        ApiError::internal(trace_id)
+    })?;
+    Ok(Json(json!({
+        "user_id": id,
+        "username": target.username,
+        "temporary_password": temp_password,
+        "temp_password_expires_at": expires,
+        "must_change_password": true,
+        "revoked_sessions": revoked
+    })))
+}
+
+pub async fn disable_user(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    let _guard = state.audit_lock.lock().await;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "begin disable user failed");
+        ApiError::internal(trace_id)
+    })?;
+    let target = target_from_tx(&mut tx, &id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "load target user failed");
+            ApiError::internal(trace_id)
+        })?
+        .ok_or_else(|| ApiError::not_found(trace_id))?;
+    if target.role == Role::Owner {
+        return Err(ApiError::forbidden(
+            trace_id,
+            "LINAS-OWNER-REQUIRED",
+            "Owner 不可停用",
+        ));
+    }
+    let _ = can_manage_target(&state, &ctx, &target, true, trace_id).await?;
+    if target.status != "active" {
+        return Err(state_error(trace_id, "只有 active 用户可以停用"));
+    }
+    if target.id == ctx.user.id {
+        let others: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, role FROM users WHERE status = 'active' AND id <> ?")
+                .bind(&ctx.user.id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "check other administrators failed");
+                    ApiError::internal(trace_id)
+                })?;
+        let mut another_admin = false;
+        for (other_id, other_role) in others {
+            let other_effective = effective_role(&state.pool, &other_id, Role::parse(&other_role))
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "compute other effective role failed");
+                    ApiError::internal(trace_id)
+                })?;
+            if other_effective.rank() >= Role::Admin.rank() {
+                another_admin = true;
+                break;
+            }
+        }
+        if !another_admin {
+            return Err(ApiError::conflict(
+                trace_id,
+                "停用自己前必须存在另一个 active 的 Admin 或 Owner",
+            ));
+        }
+    }
+    let current = iso(now());
+    sqlx::query("UPDATE users SET status = 'disabled', version = version + 1, updated_at = ? WHERE id = ?")
+        .bind(&current)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "disable user failed");
+            ApiError::internal(trace_id)
+        })?;
+    let revoked = revoke_user_sessions_tx(&mut tx, &id, "account_disabled", &current)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "revoke sessions on disable failed");
+            ApiError::internal(trace_id)
+        })?;
+    audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&client_ip(&headers, &state)),
+            user_agent: Some(&user_agent(&headers)),
+            action: "user.disabled",
+            resource_type: "user",
+            resource_id: Some(&id),
+            outcome: "success",
+            reason: None,
+            metadata: json!({"username": target.username, "revoked_sessions": revoked}),
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "write disable user audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, "commit disable user failed");
+        ApiError::internal(trace_id)
+    })?;
+    Ok(Json(load_user_detail(&state, &id, trace_id).await?))
+}
+
+pub async fn enable_user(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    let _guard = state.audit_lock.lock().await;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "begin enable user failed");
+        ApiError::internal(trace_id)
+    })?;
+    let target = target_from_tx(&mut tx, &id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "load target user failed");
+            ApiError::internal(trace_id)
+        })?
+        .ok_or_else(|| ApiError::not_found(trace_id))?;
+    if target.role == Role::Owner {
+        return Err(ApiError::forbidden(
+            trace_id,
+            "LINAS-OWNER-REQUIRED",
+            "Owner 状态不可通过该接口修改",
+        ));
+    }
+    let _ = can_manage_target(&state, &ctx, &target, false, trace_id).await?;
+    if target.status != "disabled" {
+        return Err(state_error(trace_id, "只有 disabled 用户可以启用"));
+    }
+    let current = iso(now());
+    sqlx::query("UPDATE users SET status = 'active', version = version + 1, updated_at = ? WHERE id = ?")
+        .bind(&current)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "enable user failed");
+            ApiError::internal(trace_id)
+        })?;
+    audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&client_ip(&headers, &state)),
+            user_agent: Some(&user_agent(&headers)),
+            action: "user.enabled",
+            resource_type: "user",
+            resource_id: Some(&id),
+            outcome: "success",
+            reason: None,
+            metadata: json!({"username": target.username}),
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "write enable user audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, "commit enable user failed");
+        ApiError::internal(trace_id)
+    })?;
+    Ok(Json(load_user_detail(&state, &id, trace_id).await?))
+}
+
+pub async fn force_logout_user(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    let _guard = state.audit_lock.lock().await;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "begin force logout failed");
+        ApiError::internal(trace_id)
+    })?;
+    let target = target_from_tx(&mut tx, &id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "load target user failed");
+            ApiError::internal(trace_id)
+        })?
+        .ok_or_else(|| ApiError::not_found(trace_id))?;
+    if target.role == Role::Owner {
+        return Err(ApiError::forbidden(
+            trace_id,
+            "LINAS-OWNER-REQUIRED",
+            "不能通过该接口强制下线 Owner",
+        ));
+    }
+    let _ = can_manage_target(&state, &ctx, &target, false, trace_id).await?;
+    let current = iso(now());
+    let revoked = revoke_user_sessions_tx(&mut tx, &id, "admin_revoked", &current)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "revoke sessions failed");
+            ApiError::internal(trace_id)
+        })?;
+    audit::append_tx(
+        &mut tx,
+        AuditEntry {
+            actor_type: "user",
+            actor_id: Some(&ctx.user.id),
+            source_ip: Some(&client_ip(&headers, &state)),
+            user_agent: Some(&user_agent(&headers)),
+            action: "user.sessions.revoked",
+            resource_type: "user",
+            resource_id: Some(&id),
+            outcome: "success",
+            reason: None,
+            metadata: json!({"username": target.username, "revoked_sessions": revoked}),
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "write force logout audit failed");
+        ApiError::internal(trace_id)
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, "commit force logout failed");
+        ApiError::internal(trace_id)
+    })?;
+    Ok(Json(json!({"user_id": id, "revoked": revoked})))
+}

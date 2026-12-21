@@ -2704,6 +2704,25 @@ pub async fn init_app(
                 .delete(crate::account::delete_avatar)
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024 + 1)),
         )
+        .route("/api/v1/users", get(crate::users::list_users))
+        .route(
+            "/api/v1/users/{id}",
+            get(crate::users::get_user).patch(crate::users::update_user),
+        )
+        .route(
+            "/api/v1/users/{id}/role",
+            axum::routing::put(crate::users::update_user_role),
+        )
+        .route(
+            "/api/v1/users/{id}/reset-password",
+            post(crate::users::reset_user_password),
+        )
+        .route("/api/v1/users/{id}/disable", post(crate::users::disable_user))
+        .route("/api/v1/users/{id}/enable", post(crate::users::enable_user))
+        .route(
+            "/api/v1/users/{id}/revoke-sessions",
+            post(crate::users::force_logout_user),
+        )
         .route("/api/v1/account/password", post(change_password))
         .route("/api/v1/account/sessions", get(list_sessions))
         .route(
