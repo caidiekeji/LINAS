@@ -11,6 +11,7 @@ pub mod policy;
 pub mod request_id;
 pub mod totp;
 pub mod users;
+pub mod system;
 
 use std::sync::Arc;
 

@@ -137,16 +137,23 @@ async fn load_preferences(pool: &SqlitePool, user_id: &str) -> Result<Preference
     let locale_key = format!("user.{user_id}.locale");
     let tz_key = format!("user.{user_id}.tz");
     let prefs_key = format!("user.{user_id}.prefs");
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT key, value FROM system_settings WHERE key IN (?, ?, ?)")
-            .bind(&locale_key)
-            .bind(&tz_key)
-            .bind(&prefs_key)
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, value FROM system_settings WHERE key IN (?, ?, ?, 'system.locale')",
+    )
+    .bind(&locale_key)
+    .bind(&tz_key)
+    .bind(&prefs_key)
+    .fetch_all(pool)
+    .await?;
     let mut prefs = Preferences::default();
     for (key, value) in rows {
-        if key == locale_key {
+        if key == "system.locale" {
+            if let Ok(locale) = serde_json::from_str::<String>(&value)
+                && matches!(locale.as_str(), "zh-CN" | "en-US")
+            {
+                prefs.locale = locale;
+            }
+        } else if key == locale_key {
             if let Ok(locale) = serde_json::from_str::<String>(&value)
                 && matches!(locale.as_str(), "zh-CN" | "en-US")
             {

@@ -2704,6 +2704,18 @@ pub async fn init_app(
                 .delete(crate::account::delete_avatar)
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024 + 1)),
         )
+        .route(
+            "/api/v1/settings/locale",
+            get(crate::system::get_locale).put(crate::system::put_locale),
+        )
+        .route(
+            "/api/v1/settings/device-name",
+            get(crate::system::get_device_name).patch(crate::system::patch_device_name),
+        )
+        .route(
+            "/api/v1/system/identity",
+            get(crate::system::get_system_identity),
+        )
         .route("/api/v1/users", get(crate::users::list_users))
         .route(
             "/api/v1/users/{id}",

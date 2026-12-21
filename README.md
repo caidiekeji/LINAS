@@ -68,6 +68,7 @@ curl http://127.0.0.1:8443/api/v1/health
 - 认证策略（A-33）：`GET/PUT /settings/auth-policy`（`If-Match` 乐观锁、固定项保护、15 分钟 MFA 重验）。
 - 用户组与角色（A-31）：`GET/POST /groups`、`GET/PATCH/DELETE /groups/{id}`、`PUT/DELETE /groups/{id}/role`、`POST/DELETE /groups/{id}/members*`（禁止移除用户主组或最后一个组）。
 - 用户管理（A-30，身份与权限部分）：`GET /users`（状态/角色/认证源筛选、游标分页）、`GET /users/{id}`、`PATCH /users/{id}`（显示名，`If-Match`）、`PUT /users/{id}/role`、`POST /users/{id}/reset-password`、`POST /users/{id}/disable`、`POST /users/{id}/enable`、`POST /users/{id}/revoke-sessions`。Owner 管理全部账户；Admin 仅能管理非 Admin/Owner 的有效角色账户，不能授予/撤销 admin；Operator 只读；重置口令生成 20 字符一次性临时口令（24 小时有效）并撤销全部会话；停用/启用与强制下线均记录审计哈希链。
-- 尚未实现：本地用户创建/删除（原子创建 `home-<username>` ZFS Dataset 依赖 P1 存储 A-07 与特权代理 `linasd-priv`）、A-34/A-35 网络配置、A-95 时间与系统标识、WebAuthn、Web 前端与桌面壳。
+- 时间与系统标识（A-95，非特权部分）：`GET/PUT /settings/locale`（系统默认语言，个人显式语言优先；`If-Match` 乐观锁）、`GET/PATCH /settings/device-name`（设备显示名，1–64 字符且不含控制字符，不改主机名）、`GET /system/identity`（产品名/版本/二进制 SHA-256 构建标识/设备名/主机名/DMI 序列号派生值/machine-id/持久化安装 UUID）；Operator 只读，Admin/Owner 修改并写审计。
+- 尚未实现：本地用户创建/删除（原子创建 `home-<username>` ZFS Dataset 依赖 P1 存储 A-07 与特权代理 `linasd-priv`）、A-95 的 NTP 配置/立即同步/手动设置时间/系统时区落盘（依赖 chrony、 `/etc/localtime` 写权限与 `linasd-priv`）、A-34/A-35 网络配置、WebAuthn、Web 前端与桌面壳。
 
 环境变量：`LINASD_ADDR`（监听地址，默认 `127.0.0.1:8443`）、`LINAS_DATA_DIR`（默认 `./data`）、`LINAS_COOKIE_SECURE`（默认 `true`，本地 HTTP 调试可设 `0`）、`LINAS_TRUST_PROXY`（默认 `false`）、`LINAS_HOSTNAME`（默认读 `/etc/hostname`）。
