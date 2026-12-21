@@ -1,0 +1,34 @@
+[Unit]
+Description=LINAS Control Plane Daemon
+Documentation=file:/usr/share/doc/linas/README.md
+After=network-online.target dbus.service linasd-priv.service
+Wants=network-online.target linasd-priv.service
+Requires=dbus.service
+
+[Service]
+Type=simple
+User=linas
+Group=linas
+Environment=LINAS_DATA_DIR=/system-data
+Environment=LINASD_ADDR=127.0.0.1:8443
+Environment=LINAS_TRUST_PROXY=true
+Environment=LINAS_HOSTNAME=linas
+Environment=LINAS_COOKIE_SECURE=true
+Environment=LINAS_WEBAUTHN_RP_ID=linas.local
+Environment=LINAS_WEBAUTHN_ORIGINS=https://linas.local
+ExecStart=/usr/lib/linas/linasd
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/system-data
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

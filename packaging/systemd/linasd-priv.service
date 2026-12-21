@@ -1,8 +1,8 @@
 [Unit]
 Description=LINAS privileged helper (org.linas.Priv1)
 Documentation=file:/usr/share/doc/linas/README.md
-After=dbus-system-bus.target
-Requires=dbus-system-bus.target
+After=dbus.service
+Requires=dbus.service
 
 [Service]
 Type=dbus
@@ -13,7 +13,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
-ReadWritePaths=/etc/localtime /etc/timezone /etc/chrony/conf.d /etc/chrony /etc/hostname /etc/hosts
+ReadWritePaths=/etc
 Restart=on-failure
 RestartSec=2
 

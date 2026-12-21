@@ -14,10 +14,15 @@ async fn main() {
         }
     };
     let address = std::env::var("LINAS_PRIV_BUS_ADDRESS").ok();
-    if let Err(error) = serve(config, address.as_deref()).await {
-        tracing::error!(%error, "linasd-priv 启动失败");
-        std::process::exit(1);
-    }
+    // Keep the zbus Connection alive for the lifetime of the daemon: dropping
+    // it releases org.linas.Priv1 and makes systemd's Type=dbus unit stop.
+    let _connection = match serve(config, address.as_deref()).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            tracing::error!(%error, "linasd-priv 启动失败");
+            std::process::exit(1);
+        }
+    };
     tracing::info!("linasd-priv 已连接到 D-Bus");
     let _ = tokio::signal::ctrl_c().await;
 }

@@ -3,3 +3,8 @@
 /apps/web/dist
 .env
 *.log
+
+/image/.cache/
+/image/out/
+/image/__pycache__/
+/image/build.log

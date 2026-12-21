@@ -1,0 +1,22 @@
+#!/bin/sh
+# Generates a device-local self-signed certificate on first boot. Never ship a
+# shared private key inside the image.
+set -eu
+
+dir=/etc/nginx/tls
+mkdir -p "$dir"
+chmod 700 "$dir"
+
+if [ -s "$dir/linas.key" ] && [ -s "$dir/linas.crt" ]; then
+    exit 0
+fi
+
+umask 077
+openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -days 825 \
+    -subj "/CN=linas.local/O=LINAS" \
+    -addext "subjectAltName=DNS:linas.local,DNS:linas,IP:127.0.0.1,IP:::1" \
+    -keyout "$dir/linas.key" \
+    -out "$dir/linas.crt"
+chmod 600 "$dir/linas.key"
+chmod 644 "$dir/linas.crt"

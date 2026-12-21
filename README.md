@@ -48,6 +48,17 @@ LINAS/
 - 应用：应用仓库、Docker 容器、Compose 子集、KVM 虚拟机、下载中心。
 - 备份：restic、rclone、ZFS send/receive、配置备份与恢复演练。
 - 不含：ARM64 首发、多节点 HA、在线迁移、AD 域控制器、官方中心化中继云、原生移动/TV 客户端、多租户计费、Office 套件、视频监控、S3 对象存储。
+## 刷机镜像
+
+可直接写入 U 盘/系统盘并经 x86_64 UEFI 启动的镜像构建脚本、产物校验值、写入步骤与已验证范围见
+[image/README.md](image/README.md)。构建命令：
+
+```bash
+python3 image/build.py --size-gib 32
+```
+
+产物输出到 `image/out/linas-0.1.0-amd64-32g.img.gz`（解压后 32 GiB raw 镜像）。
+
 ## 开发与运行
 
 要求 Rust stable 工具链与 Cargo（见 `rust-toolchain.toml`）。

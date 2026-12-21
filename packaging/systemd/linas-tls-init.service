@@ -1,0 +1,14 @@
+[Unit]
+Description=LINAS first-boot TLS certificate generation
+Before=nginx.service
+ConditionPathExists=!/etc/nginx/tls/linas.crt
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/linas/linas-tls-init
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
