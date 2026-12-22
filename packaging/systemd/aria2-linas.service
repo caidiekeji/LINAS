@@ -1,0 +1,18 @@
+[Unit]
+Description=LINAS aria2 download engine (loopback RPC)
+After=network.target
+
+[Service]
+Type=simple
+User=linas
+Group=linas
+Environment=LINAS_ARIA2_SECRET=linas-aria2-local
+ExecStart=/usr/bin/aria2c --enable-rpc --rpc-listen-all=false --rpc-listen-port=6800 \
+  --rpc-secret=linas-aria2-local --dir=/system-data/downloads --continue=true \
+  --max-concurrent-downloads=5 --file-allocation=none --summary-interval=0 --quiet=true
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

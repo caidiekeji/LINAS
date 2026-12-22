@@ -1,0 +1,32 @@
+[Unit]
+Description=LINAS local graphical desktop (cage kiosk)
+After=systemd-user-sessions.service linasd.service nginx.service
+Wants=linasd.service nginx.service
+Conflicts=getty@tty1.service
+Before=display-manager.service
+
+[Service]
+Type=simple
+User=linas
+Group=linas
+SupplementaryGroups=video render input audio
+PAMName=cage
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+Environment=HOME=/var/lib/linas-desktop
+Environment=XDG_RUNTIME_DIR=/run/linas-desktop
+Environment=XDG_CONFIG_HOME=/var/lib/linas-desktop/config
+Environment=XDG_CACHE_HOME=/var/lib/linas-desktop/cache
+Environment=XDG_DATA_HOME=/var/lib/linas-desktop/data
+Environment=WLR_RENDERER=pixman
+RuntimeDirectory=linas-desktop
+RuntimeDirectoryMode=0700
+StateDirectory=linas-desktop
+ExecStartPre=/usr/bin/mkdir -p /var/lib/linas-desktop/config /var/lib/linas-desktop/cache /var/lib/linas-desktop/data
+ExecStart=/usr/lib/linas/linas-desktop
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

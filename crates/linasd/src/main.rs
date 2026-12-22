@@ -10,7 +10,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let config = Config::from_env();
     let addr = config.addr;
-    let (app, _state) = linasd::init_app(config).await?;
+    let (app, state) = linasd::init_app(config).await?;
+    linasd::security::spawn_background(state).await;
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(%addr, "linasd listening");
 

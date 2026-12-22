@@ -17,7 +17,7 @@
 ```text
 ┌─────────────────────────────────────────────────────────────────────┐
 │ 表现层                                                              │
-│  Qt 6/QML 桌面壳（labwc + QtWebEngine）  │  Vue 3 Web/PWA（浏览器）  │
+│  浏览器桌面宿主（桌面壳 + 同源应用窗口）│  Nginx 静态/反代入口      │
 ├─────────────────────────────────────────────────────────────────────┤
 │ 接入层（仅本机回环）                                                │
 │  Axum HTTP/1.1+WebSocket `/api/v1`、`/api/v1/ws`、静态资源          │
@@ -65,7 +65,7 @@
 | NixOS | 4 | 4 | 3 | 4 | 4 | 3.80 | 淘汰：可复现优势明显，但运维团队与社区教程少，设备驱动与闭源固件接入成本高 |
 | Buildroot/Yocto | 3 | 3 | 2 | 5 | 5 | 3.35 | 淘汰：镜像最小但桌面栈、容器、虚拟机与社区安全更新需自行长期维护 |
 
-**结论**：Debian 13 stable 作为用户态基线。内核选择 Debian 13 提供的 Linux 6.12 LTS 系列，不自行追新；OpenZFS 2.4 系列（官方发布页 2026-12-03 当前版本 2.4.5）以 DKMS 方式针对所选精确内核构建并回归测试，若需要回退则锁定 2.3.9 LTS 并保持池 `compatibility` 特性不高于 2.3，此回退方案记录在构建清单。Debian 桌面不安装全套 GNOME/KDE，仅以 `--no-install-recommends` 构建最小系统加 Qt/Wayland 组件。
+**结论**：Debian 13 stable 作为用户态基线。内核选择 Debian 13 提供的 Linux 6.12 LTS 系列，不自行追新；OpenZFS 2.4 系列（官方发布页 2026-12-03 当前版本 2.4.5）以 DKMS 方式针对所选精确内核构建并回归测试，若需要回退则锁定 2.3.9 LTS 并保持池 `compatibility` 特性不高于 2.3，此回退方案记录在构建清单。Debian 基础系统不安装本地图形桌面、cage/kiosk 或 Qt/Wayland 组件；桌面通过浏览器访问 Nginx 暴露的端口提供。
 
 ### 3.2 数据文件系统与卷管理
 
@@ -93,18 +93,17 @@
 
 **结论**：控制面为单个 Rust 二进制 `linasd` 加特权代理 `linasd-priv`；异步模型 Tokio；HTTP 框架 Axum + Tower 中间件；序列化 serde；校验 `validator` 风格自研与 JSON Schema 生成；错误类型 `thiserror`；OpenAPI 3.1 文档由代码注解决定并做契约测试。禁止把业务逻辑卸载到 Python/Node 运行时；媒体推理通过 ONNX Runtime C API 与 FFmpeg 命令行白名单参数调用。
 
-### 3.4 本地桌面与前端
+### 3.4 桌面与前端
 
-候选：Qt 6/QML + labwc + QtWebEngine；GTK 4 + GNOME Shell；KDE Plasma；Electron 自建。
+候选：浏览器访问的 Web 桌面宿主；本地 Qt/Wayland 桌面壳；Electron 桌面壳。
 
 | 候选 | 功能匹配 30% | 稳定性 25% | 生态维护 15% | 资源占用 15% | 许可分发 15% | 加权分 | 结论 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qt 6/QML + labwc + QtWebEngine | 5 | 4 | 4 | 5 | 4 | 4.55 | 采用：QML 写系统壳与系统监视器轻量，QtWebEngine 直接承载 Vue 应用，Wayland 合成器仅需 labwc，不引入完整桌面环境；Qt 6 采用 LGPLv3 动态链接并附带许可声明 |
-| GTK 4 + GNOME Shell | 3 | 4 | 4 | 2 | 5 | 3.45 | 淘汰：GNOME Shell 改写成本与内存占用高，NAS 桌面仅需壳层与应用复用 |
-| KDE Plasma | 3 | 4 | 4 | 2 | 5 | 3.45 | 淘汰：组件与配置项庞大，产品可控性差 |
-| Electron 自建 | 5 | 3 | 4 | 2 | 5 | 4.05 | 淘汰：与浏览器部分重复，常驻内存高，Wayland 输入法与会话集成仍需自研 |
+| 浏览器 Web 桌面宿主 | 5 | 5 | 5 | 5 | 5 | 5.00 | 采用：顶栏、Dock、桌面图标、小组件、浮动窗口、启动器、通知/控制中心、锁屏与独立登录全部由浏览器端口提供，免本地合成器与 kiosk |
+| Qt 6/QML + labwc + QtWebEngine | 3 | 4 | 4 | 4 | 4 | 3.65 | 淘汰：需要本地图形会话与额外系统组件，且用户在需求澄清中明确要求浏览器端口访问桌面，不采用本地 Qt 壳或 cage kiosk |
+| Electron 自建 | 3 | 3 | 4 | 2 | 5 | 3.25 | 淘汰：与浏览器桌面宿主重复，常驻资源高，仍需处理跨平台打包与更新 |
 
-**结论**：桌面 = greetd 登录 → labwc（Wayland）→ `linas-desktop-shell`（Qt 6.8 LTS，QML + QtQuick Controls 2 自绘）→ 内嵌 QtWebEngineView 加载本地 `/` 的 Vue 应用；系统托盘、顶栏、通知、启动器、系统监视器、关机对话框为原生 QML；文件管理器、相册、设置这些应用全部复用 Web 前端。**一套代码多端**：`apps/web` 为唯一前端工程，Vue 3 + TypeScript + Vite + Pinia + Vue Router，UI 组件自建（基于 CSS 变量与设计令牌）；`apps/desktop-shell` 只负责窗口管理、外框、调用 `/api/v1` 与嵌入 WebView，不复制业务页面。使用 Wayland 输入法支持通过 `fcitx5` 不预装，默认英文键盘与中文拼音可选安装包；窗口统一 client-side decorations（labwc 配置 XDG decoration）。
+**结论**：桌面采用浏览器端口访问的完整 Web 桌面系统（macOS 启发的空间模型 + LINAS 浅色青色视觉）。`web/index.html` 作为桌面宿主，`web/desktop.css` 定义桌面、窗口、Dock、启动器、面板、登录与锁屏样式，`web/desktop.js` 实现窗口管理（移动、8 向缩放、最小化/最大化、左右分屏、z-order、Alt+Tab、几何与会话恢复）、桌面图标、四类真实数据小组件、初始化清单、启动器/全局搜索、通知中心、控制中心、用户菜单、任务中心、帮助与诊断、独立登录/MFA/锁屏。每个业务应用以同源 `<iframe src="/desktop?app=<id>#/<id>">` 载入，保留已有 30 个左右管理视图和自带工具栏；`web/app.js` 在 `APP_MODE` 下隐藏传统侧栏，通过 `postMessage` 与父窗口同步主题、路由标题、断线重同步、文件定位高亮、告警定位与会话失效。静态资源通过 Nginx `try_files` 回退到 `index.html`，壁纸从 `web/wallpapers/` 随 `copy_tree(web)` 进入镜像；镜像构建不再注入 `linas-desktop` 或 `linas-desktop.service`。移动端在同一桌面内切换单列全屏应用、44px 触控目标、16px 输入与 safe-area 底部 Dock。本轮为桌面壳与窗口化应用实现，PRD 中通用任务队列、用户通知模型、应用升级治理等尚未闭环的条目继续按 91-scope/90-open 跟踪，不因桌面壳完成而宣称 PRD 全量完成。
 
 ### 3.5 虚拟化与容器运行时
 
@@ -159,7 +158,7 @@
 | T-38 | 反向代理 | Nginx（stable 分支，Debian 安全更新） | SNI 分流、TLS 终结、`auth_request` 转发到 linasd 内部鉴权接口、WebSocket、自定义头、配置 `nginx -t` 校验后热重载 | Caddy 自动 HTTPS 方便但动态权限网关需插件；Envoy 运维复杂；不选 |
 | T-39 | 指标与监控 | Prometheus（本机回环，TSDB 保留由 linasd 配置与降采样查询层补充）+ node_exporter + 自写 `linas-exporter` | Prometheus 负责原始采集与查询；node_exporter 采主机指标；`linas-exporter` 暴露 ZFS 池/Dataset、SMART、任务、服务与 UPS 自定义指标；历史保留与导出由 linasd 的 `metrics` 服务实现 TSDB 管理 | VictoriaMetrics 资源更低但引入第二查询语言与打包面；自研 TSDB 风险高；不选 |
 | T-40 | 前端框架 | Vue 3 + TypeScript + Vite + Pinia + Vue Router；CSS 变量设计令牌；ECharts 绘图；video.js + hls.js 播放 HLS；Monaco Editor 编辑 Compose YAML；Workbox PWA | 与桌面 QtWebEngine（Chromium）与主流浏览器兼容；组件自建避免重型 UI 库锁定 | React 同样可行但团队选定 Vue；不使用 Next.js/SSR（NAS 本地无 Node SSR 需求）；不选 |
-| T-41 | 桌面壳 | Qt 6.8 LTS（QML/Qt Quick）+ labwc + greetd + QtWebEngine + `qt6-wayland` | 轻量 Wayland 合成器、窗口边框自绘、QML 动画；QtWebEngine 复用 Web 前端；Qt 许可采用 LGPL 动态链接 | Electron 重；GNOME/KDE 重；不选 |
+| T-41 | 桌面壳 | 浏览器 Web 桌面宿主：原生 DOM/CSS/JS（`web/index.html`、`web/desktop.css`、`web/desktop.js`），业务视图通过同源 iframe 隔离窗口 | macOS 启发空间模型：顶栏、Dock、桌面图标、小组件、浮动窗口、启动器、通知/控制中心、登录/锁屏；不依赖本地图形会话与 kiosk，浏览器端口即完整桌面 | Qt/labwc 需本地图形组件且不符合浏览器端口要求；Electron 重；不选 |
 | T-42 | 图片处理 | libvips + libheif + libraw + ExifTool（只读 EXIF 元数据） | libvips 低内存缩略图与 AVIF/HEIC 解码；libraw 解 RAW 预览；ExifTool 提取 EXIF/XMP 元数据 | ImageMagick 内存与安全面大；不选 |
 | T-43 | 视频与转码 | FFmpeg + FFprobe（系统安全更新） + Intel VAAPI/QSV、AMD VAAPI、NVIDIA NVENC/NVDEC（驱动可选） | 全格式探测、转码、HLS 分片；硬件编码按设备探测启用；CPU x264/x265 回退 | GStreamer 管线调试复杂；不选 |
 | T-44 | 本地 AI | ONNX Runtime（CPU 与可选 CUDA、ROCm；不使用 DirectML）；OpenCLIP/SigLIP 图像文本向量模型；SCRFD + ArcFace 人脸检测与特征；Tesseract 5 OCR | 本地离线推理，不依赖云端；模型包由应用仓库签名分发；向量索引使用 `sqlite-vec`（嵌入 SQLite） | 不选云端视觉 API；不选 PyTorch 运行时（体积大、依赖 GPU 栈复杂）；模型统一 ONNX 导出并校验哈希 |
@@ -224,7 +223,7 @@
 | `apps/web/src/modules/account` | F-80..F-83 个人资料、安全、会话、配额与活动 |
 | `apps/web/src/modules/admin` | F-01..F-07 中桌面壳对应的系统设置入口；后台 A-01..A-101 的页面全部在此，按路由懒加载 |
 | `apps/web/src/platform` | PWA 安装、Service Worker、推送（站内 Web Notification）、离线页、存储配额提示 |
-| `apps/desktop-shell` | Qt 6/QML 壳：面板、启动器、窗口管理、系统监视器、设置、会话锁屏；通过 QWebEngineView 加载 `https://127.0.0.1/` 并注入桌面桥接（仅公开受控 QWebChannel 对象） |
+| `web/desktop.*` | 浏览器桌面宿主：顶栏、Dock、桌面图标、小组件、窗口管理、启动器/全局搜索、通知/控制中心、任务中心、帮助、登录与锁屏；业务应用在同源 iframe 中加载并经由 `postMessage` 同步主题、路由与定位 |
 | `packages/api-types` | 由 `linasd` 导出的 OpenAPI 3.1 生成的 TypeScript 类型；CI 校验无漂移 |
 | `packages/error-catalog` | E-01..E-60 的 code、i18n key、HTTP 状态生成文件 |
 

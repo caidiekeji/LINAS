@@ -1,0 +1,765 @@
+use axum::{
+    Extension, Json,
+    extract::{Path as AxPath, State},
+    http::{HeaderMap, StatusCode},
+};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use sqlx::Row;
+
+use crate::{
+    AppState,
+    error::{ApiError, ApiResult},
+    monitor::Metrics,
+    nas_common::{NasJson, audit_action, bad_cmd_error, iso_now, new_id, priv_exec, priv_write_file, require_cap, row_opt_str, row_str, valid_name},
+    request_id::RequestId,
+};
+
+type HmacSha256 = Hmac<Sha256>;
+fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+
+// ---------------- Notifications ----------------
+
+async fn send_notification_row(state: &AppState, row: &sqlx::sqlite::SqliteRow, severity: &str, title: &str, body: &str) -> Result<(), String> {
+    let id = row_str(row, "id");
+    let kind = row_str(row, "kind");
+    let name = row_str(row, "name");
+    let config: Value = serde_json::from_str(&row_str(row, "config_json")).unwrap_or_else(|_| json!({}));
+    let secret = row_opt_str(row, "secret_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    let event_id = new_id(); let now = iso_now();
+    let payload = json!({"event": "linas.alert", "severity": severity, "title": title, "message": body, "notification": name, "timestamp": now}).to_string();
+    let result: Result<Value, String> = match kind.as_str() {
+        "webhook" => {
+            let url = config["url"].as_str().unwrap_or("").to_string();
+            if !url.starts_with("http://") && !url.starts_with("https://") { Err("Webhook URL 必须以 http:// 或 https:// 开头".into()) } else {
+                let mut headers = vec!["-H".to_string(), "Content-Type: application/json".to_string()];
+                if !secret.is_empty() {
+                    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| "HMAC 初始化失败")?;
+                    mac.update(payload.as_bytes());
+                    let sig = format!("sha256={}", hex(&mac.finalize().into_bytes()));
+                    headers.push("-H".into()); headers.push(format!("X-Linas-Signature: {sig}"));
+                }
+                let payload_path = format!("/run/linas/notify-{event_id}.json");
+                priv_write_file(state, &payload_path, &payload, 0o600, "notification").await.map_err(|_| "无法写入通知临时文件".to_string())?;
+                let mut args = vec!["-sS".to_string(), "-o".to_string(), "/dev/null".to_string(), "-w".to_string(), "%{http_code}".to_string(), "--max-time".to_string(), "10".to_string(), "-X".to_string(), "POST".to_string()];
+                args.extend(headers); args.extend(["--data-binary".into(), format!("@{payload_path}"), url]);
+                let out = priv_exec(state, "curl", &args, None, "notification").await.map_err(|_| "执行 curl 失败".to_string())?;
+                let _ = tokio::fs::remove_file(&payload_path).await;
+                let code: u16 = out.stdout.trim().parse().unwrap_or(0);
+                if out.ok && (200..300).contains(&code) { Ok(json!({"http_status": code})) } else { Err(format!("Webhook 返回 HTTP {code} {}", out.stderr.trim())) }
+            }
+        }
+        "email" => {
+            let host = config["smtp_host"].as_str().unwrap_or("").to_string();
+            let port = config["smtp_port"].as_u64().unwrap_or(465);
+            let from = config["from"].as_str().unwrap_or("").to_string();
+            let recipients: Vec<String> = config["to"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let username = config["username"].as_str().unwrap_or("").to_string();
+            if host.is_empty() || from.is_empty() || recipients.is_empty() { Err("SMTP 配置缺少 smtp_host、from 或 to".into()) } else {
+                let mut cfg = format!("url = \"smtps://{host}:{port}\"\nmail-from = \"{from}\"\nmail-rcpt = \"{}\"\n", recipients[0]);
+                for r in recipients.iter().skip(1) { cfg.push_str(&format!("mail-rcpt = \"{r}\"\n")); }
+                if !username.is_empty() { cfg.push_str(&format!("user = \"{username}:{}\"\n", secret.replace('"', ""))); }
+                priv_write_file(state, &format!("/run/linas/mail-{event_id}.cfg"), &cfg, 0o600, "notification").await.map_err(|_| "无法写入邮件配置".to_string())?;
+                let body_path = format!("/run/linas/mail-{event_id}.txt"); priv_write_file(state, &body_path, &format!("Subject: [{severity}] {title}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"), 0o600, "notification").await.map_err(|_| "无法写入邮件正文".to_string())?;
+                let out = priv_exec(state, "curl", &["-sS".into(), "--max-time".into(), "20".into(), "-K".into(), format!("/run/linas/mail-{event_id}.cfg"), "--upload-file".into(), body_path.clone()], None, "notification").await.map_err(|_| "执行 SMTP 发送失败".to_string())?;
+                let _ = tokio::fs::remove_file(&format!("/run/linas/mail-{event_id}.cfg")).await; let _ = tokio::fs::remove_file(&body_path).await;
+                if out.ok { Ok(json!({"smtp": host})) } else { Err(format!("SMTP 发送失败: {}", out.stderr.trim())) }
+            }
+        }
+        _ => Ok(json!({"in_app": true})),
+    };
+    let (status, error, sent_at) = match result { Ok(_) => ("sent", None, Some(iso_now())), Err(e) => ("failed", Some(e), None) };
+    let _ = sqlx::query("INSERT INTO notification_events (id, notification_id, severity, title, body, status, error, created_at, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&event_id).bind(&id).bind(severity).bind(title).bind(body).bind(status).bind(&error).bind(&now).bind(&sent_at).execute(&state.pool).await;
+    match status { "sent" => Ok(()), _ => Err(error.unwrap_or_default()) }
+}
+
+fn severity_rank(s: &str) -> u8 { match s { "critical" => 3, "warning" => 2, "info" => 1, _ => 0 } }
+
+pub async fn notify_event(state: &AppState, severity: &str, title: &str, body: &str) {
+    let rows = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE enabled = 1").fetch_all(&state.pool).await.unwrap_or_default();
+    for row in rows {
+        if severity_rank(severity) < severity_rank(&row_str(&row, "min_severity")) { continue; }
+        let _ = send_notification_row(state, &row, severity, title, body).await;
+    }
+}
+
+pub async fn list_notifications(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    let rows = sqlx::query("SELECT id, kind, name, config_json, min_severity, enabled, created_at FROM notifications ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "kind": row_str(&r,"kind"), "name": row_str(&r,"name"), "config": serde_json::from_str::<Value>(&row_str(&r,"config_json")).unwrap_or(json!({})), "min_severity": row_str(&r,"min_severity"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "created_at": row_str(&r,"created_at")})).collect();
+    let events = sqlx::query("SELECT id, notification_id, severity, title, body, status, error, created_at, sent_at FROM notification_events ORDER BY created_at DESC LIMIT 100").fetch_all(&state.pool).await.unwrap_or_default();
+    let events: Vec<Value> = events.into_iter().map(|r| json!({"id": row_str(&r,"id"), "notification_id": row_opt_str(&r,"notification_id"), "severity": row_str(&r,"severity"), "title": row_str(&r,"title"), "body": row_str(&r,"body"), "status": row_str(&r,"status"), "error": row_opt_str(&r,"error"), "created_at": row_str(&r,"created_at"), "sent_at": row_opt_str(&r,"sent_at")})).collect();
+    Ok(Json(json!({"items": items, "events": events})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationReq { pub kind: String, pub name: String, #[serde(default)] pub config: Value, pub secret: Option<String>, #[serde(default = "default_min_sev")] pub min_severity: String, #[serde(default = "default_true")] pub enabled: bool }
+fn default_min_sev() -> String { "warning".into() } fn default_true() -> bool { true }
+
+pub async fn create_notification(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<NotificationReq>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    if !matches!(body.kind.as_str(), "webhook" | "email" | "inapp") { return Err(ApiError::field(trace, "kind", "kind 允许 webhook、email、inapp")); }
+    if !valid_name(&body.name, 80) || body.name.trim().is_empty() { return Err(ApiError::field(trace, "name", "通知名称不合法")); }
+    if !matches!(body.min_severity.as_str(), "info" | "warning" | "critical") { return Err(ApiError::field(trace, "min_severity", "min_severity 允许 info、warning、critical")); }
+    if !body.config.is_object() { return Err(ApiError::field(trace, "config", "config 必须是 JSON 对象")); }
+    if body.kind == "webhook" {
+        let url = body.config["url"].as_str().unwrap_or("");
+        if !url.starts_with("http://") && !url.starts_with("https://") { return Err(ApiError::field(trace, "config", "Webhook 需要合法的 http(s) url")); }
+    }
+    if body.kind == "email" {
+        if body.config["smtp_host"].as_str().unwrap_or("").is_empty() || body.config["from"].as_str().unwrap_or("").is_empty() || body.config["to"].as_array().map(|a| a.is_empty()).unwrap_or(true) { return Err(ApiError::field(trace, "config", "邮件通知需要 smtp_host、from、to")); }
+    }
+    let secret_enc = match &body.secret { Some(s) if !s.is_empty() => Some(state.master_key.seal(s.as_bytes()).map_err(|_| internal(trace))?), _ => None };
+    let id = new_id(); let now = iso_now();
+    sqlx::query("INSERT INTO notifications (id, kind, name, config_json, secret_enc, min_severity, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&id).bind(&body.kind).bind(&body.name).bind(body.config.to_string()).bind(&secret_enc).bind(&body.min_severity).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "notification.create", "notification", Some(&id), json!({"kind": body.kind, "name": body.name})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "name": body.name, "kind": body.kind}))))
+}
+
+pub async fn delete_notification(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    let res = sqlx::query("DELETE FROM notifications WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    if res.rows_affected() == 0 { return Err(nf(trace, "通知渠道")); }
+    audit_action(&state, &headers, &ctx, "notification.delete", "notification", Some(&id), json!({})).await;
+    Ok(Json(json!({"deleted": true, "id": id})))
+}
+
+pub async fn test_notification(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    let row = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "通知渠道"))?;
+    let res = send_notification_row(&state, &row, "info", "LINAS 通知测试", "这是一条来自 LINAS 的测试通知").await;
+    audit_action(&state, &headers, &ctx, "notification.test", "notification", Some(&id), json!({"ok": res.is_ok()})).await;
+    match res { Ok(_) => Ok(Json(json!({"ok": true}))), Err(e) => Ok(Json(json!({"ok": false, "error": e}))) }
+}
+
+// ---------------- Alert rules ----------------
+
+pub async fn list_alert_rules(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let rows = sqlx::query("SELECT id, metric, operator, threshold, duration_seconds, severity, enabled, created_at, updated_at FROM alert_rules ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "metric": row_str(&r,"metric"), "operator": row_str(&r,"operator"), "threshold": r.try_get::<f64,_>("threshold").unwrap_or(0.0), "duration_seconds": r.try_get::<i64,_>("duration_seconds").unwrap_or(60), "severity": row_str(&r,"severity"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "created_at": row_str(&r,"created_at"), "updated_at": row_str(&r,"updated_at")})).collect();
+    Ok(Json(json!({"items": items, "metrics": ["cpu_pct", "mem_pct", "disk_pct", "load1", "temperature_c", "uptime_secs"]})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertRuleReq { pub metric: String, #[serde(default = "default_op")] pub operator: String, pub threshold: f64, #[serde(default = "default_dur")] pub duration_seconds: i64, #[serde(default = "default_sev")] pub severity: String, #[serde(default = "default_true")] pub enabled: bool }
+fn default_op() -> String { ">".into() } fn default_dur() -> i64 { 60 } fn default_sev() -> String { "warning".into() }
+
+pub async fn create_alert_rule(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<AlertRuleReq>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    if !matches!(body.metric.as_str(), "cpu_pct" | "mem_pct" | "disk_pct" | "load1" | "temperature_c" | "uptime_secs") { return Err(ApiError::field(trace, "metric", "不支持的指标")); }
+    if !matches!(body.operator.as_str(), ">" | ">=" | "<" | "<=") { return Err(ApiError::field(trace, "operator", "operator 允许 >、>=、<、<=")); }
+    if !body.threshold.is_finite() { return Err(ApiError::field(trace, "threshold", "阈值必须是有限数字")); }
+    if !(0..=86400).contains(&body.duration_seconds) { return Err(ApiError::field(trace, "duration_seconds", "持续时间允许 0–86400 秒")); }
+    if !matches!(body.severity.as_str(), "warning" | "critical") { return Err(ApiError::field(trace, "severity", "severity 允许 warning、critical")); }
+    let id = new_id(); let now = iso_now();
+    sqlx::query("INSERT INTO alert_rules (id, metric, operator, threshold, duration_seconds, severity, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&id).bind(&body.metric).bind(&body.operator).bind(body.threshold).bind(body.duration_seconds).bind(&body.severity).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "alert_rule.create", "alert_rule", Some(&id), json!({"metric": body.metric, "threshold": body.threshold})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id}))))
+}
+
+pub async fn delete_alert_rule(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    let res = sqlx::query("DELETE FROM alert_rules WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    if res.rows_affected() == 0 { return Err(nf(trace, "告警规则")); }
+    audit_action(&state, &headers, &ctx, "alert_rule.delete", "alert_rule", Some(&id), json!({})).await;
+    Ok(Json(json!({"deleted": true, "id": id})))
+}
+
+fn compare(value: f64, op: &str, threshold: f64) -> bool {
+    match op { ">" => value > threshold, ">=" => value >= threshold, "<" => value < threshold, "<=" => value <= threshold, _ => false }
+}
+
+pub async fn evaluate_custom_rules(state: &AppState, m: &Metrics) {
+    let mem_pct = if m.mem_total > 0 { m.mem_used as f64 / m.mem_total as f64 * 100.0 } else { 0.0 };
+    let disk_pct = if m.disk_total > 0 { m.disk_used as f64 / m.disk_total as f64 * 100.0 } else { 0.0 };
+    let metric_value = |metric: &str| -> Option<f64> {
+        match metric { "cpu_pct" => Some(m.cpu_pct), "mem_pct" => Some(mem_pct), "disk_pct" => Some(disk_pct), "load1" => Some(m.load1), "temperature_c" => m.temperature_c, "uptime_secs" => Some(m.uptime_secs as f64), _ => None }
+    };
+    let rows = sqlx::query("SELECT id, metric, operator, threshold, duration_seconds, severity FROM alert_rules WHERE enabled = 1").fetch_all(&state.pool).await.unwrap_or_default();
+    for r in rows {
+        let id = row_str(&r, "id"); let metric = row_str(&r, "metric"); let op = row_str(&r, "operator"); let threshold = r.try_get::<f64,_>("threshold").unwrap_or(0.0); let severity = row_str(&r, "severity");
+        let Some(value) = metric_value(&metric) else { continue; };
+        let active = compare(value, &op, threshold);
+        let summary = format!("自定义告警规则 {metric} {op} {threshold}（当前 {value:.2}）");
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alerts WHERE rule_id = ? AND state IN ('active','acknowledged')").bind(&id).fetch_one(&state.pool).await.unwrap_or(0);
+        crate::monitor::evaluate_threshold(state, &id, "custom", &metric, &summary, active, json!({"metric": metric, "value": value, "threshold": threshold, "operator": op}), &severity).await;
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alerts WHERE rule_id = ? AND state IN ('active','acknowledged')").bind(&id).fetch_one(&state.pool).await.unwrap_or(0);
+        if active && before == 0 && after > 0 { notify_event(state, &severity, &summary, &format!("规则 {id} 触发，当前值 {value:.2}")).await; }
+    }
+}
+
+// ---------------- ClamAV scan & quarantine ----------------
+
+async fn scan_binary(state: &AppState, trace: &str) -> String {
+    // clamdscan 更快且复用病毒库；daemon 未就绪时回退到 clamscan。
+    let probe = priv_exec(state, "clamdscan", &["--version".into()], None, trace).await;
+    if probe.as_ref().map(|o| o.ok).unwrap_or(false) && tokio::fs::metadata("/run/clamav/clamd.ctl").await.is_ok() { "clamdscan".into() } else { "clamscan".into() }
+}
+
+pub async fn clamav_status(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let bin = scan_binary(&state, trace).await;
+    let ver = priv_exec(&state, "clamscan", &["--version".into()], None, trace).await;
+    let db = match tokio::fs::metadata("/var/lib/clamav/daily.cvd").await { Ok(m) => Some(m), Err(_) => tokio::fs::metadata("/var/lib/clamav/daily.cld").await.ok() };
+    let active = priv_exec(&state, "systemctl", &["is-active".into(), "clamav-daemon".into()], None, trace).await.map(|o| o.stdout.trim().to_string()).unwrap_or_default();
+    Ok(Json(json!({
+        "available": ver.as_ref().map(|o| o.ok).unwrap_or(false),
+        "engine": ver.as_ref().map(|o| o.stdout.trim().to_string()).unwrap_or_default(),
+        "scan_command": bin, "daemon_state": active,
+        "signature_db": db.as_ref().map(|m| json!({"present": true, "size_bytes": m.len(), "modified_at": m.modified().ok().map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())})).unwrap_or(json!({"present": false})),
+        "quarantine_dir": "/system-data/quarantine"
+    })))
+}
+
+pub async fn update_clamav(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    let out = priv_exec(&state, "freshclam", &["--stdout".into()], None, trace).await?;
+    audit_action(&state, &headers, &ctx, "security.clamav.update", "clamav", None, json!({"ok": out.ok})).await;
+    if !out.ok { return Err(ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-CLAMAV-UPDATE", "病毒库更新失败", out.stderr.trim().chars().take(400).collect::<String>())); }
+    Ok(Json(json!({"updated": true, "output": out.stdout.lines().rev().take(10).collect::<Vec<_>>().join("\n")})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanReq { pub path: String }
+
+pub async fn start_scan(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ScanReq>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    let path = body.path.trim().to_string();
+    if !path.starts_with("/mnt/") && !path.starts_with("/system-data/") { return Err(ApiError::field(trace, "path", "扫描路径必须位于 /mnt/ 或 /system-data/ 下")); }
+    if path.contains("..") || !std::path::Path::new(&path).exists() { return Err(ApiError::field(trace, "path", "扫描路径不存在或不合法")); }
+    let id = new_id(); let now = iso_now();
+    sqlx::query("INSERT INTO security_scans (id, path, status, created_at, updated_at) VALUES (?, ?, 'queued', ?, ?)").bind(&id).bind(&path).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    let state2 = state.clone(); let id2 = id.clone(); let path2 = path.clone();
+    tokio::spawn(async move { run_scan(state2, id2, path2).await; });
+    audit_action(&state, &headers, &ctx, "security.scan.start", "scan", Some(&id), json!({"path": path})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "path": path, "status": "queued"}))))
+}
+
+async fn run_scan(state: AppState, id: String, path: String) {
+    let _ = sqlx::query("UPDATE security_scans SET status = 'running', started_at = ?, updated_at = ? WHERE id = ?").bind(iso_now()).bind(iso_now()).bind(&id).execute(&state.pool).await;
+    let _ = priv_exec(&state, "mkdir", &["-p".into(), "/system-data/quarantine".into()], None, "scan").await;
+    let bin = scan_binary(&state, "scan").await;
+    let out = priv_exec(&state, &bin, &["-r".into(), "--infected".into(), "--no-summary".into(), path.clone()], None, "scan").await;
+    match out {
+        Ok(o) if o.ok || o.stdout.contains("FOUND") => {
+            let mut threats = Vec::new();
+            let mut moved = 0i64;
+            let scan_dir = format!("/system-data/quarantine/{id}");
+            for line in o.stdout.lines() {
+                let line = line.trim();
+                let Some((file_part, rest)) = line.rsplit_once(": ") else { continue; };
+                if !rest.trim_end().ends_with("FOUND") { continue; }
+                let signature = rest.trim().trim_end_matches("FOUND").trim().to_string();
+                let file_path = file_part.trim().to_string();
+                if !file_path.starts_with('/') || !std::path::Path::new(&file_path).is_file() { continue; }
+                let _ = priv_exec(&state, "mkdir", &["-p".into(), scan_dir.clone()], None, "scan").await;
+                let base = std::path::Path::new(&file_path).file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                let qpath = format!("{scan_dir}/{moved}-{base}");
+                let mv = priv_exec(&state, "mv", &[file_path.clone(), qpath.clone()], None, "scan").await;
+                if mv.as_ref().map(|m| m.ok).unwrap_or(false) {
+                    moved += 1;
+                    let size = std::fs::metadata(&qpath).map(|m| m.len() as i64).unwrap_or(0);
+                    let now = iso_now(); let qid = new_id();
+                    let _ = sqlx::query("INSERT INTO quarantine_items (id, scan_id, original_path, quarantine_path, signature, size_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+                        .bind(&qid).bind(&id).bind(&file_path).bind(&qpath).bind(&signature).bind(size).bind(&now).bind(&now).execute(&state.pool).await;
+                }
+                threats.push(json!({"path": file_path, "signature": signature}));
+            }
+            let now = iso_now();
+            let _ = sqlx::query("UPDATE security_scans SET status = 'completed', infected = ?, threats_json = ?, finished_at = ?, updated_at = ? WHERE id = ?")
+                .bind(moved).bind(Value::Array(threats.clone()).to_string()).bind(&now).bind(&now).bind(&id).execute(&state.pool).await;
+            if !threats.is_empty() { notify_event(&state, "critical", "ClamAV 发现威胁", &format!("扫描 {path} 发现 {} 个威胁，已隔离 {moved} 个文件", threats.len())).await; }
+        }
+        Ok(o) => {
+            let now = iso_now();
+            let _ = sqlx::query("UPDATE security_scans SET status = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE id = ?").bind(o.stderr.trim().chars().take(400).collect::<String>()).bind(&now).bind(&now).bind(&id).execute(&state.pool).await;
+        }
+        Err(_) => {
+            let now = iso_now();
+            let _ = sqlx::query("UPDATE security_scans SET status = 'failed', error = '无法启动扫描进程', finished_at = ?, updated_at = ? WHERE id = ?").bind(&now).bind(&now).bind(&id).execute(&state.pool).await;
+        }
+    }
+}
+
+pub async fn list_scans(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let rows = sqlx::query("SELECT id, path, status, files_scanned, infected, threats_json, error, started_at, finished_at, created_at, updated_at FROM security_scans ORDER BY created_at DESC LIMIT 100").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "path": row_str(&r,"path"), "status": row_str(&r,"status"), "files_scanned": r.try_get::<i64,_>("files_scanned").unwrap_or(0), "infected": r.try_get::<i64,_>("infected").unwrap_or(0), "threats": serde_json::from_str::<Value>(&row_str(&r,"threats_json")).unwrap_or(json!([])), "error": row_opt_str(&r,"error"), "started_at": row_opt_str(&r,"started_at"), "finished_at": row_opt_str(&r,"finished_at"), "created_at": row_str(&r,"created_at")})).collect();
+    let qrows = sqlx::query("SELECT id, scan_id, original_path, quarantine_path, signature, size_bytes, created_at FROM quarantine_items ORDER BY created_at DESC LIMIT 200").fetch_all(&state.pool).await.unwrap_or_default();
+    let quarantine: Vec<Value> = qrows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "scan_id": row_str(&r,"scan_id"), "original_path": row_str(&r,"original_path"), "quarantine_path": row_str(&r,"quarantine_path"), "signature": row_str(&r,"signature"), "size_bytes": r.try_get::<i64,_>("size_bytes").unwrap_or(0), "created_at": row_str(&r,"created_at")})).collect();
+    Ok(Json(json!({"items": items, "quarantine": quarantine})))
+}
+
+pub async fn restore_quarantine(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    let r = sqlx::query("SELECT original_path, quarantine_path FROM quarantine_items WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "隔离项"))?;
+    let original = row_str(&r, "original_path"); let qpath = row_str(&r, "quarantine_path");
+    if !qpath.starts_with("/system-data/quarantine/") { return Err(ApiError::field(trace, "id", "隔离文件路径异常")); }
+    if let Some(parent) = std::path::Path::new(&original).parent() { priv_exec(&state, "mkdir", &["-p".into(), parent.to_string_lossy().to_string()], None, trace).await?; }
+    let out = priv_exec(&state, "mv", &[qpath, original.clone()], None, trace).await?;
+    if !out.ok { return Err(bad_cmd_error(trace, "恢复隔离文件", &out)); }
+    sqlx::query("DELETE FROM quarantine_items WHERE id = ?").bind(&id).execute(&state.pool).await.ok();
+    audit_action(&state, &headers, &ctx, "security.quarantine.restore", "quarantine_item", Some(&id), json!({"original_path": original})).await;
+    Ok(Json(json!({"restored": true, "original_path": original})))
+}
+
+pub async fn delete_quarantine(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    let qpath: Option<String> = sqlx::query_scalar("SELECT quarantine_path FROM quarantine_items WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+    let qpath = qpath.ok_or_else(|| nf(trace, "隔离项"))?;
+    if !qpath.starts_with("/system-data/quarantine/") { return Err(ApiError::field(trace, "id", "隔离文件路径异常")); }
+    let _ = priv_exec(&state, "rm", &["-f".into(), qpath], None, trace).await;
+    sqlx::query("DELETE FROM quarantine_items WHERE id = ?").bind(&id).execute(&state.pool).await.ok();
+    audit_action(&state, &headers, &ctx, "security.quarantine.delete", "quarantine_item", Some(&id), json!({})).await;
+    Ok(Json(json!({"deleted": true, "id": id})))
+}
+
+// ---------------- Security baseline ----------------
+
+pub async fn baseline(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    let mut checks = Vec::new();
+    let nft = priv_exec(&state, "systemctl", &["is-active".into(), "nftables".into()], None, trace).await.map(|o| o.stdout.trim().to_string()).unwrap_or_default();
+    checks.push(json!({"id": "firewall", "title": "主机防火墙已启用", "status": nft == "active", "detail": format!("nftables: {nft}")}));
+    let sshd = tokio::fs::read_to_string("/etc/ssh/sshd_config.d/linas.conf").await.unwrap_or_default();
+    let pass_auth = !sshd.contains("PasswordAuthentication no");
+    checks.push(json!({"id": "ssh_password", "title": "SSH 已禁用密码登录", "status": !pass_auth, "detail": if pass_auth { "PasswordAuthentication 未设为 no" } else { "PasswordAuthentication no" }}));
+    let owner_mfa: Option<i64> = sqlx::query_scalar("SELECT CASE WHEN totp_secret_enc IS NOT NULL AND totp_secret_enc != '' THEN 1 ELSE 0 END FROM users WHERE role = 'owner' LIMIT 1").fetch_optional(&state.pool).await.ok().flatten();
+    checks.push(json!({"id": "owner_mfa", "title": "所有者已启用 MFA", "status": owner_mfa == Some(1), "detail": format!("mfa_enabled={owner_mfa:?}")}));
+    let tls_cert = tokio::fs::read("/etc/nginx/tls/linas.crt").await.ok();
+    checks.push(json!({"id": "tls_cert", "title": "HTTPS 证书存在", "status": tls_cert.is_some(), "detail": "/etc/nginx/tls/linas.crt"}));
+    let disabled_tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE disabled_at IS NULL").fetch_one(&state.pool).await.unwrap_or(0);
+    checks.push(json!({"id": "api_tokens", "title": "无长期未撤销的 API Token", "status": disabled_tokens == 0, "detail": format!("{} 个有效 API Token", disabled_tokens)}));
+    let update_pub = tokio::fs::metadata("/etc/linas/update.pub").await.is_ok();
+    checks.push(json!({"id": "update_signing", "title": "更新签名公钥已配置", "status": update_pub, "detail": "/etc/linas/update.pub"}));
+    let auto_updates: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'auto_update_enabled'").fetch_optional(&state.pool).await.ok().flatten();
+    checks.push(json!({"id": "auto_update", "title": "已启用安全自动更新（建议项）", "status": auto_updates.as_deref() == Some("true"), "detail": "自动更新建议开启并仅在签名校验通过后应用", "recommendation": true}));
+    let smb_conf = tokio::fs::read_to_string("/etc/samba/linas/linas.conf").await.unwrap_or_default();
+    checks.push(json!({"id": "ssh_root_login", "title": "SSH 禁止 root 直接登录", "status": sshd.contains("PermitRootLogin no"), "detail": if sshd.contains("PermitRootLogin no") { "PermitRootLogin no" } else { "sshd 配置未显式禁止 root 登录" }}));
+    let smb_min = smb_conf.contains("server min protocol = SMB2_10") || smb_conf.contains("server min protocol = SMB3");
+    checks.push(json!({"id": "smb_min_protocol", "title": "SMB 最低协议版本为 SMB2.1 以上", "status": smb_min, "detail": if smb_min { "server min protocol 已限制" } else { "未在 Samba 配置中找到最低协议限制" }}));
+    let smb_multi = smb_conf.contains("server multi channel support = yes");
+    checks.push(json!({"id": "smb_multichannel", "title": "Samba 多通道已启用", "status": smb_multi, "detail": if smb_multi { "server multi channel support = yes" } else { "Samba 多通道未启用" }}));
+    let ntp_synced = priv_exec(&state, "timedatectl", &["show".into(), "-p".into(), "NTPSynchronized".into(), "--value".into()], None, trace).await.map(|o| o.stdout.trim().to_string()).unwrap_or_default();
+    checks.push(json!({"id": "ntp_synced", "title": "系统时间已通过 NTP 同步", "status": ntp_synced == "yes", "detail": format!("NTPSynchronized={ntp_synced}")}));
+    let nft_rules = priv_exec(&state, "nft", &["list".into(), "ruleset".into()], None, trace).await.map(|o| o.stdout).unwrap_or_default();
+    checks.push(json!({"id": "firewall_default_drop", "title": "防火墙默认策略为丢弃", "status": nft_rules.contains("policy drop"), "detail": if nft_rules.contains("policy drop") { "存在 policy drop 链" } else { "未检测到默认丢弃策略" }}));
+    let auditd = priv_exec(&state, "systemctl", &["is-active".into(), "auditd".into()], None, trace).await.map(|o| o.stdout.trim().to_string()).unwrap_or_default();
+    checks.push(json!({"id": "auditd", "title": "审计服务 auditd 已运行", "status": auditd == "active", "detail": format!("auditd: {auditd}")}));
+    let apparmor = priv_exec(&state, "systemctl", &["is-active".into(), "apparmor".into()], None, trace).await.map(|o| o.stdout.trim().to_string()).unwrap_or_default();
+    checks.push(json!({"id": "apparmor", "title": "AppArmor 强制访问控制已启用", "status": apparmor == "active", "detail": format!("apparmor: {apparmor}")}));
+    let backup_jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backup_jobs WHERE enabled = 1").fetch_one(&state.pool).await.unwrap_or(0);
+    checks.push(json!({"id": "backup_jobs", "title": "至少配置一个启用的备份任务", "status": backup_jobs > 0, "detail": format!("{backup_jobs} 个启用备份任务")}));
+    let snap_policies: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM snapshot_policies WHERE enabled = 1").fetch_one(&state.pool).await.unwrap_or(0);
+    checks.push(json!({"id": "snapshot_policies", "title": "至少配置一个启用的快照策略", "status": snap_policies > 0, "detail": format!("{snap_policies} 个启用快照策略")}));
+    let docker_conf = tokio::fs::read_to_string("/etc/docker/daemon.json").await.unwrap_or_default();
+    let live_restore = docker_conf.contains("live-restore") && !docker_conf.contains("\"live-restore\": false") && !docker_conf.contains("\"live-restore\":false");
+    checks.push(json!({"id": "docker_live_restore", "title": "容器守护进程启用 live-restore", "status": live_restore, "detail": if live_restore { "live-restore 已启用" } else { "未检测到 live-restore 配置" }}));
+    let redirect = tokio::fs::read_to_string("/etc/nginx/linas/https-redirect.inc").await.unwrap_or_default();
+    checks.push(json!({"id": "https_redirect", "title": "HTTP 自动跳转 HTTPS 已启用", "status": !redirect.trim().is_empty(), "detail": "/etc/nginx/linas/https-redirect.inc"}));
+    let tls_key_ok = tokio::fs::metadata("/etc/nginx/tls/linas.key").await.is_ok();
+    checks.push(json!({"id": "tls_key_permissions", "title": "HTTPS 私钥文件就位", "status": tls_key_ok, "detail": "/etc/nginx/tls/linas.key"}));
+    let journal = tokio::fs::metadata("/var/log/journal").await.is_ok();
+    checks.push(json!({"id": "journal_persistent", "title": "系统日志已启用持久化存储", "status": journal, "detail": "/var/log/journal"}));
+    let failed = checks.iter().filter(|c| c["status"].as_bool() != Some(true) && c["recommendation"].as_bool() != Some(true)).count();
+    let passed = checks.len().saturating_sub(failed);
+    let now = iso_now(); let id = new_id();
+    let _ = sqlx::query("INSERT INTO baseline_runs (id, passed, checks_json, created_at) VALUES (?, ?, ?, ?)").bind(&id).bind(failed == 0).bind(Value::Array(checks.clone()).to_string()).bind(&now).execute(&state.pool).await;
+    Ok(Json(json!({"id": id, "passed": failed == 0, "passed_count": passed, "total": checks.len(), "checks": checks, "checked_at": now})))
+}
+
+// ---------------- Maintenance, offline, reset ----------------
+
+async fn get_setting(state: &AppState, key: &str) -> Option<String> { sqlx::query_scalar("SELECT value FROM system_settings WHERE key = ?").bind(key).fetch_optional(&state.pool).await.ok().flatten() }
+async fn set_setting(state: &AppState, key: &str, value: &str) -> ApiResult<()> {
+    let now = iso_now();
+    sqlx::query("INSERT INTO system_settings (id, key, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at").bind(new_id()).bind(key).bind(value).bind(&now).execute(&state.pool).await.map_err(|_| ApiError::internal("settings"))?;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceReq { pub start_at: String, pub end_at: String, pub reason: String, #[serde(default = "default_true")] pub suppress_alerts: bool }
+
+pub async fn get_system_modes(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let mw: Option<Value> = get_setting(&state, "maintenance_window").await.and_then(|v| serde_json::from_str(&v).ok());
+    let offline = get_setting(&state, "offline_mode").await.as_deref() == Some("true");
+    let auto_update = get_setting(&state, "auto_update_enabled").await.as_deref() == Some("true");
+    Ok(Json(json!({"maintenance_window": mw, "offline_mode": offline, "auto_update_enabled": auto_update})))
+}
+
+pub async fn set_maintenance(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<MaintenanceReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    let start = chrono::DateTime::parse_from_rfc3339(&body.start_at).map_err(|_| ApiError::field(trace, "start_at", "start_at 必须是 RFC3339 时间"))?;
+    let end = chrono::DateTime::parse_from_rfc3339(&body.end_at).map_err(|_| ApiError::field(trace, "end_at", "end_at 必须是 RFC3339 时间"))?;
+    if end <= start { return Err(ApiError::field(trace, "end_at", "结束时间必须晚于开始时间")); }
+    if body.reason.chars().count() > 500 { return Err(ApiError::field(trace, "reason", "维护原因过长")); }
+    let value = json!({"start_at": body.start_at, "end_at": body.end_at, "reason": body.reason, "suppress_alerts": body.suppress_alerts});
+    set_setting(&state, "maintenance_window", &value.to_string()).await?;
+    audit_action(&state, &headers, &ctx, "system.maintenance.update", "system_settings", None, value.clone()).await;
+    Ok(Json(json!({"maintenance_window": value})))
+}
+
+pub async fn clear_maintenance(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    set_setting(&state, "maintenance_window", "").await?;
+    audit_action(&state, &headers, &ctx, "system.maintenance.clear", "system_settings", None, json!({})).await;
+    Ok(Json(json!({"cleared": true})))
+}
+
+pub fn maintenance_active(mw: &Option<Value>) -> bool {
+    if let Some(v) = mw {
+        let start = v["start_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        let end = v["end_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        let now = chrono::Utc::now();
+        if let (Some(s), Some(e)) = (start, end) { if now >= s && now <= e { return true; } }
+    }
+    false
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineReq { pub offline_mode: bool }
+
+pub async fn set_offline_mode(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<OfflineReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅所有者可切换离线模式")); }
+    set_setting(&state, "offline_mode", if body.offline_mode { "true" } else { "false" }).await?;
+    audit_action(&state, &headers, &ctx, "system.offline_mode.update", "system_settings", None, json!({"offline_mode": body.offline_mode})).await;
+    Ok(Json(json!({"offline_mode": body.offline_mode})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResetReq { pub confirm: String, pub password: String }
+
+pub async fn reset_configuration(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ResetReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅所有者可重置系统配置")); }
+    require_local_console(&headers, trace).await.map_err(|_| ApiError::forbidden(trace, "LINAS-LOCAL-ONLY", "重置系统设置仅允许在本地图形控制台执行"))?;
+    if body.confirm != "RESET SETTINGS KEEP DATA" { return Err(ApiError::field(trace, "confirm", "确认文本必须为 RESET SETTINGS KEEP DATA")); }
+    let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?").bind(&ctx.user.id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+    let hash = hash.ok_or_else(|| ApiError::unauthorized(trace, "无法验证当前用户"))?;
+    if !crate::crypto::verify_password(&body.password, &hash) { return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-AUTH-001", "密码错误", "重置配置前必须验证当前所有者密码")); }
+    // 仅重置控制面配置与凭据，不删除用户数据卷。
+    let mut tx = state.pool.begin().await.map_err(|_| internal(trace))?;
+    for table in ["shares", "share_acls", "share_links", "apps", "backup_jobs", "backup_targets", "scheduled_tasks", "webhooks", "remote_mounts", "external_mounts", "iscsi_targets", "ddns_configs", "compose_projects", "notifications", "alert_rules", "media_libraries"] {
+        let _ = sqlx::query(&format!("DELETE FROM {table}")).execute(&mut *tx).await;
+    }
+    tx.commit().await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "system.config.reset", "system", None, json!({"kept_user_data": true})).await;
+    Ok(Json(json!({"reset": true, "kept_user_data": true, "message": "控制面配置已重置，用户数据卷未删除"})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoUpdateReq { pub enabled: bool }
+pub async fn set_auto_update(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<AutoUpdateReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    set_setting(&state, "auto_update_enabled", if body.enabled { "true" } else { "false" }).await?;
+    audit_action(&state, &headers, &ctx, "system.auto_update.update", "system_settings", None, json!({"enabled": body.enabled})).await;
+    Ok(Json(json!({"auto_update_enabled": body.enabled})))
+}
+
+// ---------------- DDNS & ACME ----------------
+
+fn ddns_curl_url(provider: &str, update_url: &str, domain: &str, username: &str, password: &str, ip: &str) -> Result<String, String> {
+    if !update_url.is_empty() {
+        let u = update_url.replace("{ip}", ip).replace("{domain}", domain).replace("{username}", username).replace("{password}", password);
+        if !u.starts_with("http://") && !u.starts_with("https://") { return Err("update_url 必须以 http:// 或 https:// 开头".into()); }
+        return Ok(u);
+    }
+    match provider {
+        "duckdns" => Ok(format!("https://www.duckdns.org/update?domains={domain}&token={}&ip={ip}&verbose=true", password.replace(' ', ""))),
+        "dynv6" => Ok(format!("https://dynv6.com/api/update?hostname={domain}&token={}&ipv4={ip}", password.replace(' ', ""))),
+        "noip" => Ok(format!("https://{username}:{}@dynupdate.no-ip.com/nic/update?hostname={domain}&myip={ip}", password)),
+        "cloudflare" => Ok(format!("https://api.cloudflare.com/client/v4/zones/{username}/dns_records/{domain}")),
+        _ => Err("未知的 DDNS 服务商".into()),
+    }
+}
+
+pub async fn list_ddns(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    let rows = sqlx::query("SELECT id, provider, domain, username, update_url, enabled, last_ip, last_status, last_run_at, created_at FROM ddns_configs ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "provider": row_str(&r,"provider"), "domain": row_str(&r,"domain"), "username": row_str(&r,"username"), "update_url": row_str(&r,"update_url"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "last_ip": row_opt_str(&r,"last_ip"), "last_status": row_opt_str(&r,"last_status"), "last_run_at": row_opt_str(&r,"last_run_at"), "created_at": row_str(&r,"created_at")})).collect();
+    Ok(Json(json!({"items": items, "providers": ["duckdns", "dynv6", "noip", "cloudflare", "custom"]})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DdnsReq { pub provider: String, pub domain: String, #[serde(default)] pub username: String, pub password: Option<String>, #[serde(default)] pub update_url: String, #[serde(default = "default_true")] pub enabled: bool }
+
+pub async fn create_ddns(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<DdnsReq>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    if !matches!(body.provider.as_str(), "duckdns" | "dynv6" | "noip" | "cloudflare" | "custom") { return Err(ApiError::field(trace, "provider", "不支持的服务商")); }
+    if body.domain.len() > 253 || body.domain.contains([' ', '\n', '\r', '?', '&', '/', '\\']) || body.domain.is_empty() { return Err(ApiError::field(trace, "domain", "域名不合法")); }
+    if body.username.len() > 200 || body.username.contains(['\n', '\r', ' ']) { return Err(ApiError::field(trace, "username", "用户名不合法")); }
+    if body.provider == "custom" && body.update_url.is_empty() { return Err(ApiError::field(trace, "update_url", "custom 服务商必须提供 update_url")); }
+    if !body.update_url.is_empty() && body.update_url.len() > 1024 { return Err(ApiError::field(trace, "update_url", "update_url 过长")); }
+    let pass = body.password.unwrap_or_default();
+    if pass.is_empty() { return Err(ApiError::field(trace, "password", "DDNS 需要鉴权令牌或密码")); }
+    let enc = state.master_key.seal(pass.as_bytes()).map_err(|_| internal(trace))?;
+    let id = new_id(); let now = iso_now();
+    sqlx::query("INSERT INTO ddns_configs (id, provider, domain, username, password_enc, update_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&id).bind(&body.provider).bind(&body.domain).bind(&body.username).bind(&enc).bind(&body.update_url).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "ddns.create", "ddns", Some(&id), json!({"provider": body.provider, "domain": body.domain})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "domain": body.domain, "provider": body.provider}))))
+}
+
+pub async fn delete_ddns(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    let res = sqlx::query("DELETE FROM ddns_configs WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    if res.rows_affected() == 0 { return Err(nf(trace, "DDNS 配置")); }
+    audit_action(&state, &headers, &ctx, "ddns.delete", "ddns", Some(&id), json!({})).await;
+    Ok(Json(json!({"deleted": true, "id": id})))
+}
+
+async fn public_ip(state: &AppState, trace: &str) -> Result<String, String> {
+    for url in ["https://api.ipify.org", "https://ifconfig.me/ip"] {
+        if let Ok(out) = priv_exec(state, "curl", &["-4".into(), "-fsS".into(), "--max-time".into(), "8".into(), url.into()], None, trace).await {
+            let ip = out.stdout.trim().to_string();
+            if out.ok && ip.parse::<std::net::Ipv4Addr>().is_ok() { return Ok(ip); }
+        }
+    }
+    Err("无法从公网探测 IPv4 地址".into())
+}
+
+pub async fn run_ddns(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    if get_setting(&state, "offline_mode").await.as_deref() == Some("true") { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-OFFLINE", "离线模式已启用", "离线模式下禁止访问外部 DDNS 服务")); }
+    let r = sqlx::query("SELECT provider, domain, username, password_enc, update_url FROM ddns_configs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "DDNS 配置"))?;
+    let provider = row_str(&r, "provider"); let domain = row_str(&r, "domain"); let username = row_str(&r, "username"); let update_url = row_str(&r, "update_url");
+    let password = row_opt_str(&r, "password_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    let ip = public_ip(&state, trace).await.map_err(|e| ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-DDNS-IP", "公网 IP 探测失败", e))?;
+    let url = ddns_curl_url(&provider, &update_url, &domain, &username, &password, &ip).map_err(|e| ApiError::field(trace, "update_url", e))?;
+    let tmp_cfg = format!("/run/linas/ddns-{id}.cfg");
+    if provider == "noip" {
+        priv_write_file(&state, &tmp_cfg, &format!("url = \"{url}\"\n"), 0o600, trace).await?;
+    } else if provider == "cloudflare" {
+        priv_write_file(&state, &tmp_cfg, &format!("url = \"{url}\"\nrequest = \"PATCH\"\nheader = \"Authorization: Bearer {}\"\nheader = \"Content-Type: application/json\"\ndata = \"{{\\\"type\\\":\\\"A\\\",\\\"name\\\":\\\"{domain}\\\",\\\"content\\\":\\\"{ip}\\\",\\\"ttl\\\":120}}\"\n", password), 0o600, trace).await?;
+    } else {
+        priv_write_file(&state, &tmp_cfg, &format!("url = \"{url}\"\n"), 0o600, trace).await?;
+    }
+    let out = priv_exec(&state, "curl", &["-fsS".into(), "--max-time".into(), "15".into(), "-K".into(), tmp_cfg.clone()], None, trace).await;
+    let _ = tokio::fs::remove_file(&tmp_cfg).await;
+    let (ok, status_text) = match out {
+        Ok(o) if o.ok && !o.stdout.to_ascii_lowercase().contains("badauth") && !o.stdout.to_ascii_lowercase().contains("nohost") && !o.stdout.to_ascii_lowercase().contains("\"success\":false") => (true, format!("ok ip={ip} {}", o.stdout.trim().chars().take(120).collect::<String>())),
+        Ok(o) => (false, format!("failed {}", o.stderr.trim().chars().take(200).collect::<String>())),
+        Err(_) => (false, "curl 执行失败".to_string()),
+    };
+    let now = iso_now();
+    let _ = sqlx::query("UPDATE ddns_configs SET last_ip = ?, last_status = ?, last_run_at = ?, updated_at = ? WHERE id = ?").bind(&ip).bind(&status_text).bind(&now).bind(&now).bind(&id).execute(&state.pool).await;
+    audit_action(&state, &headers, &ctx, "ddns.run", "ddns", Some(&id), json!({"ok": ok, "ip": ip})).await;
+    if ok { Ok(Json(json!({"ok": true, "ip": ip, "status": status_text}))) } else { Err(ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-DDNS-UPDATE", "DDNS 更新失败", status_text)) }
+}
+
+pub async fn tick_ddns(state: &AppState) {
+    if get_setting(state, "offline_mode").await.as_deref() == Some("true") { return; }
+    let rows = sqlx::query("SELECT id FROM ddns_configs WHERE enabled = 1 AND (last_run_at IS NULL OR last_run_at < ?)").bind((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339()).fetch_all(&state.pool).await.unwrap_or_default();
+    for r in rows {
+        let id = row_str(&r, "id");
+        let _ = run_ddns_internal(state, &id).await;
+    }
+}
+
+async fn run_ddns_internal(state: &AppState, id: &str) -> Result<(), String> {
+    if get_setting(state, "offline_mode").await.as_deref() == Some("true") { return Err("offline".into()); }
+    let r = sqlx::query("SELECT provider, domain, username, password_enc, update_url FROM ddns_configs WHERE id = ?").bind(id).fetch_optional(&state.pool).await.map_err(|_| "db")?.ok_or("missing")?;
+    let provider = row_str(&r, "provider"); let domain = row_str(&r, "domain"); let username = row_str(&r, "username"); let update_url = row_str(&r, "update_url");
+    let password = row_opt_str(&r, "password_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    let ip = public_ip(state, "ddns-tick").await?;
+    let url = ddns_curl_url(&provider, &update_url, &domain, &username, &password, &ip)?;
+    let tmp_cfg = format!("/run/linas/ddns-{id}.cfg");
+    let cfg = if provider == "cloudflare" { format!("url = \"{url}\"\nrequest = \"PATCH\"\nheader = \"Authorization: Bearer {password}\"\nheader = \"Content-Type: application/json\"\ndata = \"{{\\\"type\\\":\\\"A\\\",\\\"name\\\":\\\"{domain}\\\",\\\"content\\\":\\\"{ip}\\\",\\\"ttl\\\":120}}\"\n") } else { format!("url = \"{url}\"\n") };
+    priv_write_file(state, &tmp_cfg, &cfg, 0o600, "ddns-tick").await.map_err(|_| "keyfile")?;
+    let out = priv_exec(state, "curl", &["-fsS".into(), "--max-time".into(), "15".into(), "-K".into(), tmp_cfg.clone()], None, "ddns-tick").await;
+    let _ = tokio::fs::remove_file(&tmp_cfg).await;
+    let (ok, status_text) = match out { Ok(o) if o.ok => (true, format!("ok ip={ip} {}", o.stdout.trim().chars().take(120).collect::<String>())), Ok(o) => (false, format!("failed {}", o.stderr.trim().chars().take(200).collect::<String>())), Err(_) => (false, "curl 执行失败".into()) };
+    let now = iso_now();
+    let _ = sqlx::query("UPDATE ddns_configs SET last_ip = ?, last_status = ?, last_run_at = ?, updated_at = ? WHERE id = ?").bind(&ip).bind(&status_text).bind(&now).bind(&now).bind(id).execute(&state.pool).await;
+    if ok { Ok(()) } else { Err(status_text) }
+}
+
+pub async fn list_acme(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    let rows = sqlx::query("SELECT id, domain, email, provider, auto_renew, status, cert_path, key_path, expires_at, last_error, created_at FROM dns_acme ORDER BY created_at DESC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "domain": row_str(&r,"domain"), "email": row_str(&r,"email"), "provider": row_str(&r,"provider"), "auto_renew": r.try_get::<i64,_>("auto_renew").unwrap_or(1) != 0, "status": row_str(&r,"status"), "cert_path": row_str(&r,"cert_path"), "key_path": row_str(&r,"key_path"), "expires_at": row_opt_str(&r,"expires_at"), "last_error": row_opt_str(&r,"last_error"), "created_at": row_str(&r,"created_at")})).collect();
+    Ok(Json(json!({"items": items, "provider": "letsencrypt-http01-webroot", "webroot": "/var/www/linas-acme"})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeReq { pub domain: String, pub email: String, #[serde(default = "default_true")] pub auto_renew: bool }
+
+pub async fn request_acme(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<AcmeReq>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    if body.domain.len() > 253 || !body.domain.contains('.') || !body.domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) { return Err(ApiError::field(trace, "domain", "域名不合法")); }
+    if !body.email.contains('@') || body.email.len() > 254 || body.email.contains([' ', '\n', '\r']) { return Err(ApiError::field(trace, "email", "邮箱不合法")); }
+    if get_setting(&state, "offline_mode").await.as_deref() == Some("true") { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-OFFLINE", "离线模式已启用", "离线模式下无法向 ACME 服务申请证书")); }
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM dns_acme WHERE domain = ?").bind(&body.domain).fetch_optional(&state.pool).await.unwrap_or(None);
+    if exists.is_some() { return Err(ApiError::conflict(trace, "该域名已有证书申请记录")); }
+    let id = new_id(); let now = iso_now();
+    sqlx::query("INSERT INTO dns_acme (id, domain, email, provider, auto_renew, status, created_at, updated_at) VALUES (?, ?, ?, 'letsencrypt-http01', ?, 'requesting', ?, ?)")
+        .bind(&id).bind(&body.domain).bind(&body.email).bind(if body.auto_renew {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    let state2 = state.clone(); let id2 = id.clone(); let domain = body.domain.clone(); let email = body.email.clone(); let domain_for_audit = body.domain.clone();
+    tokio::spawn(async move {
+        let _ = priv_exec(&state2, "mkdir", &["-p".into(), format!("/var/www/linas-acme/.well-known/acme-challenge")], None, "acme").await;
+        let out = priv_exec(&state2, "certbot", &["certonly".into(), "--non-interactive".into(), "--agree-tos".into(), "--email".into(), email, "--webroot".into(), "-w".into(), "/var/www/linas-acme".into(), "-d".into(), domain.clone(), "--keep-until-expiring".into()], None, "acme").await;
+        let now = iso_now();
+        match out {
+            Ok(o) if o.ok => {
+                let cert = format!("/etc/letsencrypt/live/{domain}/fullchain.pem"); let key = format!("/etc/letsencrypt/live/{domain}/privkey.pem");
+                let cp1 = priv_exec(&state2, "cp", &[cert.clone(), "/etc/nginx/tls/linas.crt".into()], None, "acme").await; let cp2 = priv_exec(&state2, "cp", &[key.clone(), "/etc/nginx/tls/linas.key".into()], None, "acme").await;
+                let expires = extract_cert_expiry(&state2, &cert).await;
+                if cp1.as_ref().map(|o| o.ok).unwrap_or(false) && cp2.as_ref().map(|o| o.ok).unwrap_or(false) {
+                    let _ = priv_exec(&state2, "chmod", &["0600".into(), "/etc/nginx/tls/linas.key".into()], None, "acme").await;
+                    let _ = priv_exec(&state2, "systemctl", &["reload".into(), "nginx".into()], None, "acme").await;
+                    let _ = sqlx::query("UPDATE dns_acme SET status = 'issued', cert_path = ?, key_path = ?, expires_at = ?, updated_at = ? WHERE id = ?").bind(&cert).bind(&key).bind(&expires).bind(&now).bind(&id2).execute(&state2.pool).await;
+                } else {
+                    let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = '无法安装证书到 nginx TLS 目录', updated_at = ? WHERE id = ?").bind(&now).bind(&id2).execute(&state2.pool).await;
+                }
+            }
+            Ok(o) => { let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?").bind(o.stderr.trim().chars().take(500).collect::<String>()).bind(&now).bind(&id2).execute(&state2.pool).await; }
+            Err(_) => { let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = '无法启动 certbot', updated_at = ? WHERE id = ?").bind(&now).bind(&id2).execute(&state2.pool).await; }
+        }
+    });
+    audit_action(&state, &headers, &ctx, "acme.request", "acme_certificate", Some(&id), json!({"domain": body.domain})).await;
+    Ok((StatusCode::ACCEPTED, Json(json!({"id": id, "domain": body.domain, "status": "requesting"}))))
+}
+
+async fn extract_cert_expiry(state: &AppState, cert: &str) -> Option<String> {
+    let out = priv_exec(state, "openssl", &["x509".into(), "-enddate".into(), "-noout".into(), "-in".into(), cert.into()], None, "acme").await.ok()?;
+    if !out.ok { return None; }
+    let raw = out.stdout.trim().strip_prefix("notAfter=")?.to_string();
+    chrono::DateTime::parse_from_str(&raw, "%b %d %H:%M:%S %Y %Z").ok().map(|d| d.with_timezone(&chrono::Utc).to_rfc3339())
+}
+
+pub async fn renew_acme(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    let r = sqlx::query("SELECT domain, email FROM dns_acme WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "证书申请"))?;
+    let domain = row_str(&r, "domain"); let _email = row_str(&r, "email");
+    if get_setting(&state, "offline_mode").await.as_deref() == Some("true") { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-OFFLINE", "离线模式已启用", "离线模式下无法续期证书")); }
+    let now = iso_now();
+    let _ = sqlx::query("UPDATE dns_acme SET status = 'renewing', updated_at = ? WHERE id = ?").bind(&now).bind(&id).execute(&state.pool).await;
+    let state2 = state.clone(); let id2 = id.clone(); let domain_audit = domain.clone();
+    tokio::spawn(async move {
+        let out = priv_exec(&state2, "certbot", &["renew".into(), "--cert-name".into(), domain.clone(), "--non-interactive".into(), "--webroot".into(), "--webroot-path".into(), "/var/www/linas-acme".into()], None, "acme").await;
+        let now = iso_now();
+        match out {
+            Ok(o) if o.ok => {
+                let cert = format!("/etc/letsencrypt/live/{domain}/fullchain.pem"); let key = format!("/etc/letsencrypt/live/{domain}/privkey.pem");
+                let cp1 = priv_exec(&state2, "cp", &[cert.clone(), "/etc/nginx/tls/linas.crt".into()], None, "acme").await; let cp2 = priv_exec(&state2, "cp", &[key.clone(), "/etc/nginx/tls/linas.key".into()], None, "acme").await;
+                if cp1.as_ref().map(|o| o.ok).unwrap_or(false) && cp2.as_ref().map(|o| o.ok).unwrap_or(false) {
+                    let _ = priv_exec(&state2, "chmod", &["0600".into(), "/etc/nginx/tls/linas.key".into()], None, "acme").await;
+                    let _ = priv_exec(&state2, "systemctl", &["reload".into(), "nginx".into()], None, "acme").await;
+                    let expires = extract_cert_expiry(&state2, &cert).await;
+                    let _ = sqlx::query("UPDATE dns_acme SET status = 'issued', cert_path = ?, key_path = ?, expires_at = ?, last_error = NULL, updated_at = ? WHERE id = ?").bind(&cert).bind(&key).bind(&expires).bind(&now).bind(&id2).execute(&state2.pool).await;
+                } else { let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = '无法安装续期证书', updated_at = ? WHERE id = ?").bind(&now).bind(&id2).execute(&state2.pool).await; }
+            }
+            Ok(o) => { let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?").bind(o.stderr.trim().chars().take(500).collect::<String>()).bind(&now).bind(&id2).execute(&state2.pool).await; }
+            Err(_) => { let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = '无法启动 certbot', updated_at = ? WHERE id = ?").bind(&now).bind(&id2).execute(&state2.pool).await; }
+        }
+    });
+    audit_action(&state, &headers, &ctx, "acme.renew", "acme_certificate", Some(&id), json!({"domain": domain_audit})).await;
+    Ok(Json(json!({"id": id, "status": "renewing"})))
+}
+
+async fn require_local_console(headers: &HeaderMap, trace: &str) -> ApiResult<()> {
+    let expected_token = tokio::fs::read_to_string("/run/linas-desktop/console-token").await.unwrap_or_default();
+    let supplied_token = headers.get("x-linas-console").and_then(|v| v.to_str().ok()).unwrap_or("");
+    // Constant-time comparison for the per-boot local console secret.
+    let expected = expected_token.trim().as_bytes();
+    let supplied = supplied_token.as_bytes();
+    let mut diff = expected.len() ^ supplied.len();
+    for i in 0..expected.len().max(supplied.len()) {
+        diff |= *expected.get(i).unwrap_or(&0) as usize ^ *supplied.get(i).unwrap_or(&0) as usize;
+    }
+    if expected.is_empty() || diff != 0 {
+        return Err(ApiError::forbidden(trace, "LINAS-LOCAL-ONLY", "该操作仅允许在本地图形控制台执行"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetireReq { pub password: String, pub disk: String, pub method: String, pub confirm: String }
+
+/// F-39: irreversible whole-disk retirement is deliberately local-console-only and never exposed to remote API callers.
+pub async fn retire_disk(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<RetireReq>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅 Owner 可在本地控制台执行介质退役")); }
+    require_local_console(&headers, trace).await?;
+    let disk = body.disk.trim();
+    let prefix = ["sd", "vd", "hd", "xvd"].iter().find(|p| disk.starts_with(**p)).copied();
+    let valid_name = if let Some(p) = prefix { disk.len() > p.len() && disk[p.len()..].chars().all(|c| c.is_ascii_lowercase()) }
+        else if disk.starts_with("nvme") || disk.starts_with("mmcblk") { disk.chars().all(|c| c.is_ascii_alphanumeric()) && disk.contains('n') }
+        else { false };
+    if !valid_name { return Err(ApiError::field(trace, "disk", "disk 必须是整块磁盘名（如 sdb、nvme0n1），不能是分区或任意路径")); }
+    if !matches!(body.method.as_str(), "overwrite" | "sed-crypto") { return Err(ApiError::field(trace, "method", "擦除方式只允许 overwrite 或 sed-crypto")); }
+    if body.confirm != format!("RETIRE {disk}") { return Err(ApiError::field(trace, "confirm", format!("确认文本必须为 RETIRE {disk}"))); }
+    let owner = sqlx::query("SELECT auth_source, status, password_hash FROM users WHERE id = ?").bind(&ctx.user.id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace))?.ok_or_else(|| ApiError::auth_error(trace, "LINAS-AUTH-001", "当前用户不存在"))?;
+    if row_str(&owner, "auth_source") != "local" || row_str(&owner, "status") != "active" || row_str(&owner, "password_hash").is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RETIRE-PASSWORD", "需要本地 Owner 口令确认", "目录账户或未设置口令的账户不能执行介质退役")); }
+    if !crate::crypto::verify_password(&body.password, &row_str(&owner, "password_hash")) { return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "Owner 口令错误")); }
+    if !tokio::fs::metadata(format!("/sys/block/{disk}")).await.is_ok() { return Err(ApiError::field(trace, "disk", "目标磁盘不存在")); }
+    let serial = tokio::fs::read_to_string(format!("/sys/block/{disk}/device/serial")).await.or_else(|_| std::fs::read_to_string(format!("/sys/block/{disk}/serial"))).unwrap_or_default().trim().chars().take(128).collect::<String>();
+    let lsblk = crate::nas_common::priv_exec(&state, "lsblk", &["-J".into(), "-b".into(), "-o".into(), "NAME,SIZE,TYPE,MOUNTPOINTS,FSTYPE".into(), "--".into(), format!("/dev/{disk}")], None, trace).await?;
+    if !lsblk.ok { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RETIRE-DISK", "无法查询磁盘占用状态", "lsblk 校验失败，未执行擦除")); }
+    let tree: Value = serde_json::from_str(&lsblk.stdout).unwrap_or_else(|_| json!({}));
+    let node = &tree["blockdevices"][0];
+    let mut in_use = false;
+    fn scan(node: &Value, in_use: &mut bool) {
+        if node["mountpoints"].as_array().is_some_and(|a| a.iter().any(|m| !m.is_null() && m.as_str() != Some(""))) { *in_use = true; }
+        if matches!(node["fstype"].as_str(), Some("zfs_member" | "LVM2_member" | "linux_raid_member" | "crypto_LUKS" | "swap")) { *in_use = true; }
+        if let Some(children) = node["children"].as_array() { for child in children { scan(child, in_use); } }
+    }
+    scan(node, &mut in_use);
+    if in_use { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RETIRE-IN-USE", "磁盘仍被挂载或包含存储池/RAID/LUKS，未执行擦除", "请先导出存储池、卸载文件系统并移除高级分区后再退役")); }
+    let size_bytes = node["size"].as_u64().unwrap_or(0) as i64;
+    let now = iso_now(); let id = new_id();
+    sqlx::query("INSERT INTO retire_records (id, disk, serial, method, state, started_by, started_at, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)")
+        .bind(&id).bind(disk).bind(&serial).bind(&body.method).bind(&ctx.user.id).bind(&now).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
+    audit_action(&state, &headers, &ctx, "system.retire.start", "retire_record", Some(&id), json!({"disk": disk, "serial": serial, "method": body.method})).await;
+    let device = format!("/dev/{disk}");
+    let (program, args): (&str, Vec<String>) = if body.method == "sed-crypto" { ("blkdiscard", vec!["--secure".into(), device]) }
+        else { ("dd", vec!["if=/dev/zero".into(), format!("of={device}"), "bs=4M".into(), "conv=fsync".into(), "status=none".into()]) };
+    let outcome = crate::nas_common::priv_wipe(&state, program, &args, trace).await;
+    let finished = iso_now();
+    match outcome {
+        Ok(out) if out.ok => {
+            sqlx::query("UPDATE retire_records SET state = 'completed', bytes_written = ?, completed_at = ?, updated_at = ? WHERE id = ?").bind(size_bytes).bind(&finished).bind(&finished).bind(&id).execute(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
+            audit_action(&state, &headers, &ctx, "system.retire.complete", "retire_record", Some(&id), json!({"disk": disk, "bytes_written": size_bytes, "method": body.method})).await;
+            Ok((StatusCode::OK, Json(json!({"id": id, "disk": disk, "method": body.method, "state": "completed", "bytes_written": size_bytes, "completed_at": finished}))))
+        }
+        Ok(out) => {
+            let error = format!("擦除命令失败（退出码 {:?}）：{}", out.status, out.stderr.chars().take(500).collect::<String>());
+            sqlx::query("UPDATE retire_records SET state = 'failed', error = ?, completed_at = ?, updated_at = ? WHERE id = ?").bind(&error).bind(&finished).bind(&finished).bind(&id).execute(&state.pool).await.ok();
+            audit_action(&state, &headers, &ctx, "system.retire.failed", "retire_record", Some(&id), json!({"disk": disk, "error": error})).await;
+            Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-RETIRE-FAILED", "介质擦除失败", "擦除命令未成功完成，请检查磁盘状态；不要将未完成擦除的磁盘当作已清理介质"))
+        }
+        Err(e) => {
+            let error = e.detail.chars().take(500).collect::<String>();
+            sqlx::query("UPDATE retire_records SET state = 'failed', error = ?, completed_at = ?, updated_at = ? WHERE id = ?").bind(&error).bind(&finished).bind(&finished).bind(&id).execute(&state.pool).await.ok();
+            audit_action(&state, &headers, &ctx, "system.retire.failed", "retire_record", Some(&id), json!({"disk": disk, "error": error})).await;
+            Err(e)
+        }
+    }
+}
+
+pub async fn list_retire_records(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    let rows = sqlx::query("SELECT id, disk, serial, method, state, bytes_written, error, started_by, started_at, completed_at FROM retire_records ORDER BY started_at DESC LIMIT 100").fetch_all(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "disk": row_str(&r,"disk"), "serial": row_str(&r,"serial"), "method": row_str(&r,"method"), "state": row_str(&r,"state"), "bytes_written": r.try_get::<i64,_>("bytes_written").unwrap_or(0), "error": row_opt_str(&r,"error"), "started_by": row_str(&r,"started_by"), "started_at": row_str(&r,"started_at"), "completed_at": row_opt_str(&r,"completed_at")})).collect();
+    Ok(Json(json!({"items": items})))
+}

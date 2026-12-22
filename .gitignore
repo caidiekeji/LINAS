@@ -8,3 +8,10 @@
 /image/out/
 /image/__pycache__/
 /image/build.log
+
+/image/.build/
+/image/keys/update.key
+/test-artifacts/
+/scripts/__pycache__/
+/.agents/
+/.claude/

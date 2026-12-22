@@ -1,0 +1,37 @@
+name: CI Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check frontend syntax
+        run: |
+          node --check web/app.js
+          node --check web/desktop.js
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace
+        run: cargo check --workspace --all-targets --locked
+      - name: Build release binaries
+        run: cargo build --release --locked -p linasd -p linasd-priv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linas-linux-x86_64
+          path: |
+            target/release/linasd
+            target/release/linasd-priv
+          if-no-files-found: error

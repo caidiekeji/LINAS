@@ -1,7 +1,7 @@
 [Unit]
-Description=LINAS first-boot TLS certificate generation
-Before=nginx.service
-ConditionPathExists=!/etc/nginx/tls/linas.crt
+Description=LINAS first-boot TLS certificate and SSH host key initialization
+Before=nginx.service ssh.service linasd.service
+Wants=network.target
 
 [Service]
 Type=oneshot

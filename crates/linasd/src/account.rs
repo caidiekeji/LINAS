@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{State, rejection::BytesRejection, rejection::JsonRejection},
+    extract::{Query, State, rejection::BytesRejection, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -772,4 +773,242 @@ pub async fn get_avatar(
         HeaderValue::from_static("private, no-store"),
     );
     Ok(response)
+}
+
+// ---------- 个人用量、共享与活动 (F-83) ----------
+
+async fn zfs_usage(state: &AppState) -> Vec<(String, i64, i64)> {
+    let Ok(out) = crate::nas_common::priv_exec(state, "zfs", &[
+        "list".into(), "-Hp".into(), "-t".into(), "filesystem".into(), "-o".into(), "name,used,avail".into()
+    ], None, "account-usage").await else { return Vec::new(); };
+    if !out.ok { return Vec::new(); }
+    out.stdout.lines().filter_map(|line| {
+        let mut p = line.split('\t');
+        let name = p.next()?.trim().to_string();
+        let used = p.next()?.trim().parse::<i64>().ok()?;
+        let avail = p.next()?.trim().parse::<i64>().unwrap_or(0);
+        Some((name, used, avail))
+    }).collect()
+}
+
+pub async fn get_usage(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    ensure_enrolled(&ctx, trace_id)?;
+    let user = sqlx::query("SELECT quota_bytes, used_bytes, home_dataset_id FROM users WHERE id = ?")
+        .bind(&ctx.user.id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace_id))?
+        .ok_or_else(|| ApiError::not_found(trace_id))?;
+    let quota = user.try_get::<i64, _>("quota_bytes").unwrap_or(0);
+    let used_reported = user.try_get::<i64, _>("used_bytes").unwrap_or(0);
+    let home_dataset: Option<String> = user.try_get("home_dataset_id").ok().flatten();
+    let datasets = sqlx::query("SELECT id, pool_id, name, mount_path, quota_bytes, encrypted FROM storage_datasets ORDER BY name COLLATE NOCASE")
+        .fetch_all(&state.pool).await.map_err(|_| ApiError::internal(trace_id))?;
+    let live: HashMap<String, (i64, i64)> = zfs_usage(&state).await.into_iter().map(|(n, u, a)| (n, (u, a))).collect();
+    let mut rows = Vec::new();
+    let mut total_used = 0i64;
+    let mut share_count = 0i64;
+    for d in &datasets {
+        let id: String = d.try_get("id").unwrap_or_default();
+        let pool: String = d.try_get("pool_id").unwrap_or_default();
+        let name: String = d.try_get("name").unwrap_or_default();
+        let zfs_name = format!("{pool}/{name}");
+        let (du, avail) = live.get(&zfs_name).copied().unwrap_or((0, 0));
+        let dquota: Option<i64> = d.try_get("quota_bytes").ok().flatten();
+        // 可见性：主目录、共享 ACL（用户直接或经用户组授予）、已授予共享链接/文件请求的所属数据集
+        let acl_visible: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1) FROM shares s JOIN share_acls sa ON sa.share_id = s.id \
+             WHERE s.dataset_id = ? AND ((sa.subject_type = 'user' AND sa.subject_id = ?) \
+             OR (sa.subject_type = 'group' AND sa.subject_id IN (SELECT group_id FROM group_members WHERE user_id = ?)))"
+        ).bind(&id).bind(&ctx.user.id).bind(&ctx.user.id).fetch_one(&state.pool).await.unwrap_or(0);
+        let link_visible: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM share_links WHERE dataset_id = ? AND created_by = ?")
+            .bind(&id).bind(&ctx.user.id).fetch_one(&state.pool).await.unwrap_or(0);
+        let req_visible: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM file_requests WHERE dataset_id = ? AND created_by = ?")
+            .bind(&id).bind(&ctx.user.id).fetch_one(&state.pool).await.unwrap_or(0);
+        let is_home = home_dataset.as_deref() == Some(id.as_str());
+        if !is_home && acl_visible == 0 && link_visible == 0 && req_visible == 0 { continue; }
+        if is_home { total_used += du; }
+        if is_home || acl_visible > 0 { share_count += 1; }
+        rows.push(json!({
+            "id": id, "name": format!("{pool}/{name}"), "mount_path": d.try_get::<String, _>("mount_path").unwrap_or_default(),
+            "home": is_home, "shared": acl_visible > 0, "encrypted": d.try_get::<i64, _>("encrypted").unwrap_or(0) != 0,
+            "quota_bytes": dquota, "used_bytes": du, "avail_bytes": avail,
+            "available": live.contains_key(&zfs_name)
+        }));
+    }
+    if total_used == 0 { total_used = used_reported; }
+    // 共享文件夹授权（含来源 user/group 与权限级别）
+    let acl_rows = sqlx::query(
+        "SELECT s.id, s.name, s.protocol, s.subpath, s.dataset_id, sd.name AS dataset_name, sa.subject_type, sa.subject_id, sa.permission, g.name AS group_name \
+         FROM shares s JOIN storage_datasets sd ON sd.id = s.dataset_id JOIN share_acls sa ON sa.share_id = s.id \
+         LEFT JOIN groups g ON g.id = sa.subject_id \
+         WHERE (sa.subject_type = 'user' AND sa.subject_id = ?) OR (sa.subject_type = 'group' AND sa.subject_id IN (SELECT group_id FROM group_members WHERE user_id = ?)) \
+         ORDER BY s.name COLLATE NOCASE"
+    ).bind(&ctx.user.id).bind(&ctx.user.id).fetch_all(&state.pool).await.map_err(|_| ApiError::internal(trace_id))?;
+    let shared_folders: Vec<Value> = acl_rows.into_iter().map(|r| {
+        let subject_type: String = r.try_get("subject_type").unwrap_or_default();
+        json!({
+            "share_id": r.try_get::<String, _>("id").unwrap_or_default(), "name": r.try_get::<String, _>("name").unwrap_or_default(),
+            "protocol": r.try_get::<String, _>("protocol").unwrap_or_default(), "subpath": r.try_get::<String, _>("subpath").unwrap_or_default(),
+            "dataset_id": r.try_get::<String, _>("dataset_id").unwrap_or_default(), "dataset_name": r.try_get::<String, _>("dataset_name").unwrap_or_default(),
+            "permission": r.try_get::<String, _>("permission").unwrap_or_default(),
+            "source": if subject_type == "group" { "group" } else { "user" },
+            "source_name": if subject_type == "group" { r.try_get::<Option<String>, _>("group_name").ok().flatten().unwrap_or_default() } else { ctx.user.username.clone() }
+        })
+    }).collect();
+    let links = sqlx::query("SELECT l.id, l.dataset_id, sd.name AS dataset_name, l.subpath, l.expires_at, l.max_downloads, l.download_count, l.created_at FROM share_links l LEFT JOIN storage_datasets sd ON sd.id = l.dataset_id WHERE l.created_by = ? ORDER BY l.created_at DESC LIMIT 100")
+        .bind(&ctx.user.id).fetch_all(&state.pool).await.map_err(|_| ApiError::internal(trace_id))?;
+    let links_out: Vec<Value> = links.into_iter().map(|r| json!({
+        "id": r.try_get::<String, _>("id").unwrap_or_default(), "title": format!("{}/{}", r.try_get::<Option<String>, _>("dataset_name").ok().flatten().unwrap_or_default(), r.try_get::<String, _>("subpath").unwrap_or_default()),
+        "expires_at": r.try_get::<Option<String>, _>("expires_at").ok().flatten(), "download_count": r.try_get::<i64, _>("download_count").unwrap_or(0),
+        "max_downloads": r.try_get::<Option<i64>, _>("max_downloads").ok().flatten(), "created_at": r.try_get::<String, _>("created_at").unwrap_or_default()
+    })).collect();
+    let reqs = sqlx::query("SELECT id, title, state, expires_at, received_files, max_files, received_bytes, max_total_bytes FROM file_requests WHERE created_by = ? ORDER BY created_at DESC LIMIT 100")
+        .bind(&ctx.user.id).fetch_all(&state.pool).await.map_err(|_| ApiError::internal(trace_id))?;
+    let reqs_out: Vec<Value> = reqs.into_iter().map(|r| json!({
+        "id": r.try_get::<String, _>("id").unwrap_or_default(), "title": r.try_get::<String, _>("title").unwrap_or_default(),
+        "state": r.try_get::<String, _>("state").unwrap_or_default(), "expires_at": r.try_get::<String, _>("expires_at").unwrap_or_default(),
+        "received_files": r.try_get::<i64, _>("received_files").unwrap_or(0), "max_files": r.try_get::<i64, _>("max_files").unwrap_or(0),
+        "received_bytes": r.try_get::<i64, _>("received_bytes").unwrap_or(0), "max_total_bytes": r.try_get::<i64, _>("max_total_bytes").unwrap_or(0)
+    })).collect();
+    let available = if quota > 0 { (quota - total_used).max(0) } else { 0 };
+    Ok(Json(json!({
+        "quota_bytes": quota, "used_bytes": total_used, "available_bytes": available,
+        "home_dataset_id": home_dataset, "share_count": share_count,
+        "datasets": rows, "shared_folders": shared_folders, "links": links_out, "file_requests": reqs_out,
+        "updated_at": iso(Utc::now())
+    })))
+}
+
+#[derive(Debug, Default)]
+struct ActivityFilter { from: String, to: String, outcome: Option<String>, limit: i64, offset: i64 }
+
+fn parse_activity_filter(q: &HashMap<String, String>, trace_id: &str) -> ApiResult<ActivityFilter> {
+    let now = Utc::now();
+    let to = match q.get("to").filter(|s| !s.is_empty()) {
+        Some(raw) => chrono::DateTime::parse_from_rfc3339(raw).map(|d| d.with_timezone(&Utc)).map_err(|_| ApiError::field(trace_id, "to", "to 必须是 RFC3339 时间"))?,
+        None => now,
+    };
+    let from = match q.get("from").filter(|s| !s.is_empty()) {
+        Some(raw) => chrono::DateTime::parse_from_rfc3339(raw).map(|d| d.with_timezone(&Utc)).map_err(|_| ApiError::field(trace_id, "from", "from 必须是 RFC3339 时间"))?,
+        None => to - chrono::Duration::days(30),
+    };
+    if from >= to { return Err(ApiError::field(trace_id, "from", "开始时间必须早于结束时间")); }
+    if to - from > chrono::Duration::days(90) { return Err(ApiError::field(trace_id, "from", "活动查询最长 90 天，请缩小日期范围")); }
+    let outcome = q.get("outcome").filter(|s| !s.is_empty()).cloned();
+    if let Some(o) = &outcome { if !matches!(o.as_str(), "success" | "denied" | "failure") { return Err(ApiError::field(trace_id, "outcome", "outcome 允许 success、denied、failure")); } }
+    let limit = q.get("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(40).clamp(1, 200);
+    let offset = q.get("offset").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0);
+    Ok(ActivityFilter { from: iso(from), to: iso(to), outcome, limit, offset })
+}
+
+fn csv_escape(v: &str) -> String {
+    if v.contains(',') || v.contains('"') || v.contains('\n') || v.contains('\r') {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else { v.to_string() }
+}
+
+pub async fn get_activity(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    let trace_id = &req_id.0;
+    ensure_enrolled(&ctx, trace_id)?;
+    let f = parse_activity_filter(&q, trace_id)?;
+    let export = q.get("format").map(String::as_str) == Some("csv") || q.get("export").map(String::as_str) == Some("1");
+    let mut sql = String::from("SELECT id, ts, action, resource_type, resource_id, outcome, source_ip, reason FROM audit_events WHERE actor_id = ? AND ts >= ? AND ts <= ?");
+    if f.outcome.is_some() { sql.push_str(" AND outcome = ?"); }
+    sql.push_str(" ORDER BY rowid DESC");
+    if !export { sql.push_str(" LIMIT ? OFFSET ?"); }
+    let mut query = sqlx::query(&sql).bind(&ctx.user.id).bind(&f.from).bind(&f.to);
+    if let Some(o) = &f.outcome { query = query.bind(o); }
+    if !export { query = query.bind(if export { 10000 } else { f.limit }).bind(f.offset); }
+    let rows = query.fetch_all(&state.pool).await.map_err(|_| ApiError::internal(trace_id))?;
+    let items: Vec<Value> = rows.iter().map(|r| json!({
+        "id": r.try_get::<String, _>("id").unwrap_or_default(), "ts": r.try_get::<String, _>("ts").unwrap_or_default(),
+        "action": r.try_get::<String, _>("action").unwrap_or_default(), "resource_type": r.try_get::<String, _>("resource_type").unwrap_or_default(),
+        "resource_id": r.try_get::<Option<String>, _>("resource_id").ok().flatten(), "outcome": r.try_get::<String, _>("outcome").unwrap_or_default(),
+        "source_ip": r.try_get::<Option<String>, _>("source_ip").ok().flatten(), "reason": r.try_get::<Option<String>, _>("reason").ok().flatten()
+    })).collect();
+    if export {
+        if items.len() > 10_000 { return Err(ApiError::new(trace_id, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-VALID-001", "导出数据过多", "单次导出上限 10000 条，请缩小日期范围")); }
+        let mut out = String::from("\u{feff}时间,动作,对象类型,对象 ID,结果,来源 IP,原因\n");
+        for r in &items {
+            let cols = [
+                r["ts"].as_str().unwrap_or(""), r["action"].as_str().unwrap_or(""), r["resource_type"].as_str().unwrap_or(""),
+                r["resource_id"].as_str().unwrap_or(""), r["outcome"].as_str().unwrap_or(""), r["source_ip"].as_str().unwrap_or(""), r["reason"].as_str().unwrap_or("")
+            ];
+            out.push_str(&cols.iter().map(|c| csv_escape(c)).collect::<Vec<_>>().join(","));
+            out.push('\n');
+        }
+        let _guard = state.audit_lock.lock().await;
+        let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal(trace_id))?;
+        audit::append_tx(&mut tx, AuditEntry {
+            actor_type: "user", actor_id: Some(&ctx.user.id), source_ip: Some(&client_ip(&headers, &state)),
+            user_agent: Some(&user_agent(&headers)), action: "account.activity.export", resource_type: "audit",
+            resource_id: Some(&ctx.user.id), outcome: "success", reason: None,
+            metadata: json!({"from": f.from, "to": f.to, "outcome": f.outcome, "count": items.len()})
+        }).await.map_err(|_| ApiError::internal(trace_id))?;
+        tx.commit().await.map_err(|_| ApiError::internal(trace_id))?;
+        let mut resp = out.into_response();
+        resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8"));
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"linas-activity.csv\""));
+        resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(resp);
+    }
+    let next_offset = if items.len() as i64 == f.limit { Some(f.offset + f.limit) } else { None };
+    Ok(Json(json!({"items": items, "from": f.from, "to": f.to, "limit": f.limit, "offset": f.offset, "next_offset": next_offset})).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegenerateRecoveryReq { pub current_password: String }
+
+pub async fn regenerate_recovery_codes(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+    payload: Result<Json<RegenerateRecoveryReq>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    ensure_enrolled(&ctx, trace_id)?;
+    let Json(body) = payload.map_err(|_| ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段"))?;
+    let hash = ctx.user.password_hash.as_deref().unwrap_or("");
+    if hash.is_empty() || !crate::crypto::verify_password(&body.current_password, hash) {
+        return Err(ApiError::forbidden(trace_id, "LINAS-AUTH-001", "当前口令不正确"));
+    }
+    let mut codes = Vec::with_capacity(10);
+    let mut hashes = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let code = crate::crypto::generate_recovery_code();
+        let normalized = crate::crypto::normalize_recovery_code(&code);
+        let code_hash = crate::crypto::hash_password(&normalized).map_err(|e| {
+            tracing::error!(error = %e, "hash recovery code failed");
+            ApiError::internal(trace_id)
+        })?;
+        codes.push(code);
+        hashes.push(code_hash);
+    }
+    let now = iso(Utc::now());
+    let _guard = state.audit_lock.lock().await;
+    let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal(trace_id))?;
+    sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?").bind(&ctx.user.id).execute(&mut *tx).await.map_err(|_| ApiError::internal(trace_id))?;
+    for h in &hashes {
+        sqlx::query("INSERT INTO recovery_codes (id, user_id, code_hash, created_at) VALUES (?, ?, ?, ?)")
+            .bind(Uuid::now_v7().to_string()).bind(&ctx.user.id).bind(h).bind(&now)
+            .execute(&mut *tx).await.map_err(|_| ApiError::internal(trace_id))?;
+    }
+    audit::append_tx(&mut tx, AuditEntry {
+        actor_type: "user", actor_id: Some(&ctx.user.id), source_ip: Some(&client_ip(&headers, &state)),
+        user_agent: Some(&user_agent(&headers)), action: "account.recovery_codes.regenerated", resource_type: "user",
+        resource_id: Some(&ctx.user.id), outcome: "success", reason: None, metadata: json!({"count": 10})
+    }).await.map_err(|_| ApiError::internal(trace_id))?;
+    tx.commit().await.map_err(|_| ApiError::internal(trace_id))?;
+    Ok(Json(json!({"recovery_codes": codes, "remaining": 10, "note": "旧恢复码已全部失效，新恢复码仅显示一次"})))
 }

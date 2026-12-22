@@ -17,6 +17,7 @@ use crate::{
     auth::{AuthContext, Role, effective_role, ensure_enrolled},
     crypto::{generate_temp_password, hash_password, validate_display_name},
     error::{ApiError, ApiResult},
+    nas_common::{NasJson, ensure_os_user, sync_samba_password},
     request_id::RequestId,
 };
 
@@ -672,6 +673,8 @@ pub async fn reset_user_password(
         tracing::error!(error = %e, "commit reset password failed");
         ApiError::internal(trace_id)
     })?;
+    drop(_guard);
+    crate::nas_common::publish_service_password(&state, &target.username, &temp_password, trace_id).await;
     Ok(Json(json!({
         "user_id": id,
         "username": target.username,
@@ -917,4 +920,62 @@ pub async fn force_logout_user(
         ApiError::internal(trace_id)
     })?;
     Ok(Json(json!({"user_id": id, "revoked": revoked})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateUserReq {
+    pub username: String,
+    pub display_name: String,
+    #[serde(default = "default_role")]
+    pub role: String,
+}
+
+fn default_role() -> String { "user".into() }
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+    NasJson(body): NasJson<CreateUserReq>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    use crate::nas_common::{audit_action, new_id};
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    let uname = body.username.trim();
+    let valid_username = (3..=32).contains(&uname.len())
+        && uname.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && uname.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !valid_username { return Err(ApiError::field(trace_id, "username", "用户名需为 3–32 位小写字母、数字、下划线或连字符，且以字母开头")); }
+    if let Err(e) = validate_display_name(&body.display_name) { return Err(ApiError::field(trace_id, "display_name", e)); }
+    let role = match body.role.as_str() {
+        "admin" => Role::Admin,
+        "operator" => Role::Operator,
+        "user" => Role::User,
+        "owner" => return Err(ApiError::field(trace_id, "role", "不能通过该接口创建 Owner")),
+        _ => return Err(ApiError::field(trace_id, "role", "role 允许 admin、operator、user")),
+    };
+    if role.rank() >= ctx.effective_role.rank() && ctx.effective_role != Role::Owner {
+        return Err(ApiError::forbidden(trace_id, "LINAS-AUTHZ-001", "不能创建权限不低于自己的账户"));
+    }
+    let existing: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE username = ? COLLATE NOCASE").bind(uname).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace_id))?;
+    if existing.is_some() { return Err(ApiError::conflict(trace_id, "用户名已存在")); }
+    let max_uid: Option<i64> = sqlx::query_scalar("SELECT MAX(uid) FROM users").fetch_one(&state.pool).await.unwrap_or(None);
+    let uid = max_uid.unwrap_or(10000).max(10000) + 1;
+    if uid > 60000 { return Err(ApiError::conflict(trace_id, "本地 UID 已用尽")); }
+    let gid = 65534i64;
+    let temp_password = generate_temp_password();
+    let password_hash = hash_password(&temp_password).map_err(|e| { tracing::error!(error = %e, "hash temp password failed"); ApiError::internal(trace_id) })?;
+    let id = new_id(); let now_dt = now(); let now_iso = iso(now_dt); let expires = iso(now_dt + Duration::hours(24));
+    let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal(trace_id))?;
+    let inserted = sqlx::query("INSERT INTO users (id, username, display_name, role, auth_source, status, uid, gid, mfa_required, mfa_methods, password_hash, password_changed_at, must_change_password, temp_password_expires_at, version, created_at, updated_at) VALUES (?, ?, ?, ?, 'local', 'active', ?, ?, ?, '[]', ?, ?, 1, ?, 1, ?, ?)")
+        .bind(&id).bind(uname).bind(body.display_name.trim()).bind(role.as_str()).bind(uid).bind(gid).bind(if role.rank() >= Role::Admin.rank() { 1 } else { 0 }).bind(&password_hash).bind(&now_iso).bind(&expires).bind(&now_iso).bind(&now_iso)
+        .execute(&mut *tx).await;
+    if let Err(e) = inserted { let _ = tx.rollback().await; tracing::error!(error = %e, "insert user failed"); return Err(ApiError::conflict(trace_id, "创建用户失败，用户名或 UID 冲突")); }
+    let _ = sqlx::query("INSERT OR IGNORE INTO group_members (group_id, user_id, created_at) SELECT id, ?, ? FROM groups WHERE name = ?").bind(&id).bind(&now_iso).bind(role.as_str()).execute(&mut *tx).await;
+    tx.commit().await.map_err(|_| ApiError::internal(trace_id))?;
+    let os_ok = ensure_os_user(&state, uname, uid, body.display_name.trim(), Some(&temp_password), trace_id).await;
+    audit_action(&state, &headers, &ctx, "user.create", "user", Some(&id), json!({"username": uname, "role": role.as_str(), "os_account_synced": os_ok})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "username": uname, "display_name": body.display_name.trim(), "role": role.as_str(), "uid": uid, "temporary_password": temp_password, "temp_password_expires_at": expires, "must_change_password": true, "os_account_synced": os_ok}))))
 }

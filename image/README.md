@@ -13,10 +13,10 @@
 
 当前产物校验值：
 
-- `linas-0.1.0-amd64-32g.img.gz`：`755,107,527` 字节，
-  SHA-256 `a3219ab9186e45ff2b01189b696de596f4d34c92b33febe7c28c7fcc2ac07ad2`
+- `linas-0.1.0-amd64-32g.img.gz`：`2,001,478,032` 字节，
+  SHA-256 `00227570d16919e85e53d2c1730fd50df12e8032785914dede48b03c9fb62602`
 - 解压后的 raw：`34,359,738,368` 字节，
-  SHA-256 `3eff57c033684457e452bd4dfd09f468dbba437e9793703878b4fa1f3ce0a436`
+  SHA-256 `a25c5ac85e5b61eac53c3c6431dd336ea3a50ee8e7db943a933fbcb570b9ef7b`
 
 > `image/out/` 与 `image/.cache/` 已被 `.gitignore` 忽略，避免大文件进入 Git；产物保留在工作区磁盘上。
 
@@ -70,8 +70,8 @@ curl -k -i -c cookies.txt -X POST https://linas.local/api/v1/auth/login \
   -d '{"username":"owner","password":"<强口令>","client_type":"web","device_name":"laptop"}'
 ```
 
-当前镜像只打包了控制面 API，没有打包浏览器管理台前端；直接访问 `https://linas.local/` 会返回 JSON
-404（`application/problem+json`），属于预期行为。
+镜像已打包浏览器管理台与桌面前端（`/usr/share/linas/web`），由 Nginx 提供静态页面并反向代理 `/api/v1`。
+直接访问 `https://linas.local/` 可打开管理台/桌面入口；SSE 事件流 `/api/v1/events` 已关闭 Nginx 代理缓冲。
 
 ## 分区布局
 
@@ -98,34 +98,29 @@ curl -k -i -c cookies.txt -X POST https://linas.local/api/v1/auth/login \
 镜像根文件系统注入时已屏蔽 `systemd-firstboot.service`、清空 `/etc/machine-id`（首次启动由 systemd 随机生成唯一 ID），并移除
 `systemd-timesyncd`、`unattended-upgrades`、`apt-daily*` 的默认启用链接。
 
-## 已验证项（2026-12-21）
+## 已验证项（2026-12-23 新构建）
 
-在 QEMU 5.2 + OVMF 2020.11（关闭 Secure Boot，`-machine q35 -m 2048 -smp 2 -cpu max`，virtio-blk/virtio-net）
-中从最终构建出的原始镜像冷启动验证通过：
+本次在开发环境完成了构建与静态校验，**尚未在 QEMU/真机上做新镜像的冷启动验收**：
 
-- UEFI 回退加载 `\EFI\BOOT\BOOTX64.EFI`，UKI 成功引导 Linux 6.12.122 与 initramfs，按 PARTUUID 以 rw 挂载 `LINAS_ROOT_A`；
-- 首次启动自动生成 machine-id，无 `systemd-firstboot` 阻塞，无 ext4 错误、无单元失败；
-- `chrony`、`dbus`、`linasd-priv`、`linasd`、`nginx` 依次启动并保持 active；`linasd-priv` 在 systemd 中保持 active 且持有 `org.linas.Priv1`；
-- 串口/HTTPS 验证：`GET /api/v1/health` 200；`GET /api/v1/setup/status` 首次为 `owner_exists=false`；80 端口 308 跳转；TLS 443 反代返回后端 JSON；
-- 端到端验证：`POST /api/v1/setup/owner` 201 → `POST /api/v1/auth/login` 200 → TOTP setup/enable 200 → `PUT /api/v1/settings/timezone`（`If-Match: "1"`，`Asia/Shanghai` → `Asia/Tokyo`）200，且 `GET` 返回 version=2、`Asia/Tokyo`，证明 `linasd` 经 D-Bus 成功调用 `linasd-priv` 原子改写 `/etc/localtime` 与 `/etc/timezone`；
-- `linasd-priv` D-Bus 鉴权：root 调用被拒绝（Access denied），UID 985 的 `linas` 调用成功；
-- `gzip -t` 与压缩包 SHA-256 校验通过；raw 镜像与 `gzip -dc` 流内容一致（raw SHA-256 与 manifest 一致）。
+- `image/build.py --size-gib 32 --skip-build` 全流程成功：release 二进制注入、Debian 13 rootfs 8 GiB、UKI、ESP_A/ESP_B、ROOT_B、SWAP、DATA 12 GiB、GPT 六分区写盘与验证；
+- `verify_disk` 校验 GPT 主/备头、分区边界、六个文件系统类型/标签/PARTUUID、以及关键路径（`linasd`、Nginx、ZFS/SPL 模块、Samba/AFP/FTP/NFS/iSCSI、Docker、libvirt/QEMU、k3s、tesseract、前端文件、桌面壁纸等）；
+- 独立 `sha256sum -c` 与 `gzip -t` 通过；
+- 从 `rootfs.ext4` 抽取的 `web/app.js`、`desktop.js`、`style.css`、`desktop.css`、`index.html` 及 `/usr/lib/linas/linasd` 与工作区产物逐字节一致；
+- 本轮新增的个人账户中心（F-80..F-83）、备份与恢复中心（F-90..F-93）、SSE 实时事件及备份取消/恢复/校验报告，已在前一阶段通过临时实例 API 与桌面/移动端浏览器验收。
 
-## 已知限制（尚未达到完整 PRD 全部功能）
+历史 2026-12-21 的最小镜像曾在 QEMU 5.2 + OVMF 2020.11 中验证 UEFI UKI 引导、systemd 服务、TLS/Nginx 和 D-Bus 提权链路；新镜像的启动与功能回归仍需在整机/QEMU 中重新执行。
 
-当前镜像是**可刷写、可 UEFI 启动、控制面 P0 后端可用的最小完整系统镜像**，不是 PRD 全量功能镜像。镜像内**尚未包含**：
+## 当前镜像范围与已知限制
 
-- 本地桌面壳（Qt/Greetd）、浏览器管理台前端 `apps/web`、安装器 Calamares；
-- OpenZFS 2.4 数据面、存储池/Dataset、SMB/NFS/WebDAV/SFTP/iSCSI 共享；
-- 应用中心/Docker 容器、KVM 虚拟机、下载中心、备份恢复中心；
-- A-34/A-35 网络配置（VLAN/Bond/Bridge/静态 IP/防火墙/DDNS 等），当前仅有 systemd-networkd 默认 DHCP；
-- A/B 更新与健康回滚（RAUC）、`LINAS_ROOT_B` 业务切换、ESP 更新切换逻辑；当前双 ESP 内容相同，`LINAS_ROOT_B` 为空 ext4；
-- 内核/UKI 签名、UEFI Secure Boot 支持、dm-verity 只读根；当前 root-A 为普通可写 ext4；
-- 创建/删除本地用户及其 home Dataset（依赖 ZFS 数据面）、A-92 完整告警规则与通知渠道、调度任务时区重算等；
-- SSH 服务与图形登录（`root` 无口令、`linas` 为 nologin），当前只能通过 HTTPS API 管理；如需串口/本地排障请在测试环境单独注入凭据；
-- `linasd-priv.service` 为支持在 `/etc` 下创建临时文件并原子替换 `/etc/localtime`，当前 `ReadWritePaths=/etc`（比逐文件白名单宽），后续可收紧为专用 helper 子目录加只写目标文件。
+镜像已包含 Web 管理台前端、桌面壳资源、OpenZFS 2.4 内核模块、Samba/NFS/WebDAV/FTP/AFP/rsync/iSCSI、Docker、libvirt/QEMU、k3s、tesseract、备份（restic/rclone）及 LINAS 后端服务。**仍未完成逐条 PRD 41F/61A 签收**，且以下依赖真机/特权环境的行为尚未在本次开发环境实测：
 
-后端已实现并通过测试的范围见仓库根 `README.md`（P0 身份认证/通行密钥/用户组/用户管理/个人账户/认证策略/时区/NTP/系统时间与标识）。
+- 真实 ZFS 池/Dataset、快照、共享、iSCSI target 与容器/虚拟机运行；
+- restic/rclone 的真实远端备份、恢复演练与校验；
+- k3s、tesseract OCR、Samba/AFP/FTP/NFS 的真实服务联通；
+- A-34/A-35 完整网络配置（VLAN/Bond/Bridge/静态 IP/防火墙/DDNS）；
+- A/B 更新与健康回滚（RAUC）、ESP 切换、内核/UKI 签名与 Secure Boot；
+- 创建/删除本地用户及其 home Dataset、A-92 告警规则与通知渠道、调度任务时区重算；
+- `linasd-priv.service` 当前 `ReadWritePaths=/etc` 仍宽于最终目标。
 
 ## 重新构建
 

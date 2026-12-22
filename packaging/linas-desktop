@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+umask 077
+TOKEN=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+printf '%s' "$TOKEN" > /run/linas-desktop/console-token
+exec /usr/bin/cage -s -- /usr/bin/chromium --kiosk \
+  --app="http://127.0.0.1:7666/desktop#console=$TOKEN" \
+  --no-sandbox --no-first-run --no-default-browser-check --disable-translate \
+  --disable-infobars --disable-session-crashed-bubble --disable-dev-shm-usage \
+  --password-store=basic --force-device-scale-factor=1

@@ -1,0 +1,140 @@
+use std::path::PathBuf;
+
+use axum::{Router, body::Body, http::{HeaderMap, Method, Request, StatusCode, header}};
+use http_body_util::BodyExt;
+use linasd::{AppState, config::Config, init_app, totp};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+struct T { _dir: TempDir, app: Router, state: AppState }
+async fn boot() -> T { let dir=tempfile::tempdir().unwrap(); let data=dir.path().join("data"); let (app,state)=init_app(Config::for_test(data)).await.unwrap(); T{_dir:dir,app,state} }
+async fn req(app:&Router, method:Method, uri:&str, cookie:Option<&str>, extra:&[(&str,&str)], body:Option<Value>) -> (StatusCode, Value, Option<String>) {
+    let mut b=Request::builder().method(method).uri(uri);
+    if let Some(c)=cookie { b=b.header(header::COOKIE, format!("linas_session={c}")); }
+    for (k,v) in extra { b=b.header(*k,*v); }
+    let r=b.header(header::CONTENT_TYPE,"application/json").body(match body { Some(v)=>Body::from(v.to_string()), None=>Body::empty() }).unwrap();
+    let resp=app.clone().oneshot(r).await.unwrap(); let status=resp.status(); let headers=resp.headers().clone();
+    let cookie=headers.get(header::SET_COOKIE).and_then(|v|v.to_str().ok()).and_then(|v|v.split(';').next()).and_then(|v|v.strip_prefix("linas_session=")).filter(|v|!v.is_empty()).map(str::to_string);
+    let bytes=resp.into_body().collect().await.unwrap().to_bytes();
+    let v=if bytes.is_empty(){Value::Null}else{serde_json::from_slice(&bytes).unwrap_or_else(|_|json!({"raw":String::from_utf8_lossy(&bytes)}))};
+    (status,v,cookie)
+}
+
+#[tokio::test]
+async fn nas_core_api_smoke() {
+    let t=boot().await;
+    let (s,_,c)=req(&t.app,Method::POST,"/api/v1/setup/owner",None,&[],Some(json!({"username":"alice","display_name":"Alice Owner","password":"Owner-Strong-Pass-2026"}))).await; assert_eq!(s,StatusCode::CREATED);
+    let (s,_,c)=req(&t.app,Method::POST,"/api/v1/auth/login",None,&[],Some(json!({"username":"alice","password":"Owner-Strong-Pass-2026","client_type":"web"}))).await; assert_eq!(s,StatusCode::OK);
+    let cookie=c.unwrap();
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/auth/mfa/totp/setup",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    let secret=b["secret"].as_str().unwrap(); let step=(chrono::Utc::now().timestamp() as u64)/30; let code=totp::code_at(secret,step).unwrap();
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/auth/mfa/totp/enable",Some(&cookie),&[],Some(json!({"code":code}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
+
+    for uri in ["/api/v1/dashboard/overview","/api/v1/monitor/metrics","/api/v1/alerts","/api/v1/storage/overview","/api/v1/storage/disks","/api/v1/network/overview","/api/v1/network/firewall","/api/v1/shares/protocol/status","/api/v1/backup/targets","/api/v1/backup/jobs","/api/v1/security/overview","/api/v1/security/tokens","/api/v1/security/webhooks","/api/v1/audit/events","/api/v1/audit/verify","/api/v1/system/tasks","/api/v1/updates/status","/api/v1/apps","/api/v1/vms","/api/v1/users"] {
+        let (s,b,_)=req(&t.app,Method::GET,uri,Some(&cookie),&[],None).await;
+        assert_eq!(s,StatusCode::OK,"GET {uri} failed: {b}");
+    }
+
+    // 直接写入一个数据集用于文件操作测试（正常由 ZFS 模块创建）
+    let ds_id="019a0000-0000-7000-8000-000000000901";
+    let mount=t._dir.path().join("dataset"); std::fs::create_dir_all(&mount).unwrap();
+    sqlx::query("INSERT INTO storage_pools (id, name, topology, devices_json, mountpoint, status, created_at, updated_at) VALUES ('019a0000-0000-7000-8000-000000000900','tank','single','[\"/dev/vdb\"]','/mnt/tank','online',datetime('now'),datetime('now'))").execute(&t.state.pool).await.unwrap();
+    sqlx::query("INSERT INTO storage_datasets (id, pool_id, name, mount_path, compression, recordsize, sync_mode, atime, readonly, created_at, updated_at) VALUES (?, 'tank', 'docs', ?, 'lz4', '128K', 'standard', 0, 0, datetime('now'), datetime('now'))").bind(ds_id).bind(mount.to_string_lossy().to_string()).execute(&t.state.pool).await.unwrap();
+
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/files/datasets",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"].as_array().unwrap().len(),1);
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/files/mkdir",Some(&cookie),&[],Some(json!({"dataset_id":ds_id,"path":"","name":"photos"}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b);
+    let upload=Request::builder().method(Method::PUT).uri(format!("/api/v1/files/content?dataset_id={ds_id}&path=photos/hello.txt")).header(header::COOKIE,format!("linas_session={cookie}")).body(Body::from("hello linas")).unwrap();
+    let resp=t.app.clone().oneshot(upload).await.unwrap(); assert_eq!(resp.status(),StatusCode::CREATED);
+    let (s,b,_)=req(&t.app,Method::GET,&format!("/api/v1/files?dataset_id={ds_id}&path=photos"),Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"][0]["name"],"hello.txt");
+    let dl=Request::builder().method(Method::GET).uri(format!("/api/v1/files/content?dataset_id={ds_id}&path=photos/hello.txt")).header(header::COOKIE,format!("linas_session={cookie}")).header(header::RANGE,"bytes=0-4").body(Body::empty()).unwrap();
+    let resp=t.app.clone().oneshot(dl).await.unwrap(); assert_eq!(resp.status(),StatusCode::PARTIAL_CONTENT); let body=resp.into_body().collect().await.unwrap().to_bytes(); assert_eq!(&body[..],b"hello");
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/files/delete",Some(&cookie),&[],Some(json!({"dataset_id":ds_id,"path":"photos/hello.txt"}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    let (s,b,_)=req(&t.app,Method::GET,&format!("/api/v1/files/trash?dataset_id={ds_id}"),Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"].as_array().unwrap().len(),1);
+    let tid=b["items"][0]["id"].as_str().unwrap().to_string();
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/files/trash/restore",Some(&cookie),&[],Some(json!({"dataset_id":ds_id,"trash_id":tid}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    assert!(mount.join("photos/hello.txt").exists());
+
+    // 文件请求：创建 → 公开信息 → 扩展名拦截 → 重名自动改名 → 配额用尽
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/file-requests",Some(&cookie),&[],Some(json!({
+        "dataset_id":ds_id,"subpath":"photos","inbox":"收件箱","title":"收集文档","description":"请上传纯文本",
+        "password":"Request-Pass-123","expires_in_days":7,"max_files":2,"max_total_bytes":1048576,"allowed_extensions":["txt"]
+    }))).await; assert_eq!(s,StatusCode::CREATED,"{}",b);
+    let fr_id=b["id"].as_str().unwrap().to_string(); let slug=b["slug"].as_str().unwrap().to_string();
+    let (s,b,_)=req(&t.app,Method::GET,&format!("/api/v1/public/file-requests/{slug}"),None,&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["item"]["remaining_files"],2); assert_eq!(b["active"],true);
+    let mk_upload=|name:&str, data:&str, pass:Option<&str>| { let mut r=Request::builder().method(Method::POST).uri(format!("/api/v1/public/file-requests/{slug}/files?name={name}")); if let Some(p)=pass { r=r.header("x-request-password",p); } r.header(header::CONTENT_LENGTH,data.len().to_string()).body(Body::from(data.to_string())).unwrap() };
+    let resp=t.app.clone().oneshot(mk_upload("report.exe","bad",Some("Request-Pass-123"))).await.unwrap(); assert_eq!(resp.status(),StatusCode::UNPROCESSABLE_ENTITY);
+    let resp=t.app.clone().oneshot(mk_upload("note.txt","first",None)).await.unwrap(); assert_eq!(resp.status(),StatusCode::UNAUTHORIZED);
+    let resp=t.app.clone().oneshot(mk_upload("note.txt","first",Some("Request-Pass-123"))).await.unwrap(); assert_eq!(resp.status(),StatusCode::CREATED);
+    let resp=t.app.clone().oneshot(mk_upload("note.txt","second",Some("Request-Pass-123"))).await.unwrap(); assert_eq!(resp.status(),StatusCode::CREATED);
+    assert!(mount.join("photos/收件箱/note.txt").exists()); assert!(mount.join("photos/收件箱/note (1).txt").exists());
+    let resp=t.app.clone().oneshot(mk_upload("third.txt","third",Some("Request-Pass-123"))).await.unwrap(); assert_eq!(resp.status(),StatusCode::GONE);
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/file-requests",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"][0]["received_files"],2);
+    let (s,b,_)=req(&t.app,Method::POST,&format!("/api/v1/file-requests/{fr_id}/revoke"),Some(&cookie),&[],Some(json!({}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    let (s,b,_)=req(&t.app,Method::GET,&format!("/api/v1/public/file-requests/{slug}"),None,&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["active"],false); assert_eq!(b["item"]["state"],"revoked");
+
+    // ZIP 安全解压：正常解压 + 拒绝越界条目
+    let zip_path=mount.join("photos/bundle.zip");
+    { let f=std::fs::File::create(&zip_path).unwrap(); let mut z=zip::ZipWriter::new(f); let opt=zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated); z.start_file("inside/ok.txt",opt).unwrap(); std::io::Write::write_all(&mut z,b"zip-content").unwrap(); z.finish().unwrap(); }
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/files/extract",Some(&cookie),&[],Some(json!({"dataset_id":ds_id,"path":"photos/bundle.zip","dest":"photos/unzipped"}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    assert_eq!(std::fs::read(mount.join("photos/unzipped/inside/ok.txt")).unwrap(),b"zip-content");
+
+    // 诊断包：脱敏、记录、列表、下载与删除
+    let red=linasd::security::redact_diagnostic_text("password=hunter2 Authorization: Bearer eyJhbGciOi phone=13812345678 id=330702199001011234 mail=alice@example.com");
+    assert!(!red.contains("hunter2"),"{red}"); assert!(!red.contains("eyJhbGciOi"),"{red}"); assert!(!red.contains("13812345678"),"{red}"); assert!(!red.contains("330702199001011234"),"{red}"); assert!(!red.contains("alice@"),"{red}");
+    let resp=t.app.clone().oneshot(Request::builder().method(Method::GET).uri("/api/v1/system/diagnostics").header(header::COOKIE,format!("linas_session={cookie}")).body(Body::empty()).unwrap()).await.unwrap(); assert_eq!(resp.status(),StatusCode::OK);
+    let pkg=resp.headers().get("x-linas-package-id").unwrap().to_str().unwrap().to_string();
+    let _=resp.into_body().collect().await.unwrap();
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/system/diagnostics/packages",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"].as_array().unwrap().len(),1);
+    let dl=t.app.clone().oneshot(Request::builder().method(Method::GET).uri(format!("/api/v1/system/diagnostics/packages/{pkg}/download")).header(header::COOKIE,format!("linas_session={cookie}")).body(Body::empty()).unwrap()).await.unwrap(); assert_eq!(dl.status(),StatusCode::OK);
+    let (s,b,_)=req(&t.app,Method::DELETE,&format!("/api/v1/system/diagnostics/packages/{pkg}"),Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/system/diagnostics/packages",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"].as_array().unwrap().len(),0);
+
+    // API 令牌：创建后可无 Cookie 访问
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/security/tokens",Some(&cookie),&[],Some(json!({"name":"smoke"}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b);
+    let token=b["token"].as_str().unwrap().to_string();
+    let auth=format!("Bearer {token}");
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/dashboard/overview",None,&[("authorization",auth.as_str())],None).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    // 审计哈希链在写入新事件后仍然完整
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/audit/verify",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["valid"],true,"{}",b);
+
+    // 本地用户创建（测试环境无 D-Bus 特权代理，DB 记录应创建成功并如实返回未同步）
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/users",Some(&cookie),&[],Some(json!({"username":"bob","display_name":"Bob User","role":"user"}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b); assert_eq!(b["username"],"bob"); let bob_id=b["id"].as_str().unwrap().to_string();
+
+    // 媒体扩展：歌单、收藏、播放进度、相册共享与外链
+    let lib_id="019a0000-0000-7000-8000-000000000950"; let photo_id="019a0000-0000-7000-8000-000000000951"; let audio_id="019a0000-0000-7000-8000-000000000952";
+    sqlx::query("INSERT INTO media_libraries (id,name,dataset_id,subpath,enabled,created_at,updated_at) VALUES (?,'Media',?,'',1,datetime('now'),datetime('now'))").bind(lib_id).bind(ds_id).execute(&t.state.pool).await.unwrap();
+    std::fs::write(mount.join("one.txt"),b"same-bytes").unwrap();
+    for (id,name,kind,mime,dur) in [(photo_id,"one.txt","photo","image/jpeg",None::<f64>),(audio_id,"song.mp3","audio","audio/mpeg",Some(120.0))] {
+        sqlx::query("INSERT INTO media_photos (id,library_id,dataset_id,path,filename,media_type,mime,size_bytes,title,duration_seconds,sha256,phash,ai_tags_json,people_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'[]','[]',datetime('now'),datetime('now'))")
+            .bind(id).bind(lib_id).bind(ds_id).bind(name).bind(name).bind(kind).bind(mime).bind(if kind=="audio" {2048} else {10}).bind(if kind=="audio" {"Example Song"} else {"One"}).bind(dur).bind(if kind=="photo" {"abc123"} else {""}).bind(if kind=="photo" {"000000000000ffff"} else {""}).execute(&t.state.pool).await.unwrap();
+    }
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/media/photos/019a0000-0000-7000-8000-000000000951/favorite",Some(&cookie),&[],Some(json!({"favorite":true}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/media/photos?favorite=1",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"].as_array().unwrap().len(),1);
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/media/playlists",Some(&cookie),&[],Some(json!({"name":"Road","is_public":false}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b); let pl=b["id"].as_str().unwrap().to_string();
+    let (s,b,_)=req(&t.app,Method::POST,&format!("/api/v1/media/playlists/{pl}/items"),Some(&cookie),&[],Some(json!({"photo_id":audio_id}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    let (s,b,_)=req(&t.app,Method::GET,&format!("/api/v1/media/playlists/{pl}"),Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"].as_array().unwrap().len(),1);
+    let (s,b,_)=req(&t.app,Method::PUT,&format!("/api/v1/media/photos/{audio_id}/progress"),Some(&cookie),&[],Some(json!({"position_seconds":60.0}))).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["played"],false);
+    let (s,b,_)=req(&t.app,Method::PUT,&format!("/api/v1/media/photos/{audio_id}/progress"),Some(&cookie),&[],Some(json!({"position_seconds":119.0}))).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["played"],true);
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/media/progress?continue=1",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"].as_array().unwrap().len(),0);
+    let (s,b,_)=req(&t.app,Method::POST,&format!("/api/v1/media/photos/{photo_id}/share"),Some(&cookie),&[],Some(json!({"password":"secret1","max_downloads":2}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b); assert!(b["url"].as_str().unwrap().starts_with("/s/"));
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/media/albums",Some(&cookie),&[],Some(json!({"name":"Trip","description":"test"}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b); let album=b["id"].as_str().unwrap().to_string();
+    let (s,b,_)=req(&t.app,Method::POST,&format!("/api/v1/media/albums/{album}/items"),Some(&cookie),&[],Some(json!({"photo_id":photo_id}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    let (s,b,_)=req(&t.app,Method::POST,&format!("/api/v1/media/albums/{album}/shares"),Some(&cookie),&[],Some(json!({"subject_type":"user","subject_id":bob_id,"permission":"view"}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b);
+    let (s,b,_)=req(&t.app,Method::GET,&format!("/api/v1/media/albums/{album}/shares"),Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"].as_array().unwrap().len(),1);
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/media/duplicates?threshold=90",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert!(b["exact_groups"].is_array());
+
+    // 安全事件去重、确认/解决与远程介质退役拒绝
+    linasd::incidents::record_security_event(&t.state,"AUTH_SPRAY","critical","测试事件","198.51.100.20",json!({"source_ip":"198.51.100.20","audit_event_ids":[]})).await;
+    linasd::incidents::record_security_event(&t.state,"AUTH_SPRAY","critical","测试事件","198.51.100.20",json!({"source_ip":"198.51.100.20","audit_event_ids":["e1"]})).await;
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/security/incidents",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"].as_array().unwrap().len(),1); assert_eq!(b["items"][0]["occurrence_count"],2);
+    let inc=b["items"][0]["id"].as_str().unwrap().to_string();
+    let (s,b,_)=req(&t.app,Method::POST,&format!("/api/v1/security/incidents/{inc}/ack"),Some(&cookie),&[],Some(json!({"note":"正在核查"}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    let (s,b,_)=req(&t.app,Method::POST,&format!("/api/v1/security/incidents/{inc}/resolve"),Some(&cookie),&[],Some(json!({"note":"已确认来源","false_positive":false}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/system/retire",Some(&cookie),&[],Some(json!({"disk":"sdz","method":"overwrite","password":"Owner-Strong-Pass-2026","confirm":"RETIRE sdz"}))).await; assert_eq!(s,StatusCode::FORBIDDEN,"{}",b); assert_eq!(b["code"],"LINAS-LOCAL-ONLY");
+
+    // 签名仓库校验与审计链仍完整
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/apps/repositories",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b);
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/apps/repositories",Some(&cookie),&[],Some(json!({"name":"bad","url":"https://user:pass@example.com/index.json","pubkey_pem":"x","confirmed_fingerprint":"x"}))).await; assert_eq!(s,StatusCode::UNPROCESSABLE_ENTITY,"{}",b);
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/audit/verify",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["valid"],true,"{}",b);
+}

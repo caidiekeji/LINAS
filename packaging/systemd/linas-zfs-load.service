@@ -1,0 +1,15 @@
+[Unit]
+Description=Load LINAS OpenZFS kernel modules
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=linasd.service local-fs-pre.target
+Wants=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/insmod /usr/lib/modules/6.12.122+deb13-amd64/extra/spl.ko
+ExecStart=/usr/sbin/insmod /usr/lib/modules/6.12.122+deb13-amd64/extra/zfs.ko
+
+[Install]
+WantedBy=sysinit.target

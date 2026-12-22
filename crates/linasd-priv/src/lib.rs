@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use serde_json::json;
+use serde_json::{Value as JsonValue, json};
 use tokio::sync::Mutex;
 
 use zbus::{
@@ -113,6 +113,192 @@ impl From<PrivError> for fdo::Error {
             PrivError::InvalidArgument(message) => fdo::Error::InvalidArgs(message),
             PrivError::Io(message) | PrivError::Dependency(message) => fdo::Error::Failed(message),
         }
+    }
+}
+
+
+const ALLOWED_PROGRAMS: &[&str] = &[
+    "zpool", "zfs", "systemctl", "smbcontrol", "smbpasswd", "testparm", "exportfs", "nginx",
+    "ssh", "ssh-keyscan", "pv", "iw", "wpa_cli",
+    "nft", "ip", "networkctl", "wg", "wg-quick", "docker", "virsh", "efibootmgr", "blkid",
+    "wipefs", "mkfs.ext4", "mkswap", "swapon", "swapoff", "partprobe", "blockdev", "chown",
+    "chmod", "mkdir", "mv", "rm", "cp", "ln", "useradd", "usermod", "userdel", "ssh-keygen",
+    "openssl", "smartctl", "ping", "traceroute", "dig", "qemu-img", "curl", "journalctl", "sshd", "chpasswd", "setfacl",
+    "targetcli", "mount", "umount", "findmnt", "lsblk", "blkdiscard", "ffmpeg", "clamscan", "clamdscan", "freshclam",
+    "certbot", "dd", "sync", "rclone", "tc", "k3s", "rsync", "netatalk", "afpd", "vsftpd", "kubectl",
+];
+
+const WRITE_PREFIXES: &[&str] = &[
+    "/etc/linas/", "/etc/netatalk/", "/etc/systemd/network/", "/etc/nginx/", "/etc/samba/linas/",
+    "/etc/exports.d/", "/etc/wireguard/", "/etc/ssh/sshd_config.d/", "/etc/nftables.conf",
+    "/etc/systemd/system/", "/run/linas/", "/etc/sudoers.d/", "/usr/local/share/linas/",
+    "/etc/sysctl.d/", "/var/lib/linas-samba/", "/etc/minidlna.conf", "/etc/target/",
+    "/etc/letsencrypt/", "/var/www/linas-acme/", "/etc/wpa_supplicant/",
+];
+
+impl PrivService {
+    async fn execute_pipeline(&self, spec_json: &str) -> Result<String, PrivError> {
+        let root: JsonValue = serde_json::from_str(spec_json).map_err(|e| PrivError::InvalidArgument(format!("管道参数不合法: {e}")))?;
+        let stages_json = root.get("stages").and_then(|v| v.as_array()).ok_or_else(|| PrivError::InvalidArgument("缺少管道阶段".into()))?;
+        struct Stage { program: String, args: Vec<String> }
+        let mut spec = Vec::new();
+        for item in stages_json {
+            let program = item.get("program").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let args: Vec<String> = item.get("args").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            spec.push(Stage { program, args });
+        }
+        if spec.len() < 2 || spec.len() > 4 { return Err(PrivError::InvalidArgument("管道必须包含 2–4 个阶段".into())); }
+        let n = spec.len();
+        for (i, st) in spec.iter().enumerate() {
+            let allowed = if i == 0 { matches!(st.program.as_str(), "zfs" | "tar" | "dd" | "ssh") }
+                else if i == n - 1 { matches!(st.program.as_str(), "ssh" | "zfs" | "pv") }
+                else { st.program == "pv" };
+            if !allowed { return Err(PrivError::InvalidArgument(format!("管道阶段 {} 不允许程序 {}", i, st.program))); }
+            if st.args.len() > 64 || st.args.iter().any(|a| a.len() > 4096 || a.contains('\0')) { return Err(PrivError::InvalidArgument("管道参数不合法".into())); }
+        }
+        if spec[n - 1].program == "pv" || spec[0].program == "pv" { return Err(PrivError::InvalidArgument("pv 只能位于管道中间".into())); }
+        let resolve = |program: &str| -> Result<PathBuf, PrivError> {
+            [format!("/usr/sbin/{program}"), format!("/usr/bin/{program}"), format!("/sbin/{program}"), format!("/bin/{program}")]
+                .into_iter().map(PathBuf::from).find(|p| p.exists())
+                .ok_or_else(|| PrivError::Dependency(format!("系统未安装 {program}")))
+        };
+        use std::process::Stdio; use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut children = Vec::with_capacity(n);
+        for (i, st) in spec.iter().enumerate() {
+            let exe = resolve(&st.program)?;
+            let mut cmd = tokio::process::Command::new(exe);
+            cmd.args(&st.args).env("LC_ALL", "C").kill_on_drop(true)
+                .stdin(if i == 0 { Stdio::null() } else { Stdio::piped() })
+                .stdout(if i == n - 1 { Stdio::null() } else { Stdio::piped() })
+                .stderr(Stdio::piped());
+            children.push(cmd.spawn().map_err(|e| PrivError::Dependency(format!("无法启动 {}: {e}", st.program)))?);
+        }
+        let mut links = Vec::new();
+        for i in 0..n - 1 {
+            let mut out = children[i].stdout.take().ok_or_else(|| PrivError::Io("缺少上游 stdout".into()))?;
+            let mut inp = children[i + 1].stdin.take().ok_or_else(|| PrivError::Io("缺少下游 stdin".into()))?;
+            links.push(tokio::spawn(async move { let _ = tokio::io::copy(&mut out, &mut inp).await; let _ = inp.shutdown().await; }));
+        }
+        let mut errs = Vec::new();
+        for child in &mut children {
+            let mut err = child.stderr.take().ok_or_else(|| PrivError::Io("缺少 stderr".into()))?;
+            errs.push(tokio::spawn(async move { let mut buf = Vec::new(); let _ = err.read_to_end(&mut buf).await; String::from_utf8_lossy(&buf).into_owned() }));
+        }
+        let wait_all = async {
+            let mut statuses = Vec::new();
+            for child in &mut children { statuses.push(child.wait().await); }
+            let mut codes = Vec::new();
+            for st in statuses { codes.push(match st { Ok(s) => s.code().unwrap_or(-1), Err(_) => -1 }); }
+            for l in links { let _ = l.await; }
+            let mut err_texts = Vec::new();
+            for e in errs { err_texts.push(e.await.unwrap_or_default()); }
+            (codes, err_texts)
+        };
+        let (codes, err_texts) = tokio::time::timeout(Duration::from_secs(6 * 3600), wait_all).await.map_err(|_| PrivError::Dependency("管道执行超时".into()))?;
+        let ok = codes.iter().all(|c| *c == 0);
+        // SSH 的退出码能反映远端结果；pv 可能被上游提前关闭，但上游失败时整体失败。
+        let stderr = err_texts.into_iter().enumerate().filter(|(_, s)| !s.trim().is_empty()).map(|(i, s)| format!("[{}] {}", spec[i].program, s.trim())).collect::<Vec<_>>().join("\n");
+        Ok(json!({"ok": ok, "status": if ok { 0 } else { 1 }, "codes": codes, "stdout": "", "stderr": stderr}).to_string())
+    }
+
+    async fn execute_program(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> Result<String, PrivError> {
+        if program.is_empty() || !ALLOWED_PROGRAMS.contains(&program) {
+            return Err(PrivError::InvalidArgument(format!("程序 {program} 不在允许列表中")));
+        }
+        if args.len() > 64 || args.iter().any(|arg| arg.len() > 4096 || arg.contains('\0')) {
+            return Err(PrivError::InvalidArgument("命令参数不合法".into()));
+        }
+        let candidates = [
+            format!("/usr/sbin/{program}"), format!("/usr/bin/{program}"),
+            format!("/sbin/{program}"), format!("/bin/{program}"),
+        ];
+        let executable = candidates.iter().map(PathBuf::from).find(|path| path.exists())
+            .ok_or_else(|| PrivError::Dependency(format!("系统未安装 {program}")))?;
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(&executable)
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(if stdin.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| PrivError::Dependency(format!("无法执行 {program}: {e}")))?;
+        if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            pipe.write_all(text.as_bytes()).await
+                .map_err(|e| PrivError::Io(format!("写入 {program} 标准输入失败: {e}")))?;
+            drop(pipe);
+        }
+        let output = tokio::time::timeout(Duration::from_secs(1800), child.wait_with_output())
+            .await
+            .map_err(|_| PrivError::Dependency(format!("{program} 执行超时")))?
+            .map_err(|e| PrivError::Dependency(format!("等待 {program} 失败: {e}")))?;
+        Ok(json!({
+            "ok": output.status.success(),
+            "status": output.status.code(),
+            "stdout": String::from_utf8_lossy(&output.stdout),
+            "stderr": String::from_utf8_lossy(&output.stderr),
+        }).to_string())
+    }
+
+    async fn execute_wipe(&self, program: &str, args: &[String]) -> Result<String, PrivError> {
+        if !matches!(program, "dd" | "blkdiscard") { return Err(PrivError::InvalidArgument("擦除程序仅允许 dd 或 blkdiscard".into())); }
+        if args.len() > 16 || args.iter().any(|a| a.len() > 512 || a.contains('\0')) { return Err(PrivError::InvalidArgument("擦除参数非法".into())); }
+        let device = args.last().ok_or_else(|| PrivError::InvalidArgument("缺少目标块设备".into()))?;
+        let valid = ["/dev/sd", "/dev/nvme", "/dev/vd", "/dev/hd", "/dev/mmcblk", "/dev/xvd"].iter().any(|p| device.starts_with(p))
+            && !device.contains("..") && device[5..].chars().all(|c| c.is_ascii_alphanumeric());
+        if !valid { return Err(PrivError::InvalidArgument("目标必须是整块 /dev 磁盘设备".into())); }
+        if program == "blkdiscard" && !args.iter().any(|a| a == "--secure") { return Err(PrivError::InvalidArgument("blkdiscard 必须使用 --secure".into())); }
+        let exe = ["/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"].iter().map(|p| PathBuf::from(format!("{p}{program}"))).find(|p| p.exists())
+            .ok_or_else(|| PrivError::Dependency(format!("系统未安装 {program}")))?;
+        let child = tokio::process::Command::new(exe).args(args).env("LC_ALL", "C").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true)
+            .spawn().map_err(|e| PrivError::Dependency(format!("无法执行 {program}: {e}")))?;
+        let waited = tokio::time::timeout(Duration::from_secs(12 * 3600), child.wait_with_output()).await
+            .map_err(|_| PrivError::Dependency(format!("{program} 擦除超时")))?;
+        let output = waited.map_err(|e| PrivError::Dependency(format!("等待 {program} 失败: {e}")))?;
+        Ok(json!({"ok": output.status.success(), "status": output.status.code(), "stdout": "", "stderr": String::from_utf8_lossy(&output.stderr)}).to_string())
+    }
+
+    fn write_privileged_file(&self, path: &str, content: &str, mode: u32) -> Result<(), PrivError> {
+        if path.starts_with("/sys/class/hwmon/") {
+            let valid_hm = || -> bool {
+                let rest = path.trim_start_matches("/sys/class/hwmon/");
+                let mut parts = rest.split('/');
+                let (Some(hm), Some(pwm), None) = (parts.next(), parts.next(), parts.next()) else { return false; };
+                hm.strip_prefix("hwmon").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                    && pwm.strip_prefix("pwm").is_some_and(|n| {
+                        let digits = n.strip_suffix("_enable").unwrap_or(n);
+                        !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+                    })
+            };
+            if !valid_hm() { return Err(PrivError::InvalidArgument("PWM 路径不合法".into())); }
+            if !content.trim().chars().all(|c| c.is_ascii_digit()) || content.trim().len() > 3 {
+                return Err(PrivError::InvalidArgument("PWM 值必须是 0–255".into()));
+            }
+            return fs::write(path, content.trim().as_bytes()).map_err(|e| PrivError::Io(format!("写入 {path} 失败: {e}")));
+        }
+        if !path.starts_with('/') || path.contains("..") || path.contains('\0')
+            || !WRITE_PREFIXES.iter().any(|prefix| path == prefix.trim_end_matches('/') || path.starts_with(prefix))
+        {
+            return Err(PrivError::InvalidArgument("写入路径不在允许范围".into()));
+        }
+        if content.len() > 4 * 1024 * 1024 {
+            return Err(PrivError::InvalidArgument("配置文件过大".into()));
+        }
+        if !matches!(mode, 0o600 | 0o640 | 0o644 | 0o660 | 0o755) {
+            return Err(PrivError::InvalidArgument("文件权限模式不合法".into()));
+        }
+        let target = self.config.root.join(path.trim_start_matches('/'));
+        if let Ok(meta) = fs::symlink_metadata(&target) && meta.file_type().is_symlink() {
+            return Err(PrivError::InvalidArgument("拒绝写入符号链接".into()));
+        }
+        write_atomic_mode(&target, content.as_bytes(), mode)
+            .map_err(|e| PrivError::Io(format!("写入 {path} 失败: {e}")))
     }
 }
 
@@ -429,6 +615,20 @@ impl PrivInterface {
         self.service.ping()
     }
 
+    async fn execute_pipeline(
+        &self,
+        spec: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<String> {
+        AuthorizedCaller::check(&self.service, connection, &header).await?;
+        let service = self.service.clone();
+        let guard = service.ops.lock().await;
+        let result = service.execute_pipeline(&spec).await;
+        drop(guard);
+        result.map_err(Into::into)
+    }
+
     async fn get_timezone(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -492,6 +692,55 @@ impl PrivInterface {
         AuthorizedCaller::check(&self.service, connection, &header).await?;
         self.service.set_system_time(unix_millis).await.map_err(Into::into)
     }
+
+    async fn execute(
+        &self,
+        program: String,
+        args: Vec<String>,
+        stdin: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<String> {
+        AuthorizedCaller::check(&self.service, connection, &header).await?;
+        let service = self.service.clone();
+        let guard = service.ops.lock().await;
+        let stdin = if stdin.is_empty() { None } else { Some(stdin.as_str()) };
+        let result = service.execute_program(&program, &args, stdin).await;
+        drop(guard);
+        result.map_err(Into::into)
+    }
+
+    async fn wipe_device(
+        &self,
+        program: String,
+        args: Vec<String>,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<String> {
+        AuthorizedCaller::check(&self.service, connection, &header).await?;
+        let service = self.service.clone();
+        let guard = service.ops.lock().await;
+        let result = service.execute_wipe(&program, &args).await;
+        drop(guard);
+        result.map_err(Into::into)
+    }
+
+    async fn write_file(
+        &self,
+        path: String,
+        content: String,
+        mode: u32,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<()> {
+        AuthorizedCaller::check(&self.service, connection, &header).await?;
+        let service = self.service.clone();
+        let _guard = service.ops.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || service.write_privileged_file(&path, &content, mode))
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("写入任务失败: {e}")))?
+            .map_err(Into::into)
+    }
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -552,7 +801,7 @@ fn valid_ntp_hostname(value: &str) -> bool {
     labels.last().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
-fn write_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
+fn write_atomic_mode(target: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".linas.tmp.{}", std::process::id()));
@@ -560,7 +809,7 @@ fn write_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(content)?;
         file.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
         fs::rename(&tmp, target)?;
         Ok(())
     })();
@@ -568,6 +817,10 @@ fn write_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+fn write_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_atomic_mode(target, content, 0o644)
 }
 
 fn write_chrony_config(config: &PrivConfig, servers: &[String]) -> Result<(), PrivError> {

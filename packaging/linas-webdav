@@ -1,0 +1,9 @@
+#!/bin/sh
+# Loopback-only WebDAV backend. nginx performs HTTP Basic authentication and
+# share authorization via linasd before proxying requests here.
+set -eu
+
+mkdir -p /run/linas/webdav /system-data/cache/rclone
+: > /system-data/cache/rclone.conf
+exec /usr/bin/rclone --config /system-data/cache/rclone.conf --cache-dir /system-data/cache/rclone \
+    serve webdav /run/linas/webdav --addr 127.0.0.1:8098 --log-level INFO

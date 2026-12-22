@@ -1,0 +1,18 @@
+[Unit]
+Description=LINAS WebDAV backend (rclone)
+After=network.target linasd.service
+Wants=linasd.service
+
+[Service]
+Type=simple
+User=linas
+Group=linas
+RuntimeDirectory=linas
+RuntimeDirectoryMode=0755
+ExecStart=/usr/lib/linas/linas-webdav
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

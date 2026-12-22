@@ -152,6 +152,7 @@ async fn bootstrap_enrollment_and_problem_json() {
 
     let status = send(&t.app, Method::GET, "/api/v1/setup/status", None, None).await;
     assert_eq!(status.body["owner_exists"], false);
+    assert_eq!(status.body["storage_ready"], false);
     assert_eq!(status.body["hostname"], "linas-test");
 
     let weak = send(
@@ -203,6 +204,9 @@ async fn bootstrap_enrollment_and_problem_json() {
     assert_eq!(created.body["role"], "owner");
     let again = setup_owner(&t).await;
     assert_eq!(again.status, StatusCode::CONFLICT);
+    let after_setup = send(&t.app, Method::GET, "/api/v1/setup/status", None, None).await;
+    assert_eq!(after_setup.body["owner_exists"], true);
+    assert_eq!(after_setup.body["storage_ready"], false);
 
     let first_login = login(&t, OWNER_PASS, false).await;
     assert_eq!(first_login.status, StatusCode::OK, "{}", first_login.body);

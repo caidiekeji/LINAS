@@ -25,16 +25,36 @@ OUT = IMAGE_DIR / "out"
 TOOLS = CACHE / "tools"
 PKG = TOOLS / "pkgroot"
 EXTRACT = CACHE / "extract"
-
+TRIXIE_DEBS = CACHE / "trixie-debs"
 KERNEL_VERSION = "6.12.122+deb13-amd64"
+ZFS_MODULES = CACHE / "zfs-modules" / KERNEL_VERSION
 DEBIAN_TAR_URL = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-nocloud-amd64.tar.xz"
 DEBIAN_TAR_SHA256 = "2de70a363af2782c9cf20dc27ac7c21260093ae7f1bbddd8bd08a06104f21e54"
+K3S_VERSION = "v1.37.4+k3s1"
+K3S_URL = "https://github.com/k3s-io/k3s/releases/download/v1.37.4%2Bk3s1/k3s"
+K3S_SHA256 = "ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107"
 
 LINAS_UID = 985
 LINAS_GID = 985
 CHRONY_UID = 984
 CHRONY_GID = 984
+AVAHI_UID = 983
+AVAHI_GID = 983
+STATD_UID = 982
+STATD_GID = 982
+RPC_UID = 981
+RPC_GID = 981
+CLAMAV_UID = 975
+CLAMAV_GID = 975
+MINIDLNA_UID = 974
+MINIDLNA_GID = 974
+LIBVIRT_QEMU_UID = 980
+LIBVIRT_GID = 976
+SSHD_UID = 979
+DOCKER_GID = 978
+SAMBASHARE_GID = 977
 WWW_GID = 33
+SHADOW_GID = 42
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
@@ -149,10 +169,37 @@ def ensure_tools() -> None:
         for filename, _ in DEBS:
             run(["dpkg-deb", "-x", debs / filename, PKG])
     for required in ["usr/bin/ukify", "usr/lib/systemd/boot/efi/linuxx64.efi.stub",
-                     "sbin/mkfs.vfat", "usr/bin/mcopy", "usr/sbin/nginx",
-                     "usr/sbin/chronyd", "usr/bin/chronyc", "usr/lib/x86_64-linux-gnu/libedit.so.2"]:
+                     "sbin/mkfs.vfat", "usr/bin/mcopy", "usr/bin/mdir", "sbin/fsck.fat"]:
         if not (PKG / required).exists():
             raise RuntimeError(f"missing build tool after extraction: {required}")
+
+
+def extract_packages(overlay: Path) -> None:
+    """Populate the root filesystem with the Debian 13 NAS runtime package set."""
+    debs = sorted(TRIXIE_DEBS.glob("*.deb")) if TRIXIE_DEBS.exists() else []
+    if not debs:
+        raise RuntimeError(
+            f"package cache is missing: {TRIXIE_DEBS}. Run image/fetch-packages.sh first.")
+    for deb in debs:
+        proc = subprocess.run(["dpkg-deb", "-x", str(deb), str(overlay)],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"dpkg-deb -x failed for {deb.name}:\n{proc.stdout[-1000:]}")
+    prune_paths = [
+        "usr/share/doc", "usr/share/man", "usr/share/locale", "usr/share/info",
+        "usr/share/lintian", "usr/share/bug", "usr/share/doc-base",
+        "etc/passwd", "etc/group", "etc/shadow", "etc/gshadow", "etc/hostname",
+        "etc/hosts", "etc/machine-id", "etc/fstab", "etc/resolv.conf",
+        "etc/timezone", "etc/localtime",
+        "etc/nginx/nginx.conf", "etc/nginx/sites-enabled", "etc/samba/smb.conf",
+    ]
+    for rel in prune_paths:
+        target = overlay / rel
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+    print(f"extracted {len(debs)} Debian 13 runtime packages into rootfs overlay")
 
 
 def build_release() -> None:
@@ -276,38 +323,52 @@ def append_users() -> None:
     group = read_file(EXTRACT / "_etc_group")
     shadow = read_file(EXTRACT / "_etc_shadow")
     gshadow = read_file(EXTRACT / "_etc_gshadow")
-    if "linas:" not in passwd:
-        if not passwd.endswith("\n"):
-            passwd += "\n"
-        passwd += f"linas:x:{LINAS_UID}:{LINAS_GID}:LINAS Control Plane:/nonexistent:/usr/sbin/nologin\n"
-    if "_chrony:" not in passwd:
-        if not passwd.endswith("\n"):
-            passwd += "\n"
-        passwd += f"_chrony:x:{CHRONY_UID}:{CHRONY_GID}:Chrony daemon:/var/lib/chrony:/usr/sbin/nologin\n"
-    if "linas:x:" not in group:
-        if not group.endswith("\n"):
-            group += "\n"
-        group += f"linas:x:{LINAS_GID}:\n"
-    if "_chrony:x:" not in group:
-        if not group.endswith("\n"):
-            group += "\n"
-        group += f"_chrony:x:{CHRONY_GID}:\n"
-    if "linas:" not in shadow:
-        if not shadow.endswith("\n"):
-            shadow += "\n"
-        shadow += "linas:*:20000:0:99999:7:::\n"
-    if "_chrony:" not in shadow:
-        if not shadow.endswith("\n"):
-            shadow += "\n"
-        shadow += "_chrony:*:20000:0:99999:7:::\n"
-    if "linas:" not in gshadow:
-        if not gshadow.endswith("\n"):
-            gshadow += "\n"
-        gshadow += "linas:!::\n"
-    if "_chrony:" not in gshadow:
-        if not gshadow.endswith("\n"):
-            gshadow += "\n"
-        gshadow += "_chrony:!::\n"
+
+    def ensure_line(text: str, key: str, line: str) -> str:
+        names = {ln.split(":", 1)[0] for ln in text.splitlines() if ln and not ln.startswith("#")}
+        if key in names:
+            return text
+        if not text.endswith("\n"):
+            text += "\n"
+        return text + line + "\n"
+
+    # Groups before users so primary gids resolve consistently.
+    group = ensure_line(group, "sambashare", f"sambashare:x:{SAMBASHARE_GID}:")
+    group = ensure_line(group, "docker", f"docker:x:{DOCKER_GID}:")
+    group = ensure_line(group, "libvirt", f"libvirt:x:{LIBVIRT_GID}:")
+    group = ensure_line(group, "libvirt-qemu", f"libvirt-qemu:x:{LIBVIRT_QEMU_UID}:")
+    group = ensure_line(group, "avahi", f"avahi:x:{AVAHI_GID}:")
+    group = ensure_line(group, "statd", f"statd:x:{STATD_GID}:")
+    group = ensure_line(group, "_rpc", f"_rpc:x:{RPC_GID}:")
+    group = ensure_line(group, "linas", f"linas:x:{LINAS_GID}:")
+    group = ensure_line(group, "_chrony", f"_chrony:x:{CHRONY_GID}:")
+    group = ensure_line(group, "clamav", f"clamav:x:{CLAMAV_GID}:")
+    group = ensure_line(group, "minidlna", f"minidlna:x:{MINIDLNA_GID}:")
+    # minidlna must read media directories owned by the linas service group.
+    group = group.replace(f"linas:x:{LINAS_GID}:", f"linas:x:{LINAS_GID}:minidlna") if "linas:x:" in group and "minidlna" not in group.split("linas:x:")[1].split("\n")[0] else group
+    passwd = ensure_line(passwd, "linas",
+        f"linas:x:{LINAS_UID}:{LINAS_GID}:LINAS Control Plane:/nonexistent:/usr/sbin/nologin")
+    passwd = ensure_line(passwd, "_chrony",
+        f"_chrony:x:{CHRONY_UID}:{CHRONY_GID}:Chrony daemon:/var/lib/chrony:/usr/sbin/nologin")
+    passwd = ensure_line(passwd, "avahi",
+        f"avahi:x:{AVAHI_UID}:{AVAHI_GID}:Avahi mDNS daemon:/run/avahi-daemon:/usr/sbin/nologin")
+    passwd = ensure_line(passwd, "statd",
+        f"statd:x:{STATD_UID}:{STATD_GID}:NFS status monitor:/var/lib/nfs:/usr/sbin/nologin")
+    passwd = ensure_line(passwd, "_rpc",
+        f"_rpc:x:{RPC_UID}:{RPC_GID}:RPC bind:/run/rpcbind:/usr/sbin/nologin")
+    passwd = ensure_line(passwd, "libvirt-qemu",
+        f"libvirt-qemu:x:{LIBVIRT_QEMU_UID}:{LIBVIRT_GID}:Libvirt QEMU user:/var/lib/libvirt:/usr/sbin/nologin")
+    passwd = ensure_line(passwd, "sshd",
+        f"sshd:x:{SSHD_UID}:65534:OpenSSH privsep user:/run/sshd:/usr/sbin/nologin")
+    passwd = ensure_line(passwd, "clamav",
+        f"clamav:x:{CLAMAV_UID}:{CLAMAV_GID}:ClamAV daemon:/var/lib/clamav:/usr/sbin/nologin")
+    passwd = ensure_line(passwd, "minidlna",
+        f"minidlna:x:{MINIDLNA_UID}:{MINIDLNA_GID}:MiniDLNA server:/var/lib/minidlna:/usr/sbin/nologin")
+    for user in ["linas", "_chrony", "avahi", "statd", "_rpc", "libvirt-qemu", "sshd", "clamav", "minidlna"]:
+        shadow = ensure_line(shadow, user, f"{user}:*:20000:0:99999:7:::")
+        gshadow = ensure_line(gshadow, user, f"{user}:!::")
+    for gname in ["sambashare", "docker", "libvirt", "libvirt-qemu", "avahi", "statd", "_rpc", "linas", "_chrony", "clamav", "minidlna"]:
+        gshadow = ensure_line(gshadow, gname, f"{gname}:!::")
     for name, content in [("passwd", passwd), ("group", group), ("shadow", shadow), ("gshadow", gshadow)]:
         (BUILD / f"overlay_etc_{name}").write_text(content)
 
@@ -343,69 +404,203 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str]) -> tuple[Path, dict,
         shutil.rmtree(overlay)
     overlay.mkdir(parents=True)
 
+    extract_packages(overlay)
+
     # Binaries and systemd/dbus integration.
-    copy_file(ROOT / "target/release/linasd", overlay / "usr/lib/linas/linasd", 0o755)
-    copy_file(ROOT / "target/release/linasd-priv", overlay / "usr/lib/linas/linasd-priv", 0o755)
-    copy_file(ROOT / "packaging/linas-tls-init", overlay / "usr/lib/linas/linas-tls-init", 0o755)
-    copy_file(ROOT / "packaging/systemd/linasd.service", overlay / "usr/lib/systemd/system/linasd.service", 0o644)
-    copy_file(ROOT / "packaging/systemd/linasd-priv.service", overlay / "usr/lib/systemd/system/linasd-priv.service", 0o644)
-    copy_file(ROOT / "packaging/systemd/linas-tls-init.service", overlay / "usr/lib/systemd/system/linas-tls-init.service", 0o644)
+    for name, src, mode in [
+        ("linasd", ROOT / "target/release/linasd", 0o755),
+        ("linasd-priv", ROOT / "target/release/linasd-priv", 0o755),
+        ("linas-tls-init", ROOT / "packaging/linas-tls-init", 0o755),
+        ("linas-webdav", ROOT / "packaging/linas-webdav", 0o755),
+        ("linas-iscsi-init", ROOT / "packaging/linas-iscsi-init", 0o755),
+    ]:
+        copy_file(src, overlay / "usr/lib/linas" / name, mode)
+    for unit, src in [
+        ("linasd.service", ROOT / "packaging/systemd/linasd.service"),
+        ("linasd-priv.service", ROOT / "packaging/systemd/linasd-priv.service"),
+        ("linas-tls-init.service", ROOT / "packaging/systemd/linas-tls-init.service"),
+        ("linas-zfs-load.service", ROOT / "packaging/systemd/linas-zfs-load.service"),
+        ("linas-webdav.service", ROOT / "packaging/systemd/linas-webdav.service"),
+        ("aria2-linas.service", ROOT / "packaging/systemd/aria2-linas.service"),
+        ("linas-iscsi-load.service", ROOT / "packaging/systemd/linas-iscsi-load.service"),
+    ]:
+        copy_file(src, overlay / "usr/lib/systemd/system" / unit, 0o644)
     copy_file(ROOT / "packaging/dbus/org.linas.Priv1.conf",
               overlay / "etc/dbus-1/system.d/org.linas.Priv1.conf", 0o644)
+
+    # Kubernetes (k3s): single-binary distribution, enabled on demand from the console.
+    k3s_cache = TOOLS / "k3s"
+    ensure_download(K3S_URL, k3s_cache, K3S_SHA256)
+    copy_file(k3s_cache, overlay / "usr/local/bin/k3s", 0o755)
+    k3s_unit = overlay / "usr/lib/systemd/system/k3s.service"
+    k3s_unit.parent.mkdir(parents=True, exist_ok=True)
+    k3s_unit.write_text("""[Unit]
+Description=Lightweight Kubernetes (k3s)
+Documentation=https://docs.k3s.io/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/k3s server --disable traefik --disable servicelb --write-kubeconfig-mode 644
+Restart=always
+RestartSec=5
+LimitNOFILE=1048576
+KillMode=process
+Delegate=yes
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target
+""")
+    os.chmod(k3s_unit, 0o644)
+
+    # OpenZFS 2.3.9 modules compiled against the exact image kernel.
+    zfs_dir = overlay / "usr/lib/modules" / KERNEL_VERSION / "extra"
+    zfs_dir.mkdir(parents=True, exist_ok=True)
+    for module in ["spl.ko", "zfs.ko"]:
+        src = ZFS_MODULES / module
+        if not src.exists():
+            raise RuntimeError(f"ZFS kernel module cache missing: {src}")
+        copy_file(src, zfs_dir / module, 0o644)
 
     # Chroot documentation for the privileged helper.
     docs = overlay / "usr/share/doc/linas"
     docs.mkdir(parents=True, exist_ok=True)
     copy_file(ROOT / "README.md", docs / "README.md", 0o644)
 
-    # nginx + TLS reverse proxy.
-    copy_tree(PKG / "etc/nginx", overlay / "etc/nginx")
-    for src, dst in [
-        (PKG / "usr/sbin/nginx", overlay / "usr/sbin/nginx"),
-        (PKG / "usr/lib/systemd/system/nginx.service", overlay / "usr/lib/systemd/system/nginx.service"),
-    ]:
-        copy_file(src, dst, 0o755 if dst.suffix == "" else 0o644)
+    # Web management console static frontend.
+    web_dst = overlay / "usr/share/linas/web"
+    web_dst.mkdir(parents=True, exist_ok=True)
+    copy_tree(ROOT / "web", web_dst)
+    wall_dst = overlay / "usr/share/backgrounds/linas"
+    wall_dst.mkdir(parents=True, exist_ok=True)
+    for src in sorted((ROOT / "branding/wallpapers").glob("*.jpg")):
+        copy_file(src, wall_dst / src.name, 0o644)
+
+    # Local vision models and worker (F-41 / F-43).
+    vision_dst = overlay / "usr/share/linas/vision"
+    vision_dst.mkdir(parents=True, exist_ok=True)
+    copy_tree(ROOT / "image/vision", vision_dst)
+    copy_file(ROOT / "image/vision_index.py", overlay / "usr/lib/linas/vision_index.py", 0o755)
+
+    # Nginx reverse proxy and TLS.
     (overlay / "etc/nginx/nginx.conf").write_text(
         "user www-data;\n"
         "worker_processes auto;\n"
         "pid /run/nginx.pid;\n"
         "error_log /var/log/nginx/error.log notice;\n"
         "include /etc/nginx/modules-enabled/*.conf;\n"
-        "events { worker_connections 768; }\n"
+        "events { worker_connections 1024; }\n"
         "http {\n"
         "    include /etc/nginx/mime.types;\n"
         "    default_type application/octet-stream;\n"
         "    sendfile on;\n"
+        "    tcp_nopush on;\n"
         "    keepalive_timeout 65;\n"
+        "    gzip on;\n"
         "    access_log /var/log/nginx/access.log;\n"
-        "    include /etc/nginx/conf.d/*.conf;\n"
+        "    client_body_temp_path /var/lib/nginx/body;\n"
+        "    proxy_temp_path /var/lib/nginx/proxy;\n"
+        "    fastcgi_temp_path /var/lib/nginx/fastcgi;\n"
+        "    uwsgi_temp_path /var/lib/nginx/uwsgi;\n"
+        "    scgi_temp_path /var/lib/nginx/scgi;\n"
+        "    include /etc/nginx/conf.d/linas.conf;\n"
+        "    include /etc/nginx/conf.d/linas-proxy.conf;\n"
         "}\n"
     )
     (overlay / "etc/nginx/nginx.conf").chmod(0o644)
     copy_file(ROOT / "packaging/nginx/linas.conf", overlay / "etc/nginx/conf.d/linas.conf", 0o644)
+    (overlay / "etc/nginx/linas").mkdir(parents=True, exist_ok=True)
+    (overlay / "etc/nginx/linas/http-listen.inc").write_text("listen 7666 default_server;\nlisten [::]:7666 default_server;\n")
+    (overlay / "etc/nginx/linas/https-listen.inc").write_text("listen 8666 ssl default_server;\nlisten [::]:8666 ssl default_server;\n")
+    (overlay / "etc/nginx/linas/https-redirect.inc").write_text("return 308 https://$host:8666$request_uri;\n")
+    for inc in ["http-listen.inc", "https-listen.inc", "https-redirect.inc"]:
+        (overlay / "etc/nginx/linas" / inc).chmod(0o644)
+    (overlay / "etc/linas").mkdir(parents=True, exist_ok=True)
+    (overlay / "etc/linas/ports.json").write_text('{"http_port":7666,"https_port":8666}')
+    (overlay / "etc/linas/ports.json").chmod(0o600)
+    copy_file(ROOT / "packaging/nginx/linas-proxy.conf",
+              overlay / "etc/nginx/conf.d/linas-proxy.conf", 0o644)
+    copy_file(ROOT / "packaging/nginx/linas-webdav.conf",
+              overlay / "etc/nginx/conf.d/linas-webdav.conf", 0o644)
     copy_file(ROOT / "packaging/nginx/nginx.service.d-linas.conf",
               overlay / "etc/systemd/system/nginx.service.d/linas.conf", 0o644)
 
-    # chrony for the A-95 NTP control path.
-    for src, dst, mode in [
-        (PKG / "usr/sbin/chronyd", overlay / "usr/sbin/chronyd", 0o755),
-        (PKG / "usr/bin/chronyc", overlay / "usr/bin/chronyc", 0o755),
-        (PKG / "usr/share/chrony/chrony.conf", overlay / "etc/chrony/chrony.conf", 0o644),
-        (PKG / "usr/share/chrony/chrony.keys", overlay / "etc/chrony/chrony.keys", 0o640),
-        (PKG / "etc/chrony/conf.d/README", overlay / "etc/chrony/conf.d/README", 0o644),
-        (PKG / "etc/chrony/sources.d/README", overlay / "etc/chrony/sources.d/README", 0o644),
-        (PKG / "etc/default/chrony", overlay / "etc/default/chrony", 0o644),
-        (PKG / "usr/lib/systemd/ntp-units.d/50-chrony.list",
-         overlay / "usr/lib/systemd/ntp-units.d/50-chrony.list", 0o644),
+    # Chrony configuration installed from the package's /usr/share defaults.
+    for src_rel, dst_rel, mode in [
+        ("usr/share/chrony/chrony.conf", "etc/chrony/chrony.conf", 0o644),
+        ("usr/share/chrony/chrony.keys", "etc/chrony/chrony.keys", 0o640),
     ]:
-        copy_file(src, dst, mode)
-    for unit in (PKG / "usr/lib/systemd/system").glob("chrony*"):
-        copy_file(unit, overlay / "usr/lib/systemd/system" / unit.name, 0o644)
-    libedit_dir = overlay / "usr/lib/x86_64-linux-gnu"
-    libedit_dir.mkdir(parents=True, exist_ok=True)
-    copy_file(PKG / "usr/lib/x86_64-linux-gnu/libedit.so.2.0.78",
-              libedit_dir / "libedit.so.2.0.78", 0o644)
-    (libedit_dir / "libedit.so.2").symlink_to("libedit.so.2.0.78")
+        src = overlay / src_rel
+        dst = overlay / dst_rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        dst.chmod(mode)
+
+    # Samba / NFS / Docker / Avahi / SSH / Libvirt service configuration.
+    copy_file(ROOT / "packaging/samba/smb.conf", overlay / "etc/samba/smb.conf", 0o644)
+    copy_file(ROOT / "packaging/samba/linas.conf", overlay / "etc/samba/linas/linas.conf", 0o644)
+    copy_file(ROOT / "packaging/nfs/exports", overlay / "etc/exports", 0o644)
+    copy_file(ROOT / "packaging/nfs/linas.exports",
+              overlay / "etc/exports.d/linas.exports", 0o644)
+    copy_file(ROOT / "packaging/docker/daemon.json", overlay / "etc/docker/daemon.json", 0o644)
+    copy_file(ROOT / "packaging/avahi/linas.service",
+              overlay / "etc/avahi/services/linas.service", 0o644)
+    apparmor_local = overlay / "etc/apparmor.d/local"
+    apparmor_local.mkdir(parents=True, exist_ok=True)
+    (apparmor_local / "usr.sbin.chronyd").write_text("# Managed by LINAS\n")
+    (apparmor_local / "usr.sbin.chronyd").chmod(0o644)
+    # ClamAV profiles confine scans to package paths; NAS scanning needs /mnt.
+    for profile in ["usr.sbin.clamd", "usr.bin.freshclam"]:
+        target = overlay / "etc/apparmor.d" / profile
+        if target.exists():
+            target.unlink()
+    (overlay / "etc/clamav").mkdir(parents=True, exist_ok=True)
+    (overlay / "etc/clamav/clamd.conf").write_text(
+        "# Managed by LINAS\n"
+        "LocalSocket /run/clamav/clamd.ctl\n"
+        "LocalSocketGroup clamav\n"
+        "LocalSocketMode 660\n"
+        "User clamav\n"
+        "DatabaseDirectory /var/lib/clamav\n"
+        "LogFile /var/log/clamav/clamd.log\n"
+        "Foreground true\n"
+        "StreamMaxLength 256M\n"
+    )
+    (overlay / "etc/clamav/clamd.conf").chmod(0o644)
+    (overlay / "etc/clamav/freshclam.conf").write_text(
+        "# Managed by LINAS\n"
+        "DatabaseDirectory /var/lib/clamav\n"
+        "UpdateLogFile /var/log/clamav/freshclam.log\n"
+        "DatabaseOwner clamav\n"
+        "DatabaseMirror database.clamav.net\n"
+        "NotifyClamd /etc/clamav/clamd.conf\n"
+    )
+    (overlay / "etc/clamav/freshclam.conf").chmod(0o644)
+    (overlay / "etc/linas").mkdir(parents=True, exist_ok=True)
+    update_pub = ROOT / "image/keys/update.pub"
+    if not update_pub.exists():
+        raise RuntimeError(f"update signing public key missing: {update_pub}")
+    copy_file(update_pub, overlay / "etc/linas/update.pub", 0o644)
+    (overlay / "etc/minidlna.conf").write_text(
+        "# Managed by LINAS. Runtime configuration is written by linasd.\n"
+        "friendly_name=LINAS NAS\nport=8200\n")
+    (overlay / "etc/minidlna.conf").chmod(0o644)
+    (overlay / "etc/tmpfiles.d").mkdir(parents=True, exist_ok=True)
+    (overlay / "etc/tmpfiles.d/linas.conf").write_text(
+        f"d /run/linas 0750 {LINAS_UID} {LINAS_GID} -\n")
+    (overlay / "etc/tmpfiles.d/linas.conf").chmod(0o644)
+    sshd_default = overlay / "usr/share/openssh/sshd_config"
+    copy_file(sshd_default, overlay / "etc/ssh/sshd_config", 0o644)
+    (overlay / "etc/ssh/sshd_config.d/linas.conf").write_text(
+        "# Managed by LINAS. Do not edit.\n")
+    (overlay / "etc/ssh/sshd_config.d/linas.conf").chmod(0o644)
+    libvirt_net = overlay / "etc/libvirt/qemu/networks/default.xml"
+    libvirt_net.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(overlay / "usr/share/libvirt/networks/default.xml", libvirt_net)
+    libvirt_autostart = overlay / "etc/libvirt/qemu/networks/autostart"
+    libvirt_autostart.mkdir(parents=True, exist_ok=True)
 
     # Account database, host identity, mounts and timezone.
     append_users()
@@ -427,29 +622,54 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str]) -> tuple[Path, dict,
         f"PARTUUID={layout.by_role['root_a']['unique']} / ext4 rw,noatime,errors=remount-ro 0 1\n"
         f"PARTUUID={layout.by_role['data']['unique']} /system-data ext4 rw,noatime 0 2\n"
         f"PARTUUID={layout.by_role['swap']['unique']} none swap sw 0 0\n"
-        f"PARTUUID={layout.by_role['esp_a']['unique']} /boot/efi vfat ro,umask=077 0 2\n"
+        f"PARTUUID={layout.by_role['esp_a']['unique']} /boot/efi vfat rw,umask=077 0 2\n"
     )
-    for name, mode, content in [
-        ("etc/hostname", 0o644, None), ("etc/hosts", 0o644, None),
-        ("etc/machine-id", 0o444, None), ("etc/timezone", 0o644, None), ("etc/fstab", 0o644, None),
+    for name, mode in [
+        ("etc/hostname", 0o644), ("etc/hosts", 0o644), ("etc/machine-id", 0o444),
+        ("etc/timezone", 0o644), ("etc/fstab", 0o644),
     ]:
         (overlay / name).chmod(mode)
 
     # Runtime directories and enablement symlinks.
-    for d in ["system-data", "etc/nginx/tls", "var/log/nginx", "var/lib/nginx/body",
-              "var/lib/chrony", "var/log/chrony", "etc/systemd/system/multi-user.target.wants"]:
+    for d in [
+        "system-data", "etc/nginx/tls", "var/log/nginx", "var/lib/nginx/body",
+        "var/lib/nginx/proxy", "var/lib/nginx/fastcgi", "var/lib/nginx/uwsgi",
+        "var/lib/nginx/scgi", "var/lib/chrony", "var/log/chrony",
+        "etc/wireguard", "etc/samba/linas", "var/lib/linas-samba/private",
+        "var/lib/linas-samba/state", "var/lib/linas-samba/cache",
+        "var/lib/linas-samba/lock", "var/log/samba", "etc/exports.d",
+        "etc/docker", "etc/avahi/services", "etc/ssh/sshd_config.d",
+        "etc/systemd/system/multi-user.target.wants",
+        "etc/systemd/system/sockets.target.wants",
+        "etc/clamav", "etc/linas", "etc/target", "var/lib/clamav", "var/log/clamav",
+        "var/lib/minidlna", "var/cache/minidlna", "var/www/linas-acme/.well-known/acme-challenge",
+        "run/linas",
+    ]:
         (overlay / d).mkdir(parents=True, exist_ok=True)
     wants = overlay / "etc/systemd/system/multi-user.target.wants"
-    for unit in ["linasd.service", "linasd-priv.service", "linas-tls-init.service",
-                 "nginx.service", "chrony.service"]:
+    for unit in [
+        "linasd.service", "linasd-priv.service", "linas-tls-init.service",
+        "linas-zfs-load.service", "linas-webdav.service", "nginx.service",
+        "chrony.service", "smbd.service", "nmbd.service", "nfs-server.service",
+        "docker.service", "libvirtd.service", "avahi-daemon.service", "ssh.service",
+        "aria2-linas.service", "nftables.service", "clamav-daemon.service",
+        "linas-iscsi-load.service",
+    ]:
         link = wants / unit
         if link.exists() or link.is_symlink():
             link.unlink()
         link.symlink_to(f"/usr/lib/systemd/system/{unit}")
-    # /etc/localtime symlink is materialized by the injector from symlink specs.
+    sockets = overlay / "etc/systemd/system/sockets.target.wants"
+    for unit in ["docker.socket", "rpcbind.socket"]:
+        link = sockets / unit
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(f"/usr/lib/systemd/system/{unit}")
     symlinks = {
         "/etc/localtime": "/usr/share/zoneinfo/Etc/UTC",
         "/etc/systemd/system/systemd-firstboot.service": "/dev/null",
+        "/var/lib/libvirt/images": "/system-data/libvirt/images",
+        "/etc/libvirt/qemu/networks/autostart/default.xml": "/etc/libvirt/qemu/networks/default.xml",
     }
     # Explicit owner/mode metadata for directories and selected files.
     attrs = {
@@ -458,23 +678,74 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str]) -> tuple[Path, dict,
         "/etc/chrony/conf.d": (0, 0, 0o755),
         "/etc/chrony/sources.d": (0, 0, 0o755),
         "/etc/chrony/chrony.keys": (0, CHRONY_GID, 0o640),
-        "/etc/shadow": (0, 42, 0o640),
-        "/etc/gshadow": (0, 42, 0o640),
-        "/etc/nginx/tls": (0, 0, 0o700),
+        "/etc/shadow": (0, SHADOW_GID, 0o640),
+        "/etc/gshadow": (0, SHADOW_GID, 0o640),
         "/etc/nginx": (0, 0, 0o755),
         "/etc/nginx/conf.d": (0, 0, 0o755),
         "/etc/nginx/modules-enabled": (0, 0, 0o755),
         "/etc/nginx/sites-enabled": (0, 0, 0o755),
+        "/etc/nginx/linas": (0, 0, 0o755),
+        "/etc/nginx/linas/http-listen.inc": (0, 0, 0o644),
+        "/etc/nginx/linas/https-listen.inc": (0, 0, 0o644),
+        "/etc/nginx/linas/https-redirect.inc": (0, 0, 0o644),
+        "/usr/share/backgrounds/linas": (0, 0, 0o755),
+        "/etc/nginx/tls": (0, 0, 0o700),
         "/etc/systemd/system/nginx.service.d": (0, 0, 0o755),
         "/etc/systemd/system/multi-user.target.wants": (0, 0, 0o755),
+        "/etc/systemd/system/sockets.target.wants": (0, 0, 0o755),
         "/etc/dbus-1/system.d": (0, 0, 0o755),
+        "/etc/wireguard": (0, 0, 0o700),
+        "/etc/exports": (0, 0, 0o644),
+        "/etc/exports.d": (0, 0, 0o755),
+        "/etc/exports.d/linas.exports": (0, 0, 0o644),
+        "/etc/samba": (0, 0, 0o755),
+        "/etc/samba/linas": (0, 0, 0o755),
+        "/etc/samba/smb.conf": (0, 0, 0o644),
+        "/etc/samba/linas/linas.conf": (0, 0, 0o644),
+        "/var/lib/linas-samba": (0, 0, 0o700),
+        "/var/lib/linas-samba/private": (0, 0, 0o700),
+        "/var/lib/linas-samba/state": (0, 0, 0o700),
+        "/var/lib/linas-samba/cache": (0, 0, 0o700),
+        "/var/lib/linas-samba/lock": (0, 0, 0o700),
+        "/var/log/samba": (0, 4, 0o750),
+        "/etc/ssh": (0, 0, 0o755),
+        "/etc/ssh/sshd_config": (0, 0, 0o644),
+        "/etc/ssh/sshd_config.d": (0, 0, 0o755),
+        "/etc/ssh/sshd_config.d/linas.conf": (0, 0, 0o644),
+        "/etc/docker": (0, 0, 0o755),
+        "/etc/docker/daemon.json": (0, 0, 0o644),
+        "/etc/avahi/services": (0, 0, 0o755),
+        "/etc/avahi/services/linas.service": (0, 0, 0o644),
         "/usr/lib/linas": (0, 0, 0o755),
+        "/usr/share/linas/web": (0, 0, 0o755),
+        "/usr/share/linas/vision": (0, 0, 0o755),
         "/var/log/nginx": (0, 0, 0o755),
         "/var/lib/nginx": (0, 0, 0o755),
-        "/var/lib/nginx/body": (WWW_GID, WWW_GID, 0o750),
+        "/var/lib/nginx/body": (WWW_GID, WWW_GID, 0o700),
+        "/var/lib/nginx/proxy": (WWW_GID, WWW_GID, 0o700),
+        "/var/lib/nginx/fastcgi": (WWW_GID, WWW_GID, 0o700),
+        "/var/lib/nginx/uwsgi": (WWW_GID, WWW_GID, 0o700),
+        "/var/lib/nginx/scgi": (WWW_GID, WWW_GID, 0o700),
         "/var/lib/chrony": (CHRONY_UID, CHRONY_GID, 0o750),
         "/var/log/chrony": (CHRONY_UID, CHRONY_GID, 0o750),
         "/system-data": (0, 0, 0o755),
+        "/etc/clamav": (0, 0, 0o755),
+        "/etc/clamav/clamd.conf": (0, 0, 0o644),
+        "/etc/clamav/freshclam.conf": (0, 0, 0o644),
+        "/etc/linas": (0, 0, 0o755),
+        "/etc/linas/update.pub": (0, 0, 0o644),
+        "/etc/linas/ports.json": (0, 0, 0o600),
+        "/etc/target": (0, 0, 0o700),
+        "/var/lib/clamav": (CLAMAV_UID, CLAMAV_GID, 0o750),
+        "/var/log/clamav": (CLAMAV_UID, CLAMAV_GID, 0o750),
+        "/var/lib/minidlna": (MINIDLNA_UID, MINIDLNA_GID, 0o750),
+        "/var/cache/minidlna": (MINIDLNA_UID, MINIDLNA_GID, 0o750),
+        "/var/www/linas-acme": (0, 0, 0o755),
+        "/var/www/linas-acme/.well-known": (0, 0, 0o755),
+        "/var/www/linas-acme/.well-known/acme-challenge": (0, 0, 0o755),
+        "/etc/minidlna.conf": (0, 0, 0o644),
+        "/usr/share/novnc": (0, 0, 0o755),
+        "/run/linas": (LINAS_UID, LINAS_GID, 0o750),
     }
     delete_paths = [
         "/etc/systemd/system/multi-user.target.wants/unattended-upgrades.service",
@@ -542,7 +813,8 @@ def inject_overlay(rootfs: Path, overlay: Path, attrs: dict, extra: dict) -> Non
     if proc.returncode != 0:
         raise RuntimeError("debugfs injection failed:\n" + output[-2000:])
     bad = [ln for ln in output.splitlines()
-           if ("error" in ln.lower() or "failed" in ln.lower())
+           if not ln.startswith("debugfs: ")
+           and ("error" in ln.lower() or "failed" in ln.lower())
            and "file exists" not in ln.lower() and "file not found" not in ln.lower()]
     if bad:
         raise RuntimeError("debugfs reported errors:\n" + "\n".join(bad[:20]))
@@ -626,6 +898,18 @@ def build_data_fs(layout: Layout, data_uuid: str) -> Path:
         f"sif / mode 040750\nsif / uid {LINAS_UID}\nsif / gid {LINAS_GID}\n"
         f"mkdir /keys\nsif /keys mode 040700\nsif /keys uid {LINAS_UID}\nsif /keys gid {LINAS_GID}\n"
         f"mkdir /avatars\nsif /avatars mode 040750\nsif /avatars uid {LINAS_UID}\nsif /avatars gid {LINAS_GID}\n"
+        f"mkdir /backups\nsif /backups mode 040750\nsif /backups uid {LINAS_UID}\nsif /backups gid {LINAS_GID}\n"
+        "mkdir /docker\nsif /docker mode 040711\nsif /docker uid 0\nsif /docker gid 0\n"
+        "mkdir /libvirt\nsif /libvirt mode 040755\nsif /libvirt uid 0\nsif /libvirt gid 0\n"
+        "mkdir /libvirt/images\nsif /libvirt/images mode 040755\nsif /libvirt/images uid 0\nsif /libvirt/images gid 0\n"
+        f"mkdir /cache\nsif /cache mode 040750\nsif /cache uid {LINAS_UID}\nsif /cache gid {LINAS_GID}\n"
+        f"mkdir /downloads\nsif /downloads mode 040750\nsif /downloads uid {LINAS_UID}\nsif /downloads gid {LINAS_GID}\n"
+        f"mkdir /updates\nsif /updates mode 040750\nsif /updates uid {LINAS_UID}\nsif /updates gid {LINAS_GID}\n"
+        f"mkdir /compose\nsif /compose mode 040750\nsif /compose uid {LINAS_UID}\nsif /compose gid {LINAS_GID}\n"
+        f"mkdir /isos\nsif /isos mode 040750\nsif /isos uid {LINAS_UID}\nsif /isos gid {LINAS_GID}\n"
+        f"mkdir /quarantine\nsif /quarantine mode 040750\nsif /quarantine uid {LINAS_UID}\nsif /quarantine gid {LINAS_GID}\n"
+        f"mkdir /iscsi\nsif /iscsi mode 040750\nsif /iscsi uid {LINAS_UID}\nsif /iscsi gid {LINAS_GID}\n"
+        "mkdir /libvirt/images/isos\nsif /libvirt/images/isos mode 040755\nsif /libvirt/images/isos uid 0\nsif /libvirt/images/isos gid 0\n"
     )
     run(["debugfs", "-w", "-f", cmds, data_img])
     run(["e2fsck", "-f", "-n", data_img])
@@ -757,7 +1041,39 @@ def verify_disk(disk: Path, layout: Layout) -> dict:
                  "/etc/chrony/chrony.conf", "/etc/chrony/chrony.keys",
                  "/usr/sbin/chronyd", "/usr/bin/chronyc", "/usr/sbin/nginx",
                  "/usr/lib/x86_64-linux-gnu/libedit.so.2", "/etc/fstab",
-                 "/etc/dbus-1/system.d/org.linas.Priv1.conf"]:
+                 "/usr/lib/modules/6.12.122+deb13-amd64/extra/zfs.ko",
+                 "/usr/lib/modules/6.12.122+deb13-amd64/extra/spl.ko",
+                 "/usr/share/linas/web/index.html", "/usr/share/linas/web/app.js",
+                 "/usr/share/linas/web/style.css",
+                 "/usr/sbin/smbd", "/usr/bin/docker", "/usr/sbin/exportfs", "/usr/sbin/rpc.nfsd",
+                 "/usr/bin/rclone", "/usr/bin/restic", "/usr/sbin/dockerd",
+                 "/usr/sbin/libvirtd", "/usr/bin/qemu-system-x86_64",
+                 "/usr/bin/virsh", "/usr/sbin/nft",
+                 "/usr/sbin/sshd", "/usr/sbin/avahi-daemon", "/usr/bin/aria2c", "/usr/bin/setfacl",
+                 "/usr/share/linas/web/desktop.js", "/usr/share/linas/web/desktop.css",
+                 "/usr/sbin/vsftpd", "/usr/sbin/netatalk", "/usr/sbin/afpd", "/usr/bin/rsync",
+                 "/usr/local/bin/k3s", "/usr/lib/systemd/system/k3s.service",
+                 "/usr/bin/tesseract", "/usr/share/tesseract-ocr/5/tessdata/chi_sim.traineddata",
+                 "/usr/share/tesseract-ocr/5/tessdata/eng.traineddata",
+                 "/usr/lib/systemd/system/linas-webdav.service",
+                 "/usr/lib/systemd/system/linas-zfs-load.service",
+                 "/usr/lib/systemd/system/aria2-linas.service",
+                 "/etc/nginx/conf.d/linas.conf", "/etc/nginx/conf.d/linas-webdav.conf",
+                 "/etc/nginx/linas/http-listen.inc", "/etc/nginx/linas/https-listen.inc",
+                 "/etc/nginx/linas/https-redirect.inc", "/etc/linas/ports.json",
+                 "/usr/share/backgrounds/linas/linas-night-peaks.jpg",
+                 "/etc/samba/smb.conf", "/etc/samba/linas/linas.conf",
+                 "/etc/exports", "/etc/docker/daemon.json",
+                 "/etc/ssh/sshd_config",
+                 "/etc/dbus-1/system.d/org.linas.Priv1.conf",
+                 "/usr/bin/targetcli", "/usr/sbin/minidlnad", "/usr/bin/ffmpeg",
+                 "/usr/sbin/clamd", "/usr/bin/clamscan", "/usr/bin/freshclam",
+                 "/usr/bin/certbot", "/usr/bin/docker-compose", "/usr/share/novnc/vnc.html",
+                 "/etc/clamav/clamd.conf", "/etc/clamav/freshclam.conf",
+                 "/etc/linas/update.pub", "/etc/minidlna.conf", "/etc/tmpfiles.d/linas.conf",
+                 "/usr/lib/systemd/system/linas-iscsi-load.service",
+                 "/etc/systemd/system/multi-user.target.wants/clamav-daemon.service",
+                 "/etc/systemd/system/multi-user.target.wants/linas-iscsi-load.service"]:
         code = f"stat {path}"
         out = run(["debugfs", "-R", code, BUILD / "rootfs.ext4"], capture=True)
         if "Inode:" not in out:

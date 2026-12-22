@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::Serialize;
@@ -178,7 +178,7 @@ pub(crate) async fn load_user_by_id(
     row.as_ref().map(user_from_row).transpose()
 }
 
-async fn load_user_by_username(
+pub async fn load_user_by_username(
     pool: &SqlitePool,
     username: &str,
 ) -> Result<Option<UserRow>, sqlx::Error> {
@@ -459,7 +459,7 @@ impl axum::extract::FromRequestParts<AppState> for AuthContext {
             tracing::error!(error = %e, "load session failed");
             ApiError::internal(&trace_id)
         })?;
-        let session = row
+        let session = match row
             .as_ref()
             .map(session_from_row)
             .transpose()
@@ -467,7 +467,15 @@ impl axum::extract::FromRequestParts<AppState> for AuthContext {
                 tracing::error!(error = %e, "decode session failed");
                 ApiError::internal(&trace_id)
             })?
-            .ok_or_else(|| ApiError::unauthorized(&trace_id, "会话不存在或已失效，请重新登录"))?;
+        {
+            Some(session) => session,
+            None => {
+                if let Some(token_ctx) = auth_from_api_token(&state, &token, &token_hash, &trace_id).await? {
+                    return Ok(token_ctx);
+                }
+                return Err(ApiError::unauthorized(&trace_id, "会话不存在或已失效，请重新登录"));
+            }
+        };
 
         if session.state != "active" {
             return Err(ApiError::unauthorized(
@@ -566,6 +574,54 @@ impl axum::extract::FromRequestParts<AppState> for AuthContext {
             policy,
         })
     }
+}
+
+async fn auth_from_api_token(
+    state: &AppState,
+    _raw_token: &str,
+    token_hash: &[u8; 32],
+    trace_id: &str,
+) -> ApiResult<Option<AuthContext>> {
+    let row = sqlx::query("SELECT id, user_id, scopes_json, expires_at FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL")
+        .bind(token_hash.as_slice())
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| { tracing::error!(error = %e, "load api token failed"); ApiError::internal(trace_id) })?;
+    let Some(row) = row else { return Ok(None); };
+    let token_id: String = row.try_get("id").map_err(|_| ApiError::internal(trace_id))?;
+    let user_id: String = row.try_get("user_id").map_err(|_| ApiError::internal(trace_id))?;
+    let scopes_raw: String = row.try_get("scopes_json").unwrap_or_else(|_| "[]".into());
+    let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+    let expires_at: Option<String> = row.try_get("expires_at").unwrap_or(None);
+    let current = now();
+    if expires_at.as_deref().is_some_and(is_past) {
+        return Err(ApiError::auth_error(trace_id, "LINAS-TOKEN-EXPIRED", "API 令牌已过期"));
+    }
+    let user = load_user_by_id(&state.pool, &user_id).await
+        .map_err(|e| { tracing::error!(error = %e, "load token user failed"); ApiError::internal(trace_id) })?
+        .ok_or_else(|| ApiError::unauthorized(trace_id, "令牌所属账户不存在"))?;
+    if user.status != "active" {
+        return Err(ApiError::forbidden(trace_id, "LINAS-AUTH-DISABLED", "账户已停用，请联系管理员"));
+    }
+    let role = effective_role(&state.pool, &user.id, user.role).await
+        .map_err(|e| { tracing::error!(error = %e, "compute token effective role failed"); ApiError::internal(trace_id) })?;
+    let policy = policy::load(&state.pool).await
+        .map_err(|e| { tracing::error!(error = %e, "load auth policy failed"); ApiError::internal(trace_id) })?;
+    if requires_mfa(role, &user, &policy) && user.mfa_methods.is_empty() {
+        return Err(ApiError::forbidden(trace_id, "LINAS-MFA-ENROLL-REQUIRED", "账户必须先完成 MFA 设置才能使用 API 令牌"));
+    }
+    let now_iso = iso(current);
+    let _ = sqlx::query("UPDATE api_tokens SET last_used_at = ?, updated_at = ? WHERE id = ?")
+        .bind(&now_iso).bind(&now_iso).bind(&token_id).execute(&state.pool).await;
+    let capabilities: Vec<&'static str> = role.capabilities().into_iter().filter(|cap| scopes.iter().any(|s| s == cap)).collect();
+    let session = SessionRow {
+        id: format!("token:{token_id}"), user_id: user.id.clone(), client_type: "api".into(), device_name: "API Token".into(),
+        ip: "127.0.0.1".into(), user_agent: "api-token".into(), mfa_state: "verified".into(), state: "active".into(),
+        failed_mfa_count: 0, remember_device: false, mfa_expires_at: None, mfa_verified_at: Some(now_iso.clone()),
+        created_at: now_iso.clone(), last_seen_at: now_iso.clone(),
+        expires_at: expires_at.unwrap_or_else(|| iso(current + Duration::days(3650))),
+    };
+    Ok(Some(AuthContext { session, user, effective_role: role, capabilities, mfa_enroll_required: false, policy }))
 }
 
 pub fn ensure_enrolled(ctx: &AuthContext, trace_id: &str) -> ApiResult<()> {
@@ -669,13 +725,14 @@ async fn record_login_failure(
     trace_id: &str,
 ) -> ApiResult<()> {
     let config = &state.config;
+    let ip_for_detection = client_ip(headers, config);
     audit::record(
         &state.pool,
         &state.audit_lock,
         AuditEntry {
             actor_type: if user.is_some() { "user" } else { "system" },
             actor_id: user.map(|u| u.id.as_str()),
-            source_ip: Some(&client_ip(headers, config)),
+            source_ip: Some(&ip_for_detection),
             user_agent: Some(&user_agent(headers)),
             action: "auth.login.failure",
             resource_type: "auth",
@@ -689,7 +746,9 @@ async fn record_login_failure(
     .map_err(|e| {
         tracing::error!(error = %e, "write audit failed");
         ApiError::internal(trace_id)
-    })
+    })?;
+    crate::incidents::detect_auth_failure(state, user.map(|u| u.id.as_str()), &ip_for_detection).await;
+    Ok(())
 }
 
 struct SessionExpiry {
@@ -737,7 +796,7 @@ async fn evict_old_sessions(
     Ok(())
 }
 
-async fn create_active_session(
+pub(crate) async fn create_active_session(
     state: &AppState,
     user: &UserRow,
     role: Role,
@@ -1085,8 +1144,17 @@ pub async fn setup_status(
                 tracing::error!(error = %e, "query setup status failed");
                 ApiError::internal(&req_id.0)
             })?;
+    let storage_ready: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM storage_pools)")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "query setup storage state failed");
+                ApiError::internal(&req_id.0)
+            })?;
     Ok(Json(json!({
         "owner_exists": owner_exists,
+        "storage_ready": storage_ready,
         "hostname": state.config.hostname,
         "version": env!("CARGO_PKG_VERSION")
     })))
@@ -1214,6 +1282,8 @@ pub async fn setup_owner(
         tracing::error!(error = %e, "commit setup failed");
         ApiError::internal(trace_id)
     })?;
+    drop(_guard);
+    crate::nas_common::ensure_os_user(&state, &body.username, 10000, &body.display_name, Some(&body.password), trace_id).await;
 
     Ok(with_cookie(
         StatusCode::CREATED,
@@ -1278,12 +1348,19 @@ pub async fn login(
         tracing::error!(error = %e, "load auth policy failed");
         ApiError::internal(trace_id)
     })?;
-    let user = load_user_by_username(&state.pool, &body.username)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "load user failed");
-            ApiError::internal(trace_id)
-        })?;
+    let existing_user = load_user_by_username(&state.pool, &body.username).await.map_err(|e| { tracing::error!(error = %e, "load user failed"); ApiError::internal(trace_id) })?;
+    let dir_binding_enabled: bool = sqlx::query_scalar::<_, i64>("SELECT enabled FROM directory_bindings LIMIT 1").fetch_optional(&state.pool).await.ok().flatten().unwrap_or(0) != 0;
+    let local_fallback = existing_user.as_ref().filter(|u| u.auth_source == "local").cloned();
+    let should_try_directory = dir_binding_enabled && local_fallback.is_none() && body.username.to_ascii_lowercase() != "owner";
+    let user = if should_try_directory {
+        match crate::directory::authenticate_directory(&state, &body.username, &body.password, trace_id).await {
+            Ok(Some(u)) => Some(u),
+            Ok(None) => existing_user.clone(),
+            Err(e) => {
+                if let Some(local) = local_fallback { Some(local) } else { return Err(e); }
+            }
+        }
+    } else { existing_user };
     let Some(user) = user else {
         let _ = verify_password(&body.password, dummy_password_hash());
         record_login_failure(&state, None, &headers, "unknown_user", trace_id).await?;
@@ -1317,7 +1394,7 @@ pub async fn login(
     }
 
     let hash = user.password_hash.as_deref().unwrap_or("");
-    let password_ok = !hash.is_empty() && verify_password(&body.password, hash);
+    let password_ok = if user.auth_source == "directory" { true } else { !hash.is_empty() && verify_password(&body.password, hash) };
     if !password_ok {
         let base_count = if user.locked_until.is_some() {
             0
@@ -1805,6 +1882,9 @@ pub async fn change_password(
 ) -> ApiResult<Response> {
     let trace_id = &req_id.0;
     let Json(body) = payload.map_err(|_| extraction_failure(trace_id))?;
+    if ctx.user.auth_source == "directory" {
+        return Err(ApiError::new(trace_id, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DIRECTORY-PASSWORD", "目录账户不能在本机修改口令", "请在目录服务器修改口令；MFA 仍可在本机管理"));
+    }
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
     if hash.is_empty() || !verify_password(&body.current_password, hash) {
         let _ = record_login_failure(&state, Some(&ctx.user), &headers, "reauth_failed", trace_id)
@@ -1897,6 +1977,8 @@ pub async fn change_password(
         tracing::error!(error = %e, "commit password change failed");
         ApiError::internal(trace_id)
     })?;
+    drop(_guard);
+    crate::nas_common::publish_service_password(&state, &ctx.user.username, &body.new_password, trace_id).await;
 
     Ok(with_cookie(
         StatusCode::OK,
@@ -2323,6 +2405,9 @@ pub async fn regenerate_recovery_codes(
     let trace_id = &req_id.0;
     ensure_enrolled(&ctx, trace_id)?;
     let Json(body) = payload.map_err(|_| extraction_failure(trace_id))?;
+    if ctx.user.auth_source == "directory" {
+        return Err(ApiError::new(trace_id, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DIRECTORY-PASSWORD", "目录账户不能在本机修改口令", "请在目录服务器修改口令；MFA 仍可在本机管理"));
+    }
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
     if hash.is_empty() || !verify_password(&body.current_password, hash) {
         return Err(ApiError::forbidden(
@@ -2689,11 +2774,13 @@ pub async fn init_app(
     let pool = db::connect(&config).await?;
     let master_key = MasterKey::load_or_create(&config.master_key_path())?;
     let webauthn = crate::passkeys::build_webauthn(&config)?;
+    let (event_tx, _) = tokio::sync::broadcast::channel::<serde_json::Value>(512);
     let state = AppState {
         pool,
         config: Arc::new(config),
         master_key: Arc::new(master_key),
         audit_lock: Arc::new(Mutex::new(())),
+        event_tx,
         webauthn: Arc::new(webauthn),
     };
     let router = Router::new()
@@ -2703,7 +2790,15 @@ pub async fn init_app(
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/mfa/verify", post(mfa_verify))
         .route("/api/v1/auth/mfa/recovery", post(mfa_recovery))
+        .route("/api/v1/auth/sso/providers", get(crate::sso::public_providers))
+        .route("/api/v1/auth/sso/callback", get(crate::sso::callback))
+        .route("/api/v1/auth/sso/{id}/start", get(crate::sso::start))
+        .route("/api/v1/client-sync/pair", post(crate::client_sync::pair_device))
+        .route("/api/v1/client-sync/device/manifest", get(crate::client_sync::device_manifest))
+        .route("/api/v1/client-sync/device/file", get(crate::client_sync::device_download).put(crate::client_sync::device_upload).delete(crate::client_sync::device_delete))
         .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/events", get(crate::events::stream))
+        .route("/api/v1/events/recent", get(crate::events::recent))
         .route("/api/v1/auth/me", get(me))
         .route("/api/v1/auth/mfa/totp/setup", post(totp_setup))
         .route("/api/v1/auth/mfa/totp/enable", post(totp_enable))
@@ -2775,6 +2870,9 @@ pub async fn init_app(
             "/api/v1/account/preferences",
             axum::routing::put(crate::account::update_preferences),
         )
+        .route("/api/v1/account/recovery-codes/regenerate", post(crate::account::regenerate_recovery_codes))
+        .route("/api/v1/account/usage", get(crate::account::get_usage))
+        .route("/api/v1/account/activity", get(crate::account::get_activity))
         .route(
             "/api/v1/account/avatar",
             get(crate::account::get_avatar)
@@ -2807,7 +2905,7 @@ pub async fn init_app(
             "/api/v1/system/identity",
             get(crate::system::get_system_identity),
         )
-        .route("/api/v1/users", get(crate::users::list_users))
+        .route("/api/v1/users", get(crate::users::list_users).post(crate::users::create_user))
         .route(
             "/api/v1/users/{id}",
             get(crate::users::get_user).patch(crate::users::update_user),
@@ -2839,6 +2937,312 @@ pub async fn init_app(
             "/api/v1/account/sessions/{id}",
             axum::routing::delete(revoke_session),
         )
+        // ---- NAS control plane routes ----
+        .route("/api/v1/dashboard/overview", get(crate::monitor::dashboard_overview))
+        .route("/api/v1/monitor/metrics", get(crate::monitor::metrics_history))
+        .route("/api/v1/alerts", get(crate::monitor::list_alerts))
+        .route("/api/v1/alerts/{id}/ack", post(crate::monitor::ack_alert))
+        .route("/api/v1/alerts/{id}/resolve", post(crate::monitor::resolve_alert))
+        .route("/api/v1/storage/overview", get(crate::storage::overview))
+        .route("/api/v1/storage/disks", get(crate::storage::list_disks))
+        .route("/api/v1/storage/disks/{dev}/smart", get(crate::storage::disk_smart))
+        .route("/api/v1/storage/pools", post(crate::storage::create_pool))
+        .route("/api/v1/storage/pools/{id}", get(crate::storage::pool_status).delete(crate::storage::delete_pool))
+        .route("/api/v1/storage/pools/{id}/export", post(crate::storage::export_pool))
+        .route("/api/v1/storage/pools/{id}/import", post(crate::storage::import_pool))
+        .route("/api/v1/storage/pools/{id}/expand", post(crate::storage::expand_pool))
+        .route("/api/v1/storage/pools/{id}/replace", post(crate::storage::replace_pool_device))
+        .route("/api/v1/storage/datasets", post(crate::storage::create_dataset))
+        .route("/api/v1/storage/datasets/{id}", axum::routing::patch(crate::storage::update_dataset).delete(crate::storage::delete_dataset))
+        .route("/api/v1/storage/datasets/{id}/snapshots", get(crate::storage::list_snapshots).post(crate::storage::create_snapshot))
+        .route("/api/v1/storage/snapshots/{id}", axum::routing::delete(crate::storage::delete_snapshot))
+        .route("/api/v1/storage/snapshots/{id}/rollback", post(crate::storage::rollback_snapshot))
+        .route("/api/v1/storage/snapshots/{id}/hold", post(crate::storage::hold_snapshot))
+        .route("/api/v1/storage/snapshots/{id}/release", post(crate::storage::release_snapshot))
+        .route("/api/v1/files/datasets", get(crate::files::list_datasets))
+        .route("/api/v1/files", get(crate::files::list_dir))
+        .route("/api/v1/files/stat", get(crate::files::stat_path))
+        .route("/api/v1/files/mkdir", post(crate::files::mkdir))
+        .route("/api/v1/files/content", get(crate::files::download_file).put(crate::files::upload_file))
+        .route("/api/v1/files/delete", post(crate::files::delete_path))
+        .route("/api/v1/files/move", post(crate::files::move_path))
+        .route("/api/v1/files/copy", post(crate::files::copy_path))
+        .route("/api/v1/files/trash", get(crate::files::list_trash))
+        .route("/api/v1/files/trash/restore", post(crate::files::restore_trash))
+        .route("/api/v1/files/trash/purge", post(crate::files::purge_trash))
+        .route("/api/v1/files/search", get(crate::files::search_files))
+        .route("/api/v1/files/archive", get(crate::files::download_archive))
+        .route("/api/v1/files/extract", post(crate::files::extract_archive))
+        .route("/api/v1/files/usage", get(crate::files::storage_usage))
+        .route("/api/v1/shares/links", get(crate::files::list_links).post(crate::files::create_link))
+        .route("/api/v1/shares/links/{id}", axum::routing::delete(crate::files::delete_link))
+        .route("/api/v1/file-requests", get(crate::completion::list_file_requests).post(crate::completion::create_file_request))
+        .route("/api/v1/file-requests/{id}", axum::routing::put(crate::completion::update_file_request))
+        .route("/api/v1/file-requests/{id}/revoke", post(crate::completion::revoke_file_request))
+        .route("/api/v1/public/file-requests/{slug}", get(crate::completion::public_file_request_info))
+        .route("/api/v1/public/file-requests/{slug}/files", post(crate::completion::public_file_request_upload))
+        .route("/api/v1/public/links/{token}", get(crate::files::public_link_info))
+        .route("/api/v1/public/links/{token}/download", get(crate::files::public_link_download))
+        .route("/api/v1/public/links/{token}/upload", post(crate::files::public_link_upload))
+        .route("/api/v1/shares", get(crate::shares::list_shares).post(crate::shares::create_share))
+        .route("/api/v1/shares/{id}", axum::routing::patch(crate::shares::update_share).delete(crate::shares::delete_share))
+        .route("/api/v1/shares/{id}/acls", post(crate::shares::add_acl))
+        .route("/api/v1/shares/{id}/acls/{acl_id}", axum::routing::delete(crate::shares::delete_acl))
+        .route("/api/v1/shares/protocol/status", get(crate::shares::protocol_status))
+        .route("/api/v1/network/overview", get(crate::network::overview))
+        .route("/api/v1/network/management-ports", get(crate::network::get_management_ports).put(crate::network::set_management_ports))
+        .route("/api/v1/network/upnp", get(crate::advanced::upnp_status).post(crate::advanced::upnp_add))
+        .route("/api/v1/network/upnp/{id}", axum::routing::delete(crate::advanced::upnp_delete))
+        .route("/api/v1/network/interfaces/{name}", axum::routing::put(crate::network::update_interface).delete(crate::network::delete_logical_interface))
+        .route("/api/v1/network/interfaces/logical", get(crate::network::list_logical_interfaces).post(crate::network::create_logical_interface))
+        .route("/api/v1/network/trials/active", get(crate::network::active_network_trial))
+        .route("/api/v1/network/trials/{id}/commit", post(crate::network::commit_network_trial))
+        .route("/api/v1/network/trials/{id}/rollback", post(crate::network::rollback_network_trial))
+        .route("/api/v1/network/wifi/scan", get(crate::network::wifi_scan))
+        .route("/api/v1/network/wifi/connect", post(crate::network::wifi_connect))
+        .route("/api/v1/network/reload", post(crate::network::reload_network))
+        .route("/api/v1/network/firewall", get(crate::network::list_firewall).post(crate::network::create_firewall_rule))
+        .route("/api/v1/network/firewall/{id}", axum::routing::delete(crate::network::delete_firewall_rule))
+        .route("/api/v1/network/port-forwards", get(crate::network::list_forwards).post(crate::network::create_forward))
+        .route("/api/v1/network/port-forwards/{id}", axum::routing::delete(crate::network::delete_forward))
+        .route("/api/v1/network/proxies", get(crate::network::list_proxies).post(crate::network::create_proxy))
+        .route("/api/v1/network/proxies/{id}", axum::routing::delete(crate::network::delete_proxy))
+        .route("/api/v1/network/wireguard", get(crate::network::wireguard_status).put(crate::network::wireguard_save))
+        .route("/api/v1/network/wireguard/keygen", post(crate::network::wireguard_keygen))
+        .route("/api/v1/network/diagnostics", post(crate::network::diagnostics))
+        .route("/api/v1/network/certificates", get(crate::network::certificate_info).post(crate::network::install_certificate))
+        .route("/api/v1/internal/webdav-auth", get(crate::network::webdav_auth))
+        .route("/api/v1/webdav/auth", get(crate::network::webdav_auth))
+        .route("/api/v1/apps", get(crate::apps::list_apps).post(crate::apps::create_app))
+        .route("/api/v1/apps/{id}", axum::routing::delete(crate::apps::delete_app))
+        .route("/api/v1/apps/{id}/start", post(crate::apps::start_app))
+        .route("/api/v1/apps/{id}/stop", post(crate::apps::stop_app))
+        .route("/api/v1/apps/{id}/restart", post(crate::apps::restart_app))
+        .route("/api/v1/apps/{id}/logs", get(crate::apps::app_logs))
+        .route("/api/v1/apps/images", get(crate::apps::list_images))
+        .route("/api/v1/apps/images/pull", post(crate::apps::pull_image))
+        .route("/api/v1/apps/images/{image_id}", axum::routing::delete(crate::apps::remove_image))
+        .route("/api/v1/vms", get(crate::apps::list_vms).post(crate::apps::create_vm))
+        .route("/api/v1/vms/{id}", axum::routing::delete(crate::apps::delete_vm))
+        .route("/api/v1/vms/{id}/action", post(crate::apps::vm_action))
+        .route("/api/v1/vms/{id}/snapshots", get(crate::apps::list_vm_snapshots).post(crate::apps::create_vm_snapshot))
+        .route("/api/v1/vms/{id}/snapshots/{snap}", axum::routing::delete(crate::apps::delete_vm_snapshot))
+        .route("/api/v1/vms/isos", get(crate::apps::list_isos))
+        .route("/api/v1/downloads", get(crate::apps::list_downloads).post(crate::apps::create_download))
+        .route("/api/v1/downloads/action", post(crate::apps::download_action))
+        .route("/api/v1/backup/overview", get(crate::backup::backup_overview))
+        .route("/api/v1/backup/targets", get(crate::backup::list_targets).post(crate::backup::create_target))
+        .route("/api/v1/backup/targets/{id}", axum::routing::patch(crate::backup::update_target).delete(crate::backup::delete_target))
+        .route("/api/v1/backup/targets/{id}/test", post(crate::backup::test_target))
+        .route("/api/v1/backup/targets/{id}/snapshots", get(crate::backup::target_snapshots))
+        .route("/api/v1/backup/jobs", get(crate::backup::list_jobs).post(crate::backup::create_job))
+        .route("/api/v1/backup/jobs/{id}", axum::routing::patch(crate::backup::update_job).delete(crate::backup::delete_job))
+        .route("/api/v1/backup/jobs/{id}/runs", get(crate::backup::list_runs))
+        .route("/api/v1/backup/jobs/{id}/run", post(crate::backup::run_job))
+        .route("/api/v1/backup/runs/{id}/cancel", post(crate::backup::cancel_run))
+        .route("/api/v1/backup/jobs/{id}/restore", post(crate::backup::restore_job))
+        .route("/api/v1/backup/jobs/{id}/restore-jobs", post(crate::backup::create_restore_job))
+        .route("/api/v1/backup/jobs/{id}/snapshots/{snap}/browse", get(crate::backup::browse_snapshot))
+        .route("/api/v1/backup/jobs/{id}/verify", post(crate::backup::create_verify_report))
+        .route("/api/v1/backup/jobs/{id}/verify-reports", get(crate::backup::list_verify_reports))
+        .route("/api/v1/backup/restore-jobs", get(crate::backup::list_restore_jobs))
+        .route("/api/v1/backup/restore-jobs/{id}", get(crate::backup::get_restore_job))
+        .route("/api/v1/backup/restore-jobs/{id}/cancel", post(crate::backup::cancel_restore_job))
+        .route("/api/v1/backup/restore-jobs/{id}/retry", post(crate::backup::retry_restore_job))
+        .route("/api/v1/backup/verify-reports", get(crate::backup::list_verify_reports))
+        .route("/api/v1/security/incidents", get(crate::incidents::list_incidents))
+        .route("/api/v1/security/incidents/{id}/ack", post(crate::incidents::ack_incident))
+        .route("/api/v1/security/incidents/{id}/resolve", post(crate::incidents::resolve_incident))
+        .route("/api/v1/security/incidents/{id}/ban", post(crate::incidents::ban_ip))
+        .route("/api/v1/security/bans/{id}", axum::routing::delete(crate::incidents::unban_ip))
+        .route("/api/v1/security/incidents/{id}/revoke-user", post(crate::incidents::revoke_user_sessions))
+        .route("/api/v1/security/overview", get(crate::security::security_overview))
+        .route("/api/v1/security/tokens", get(crate::security::list_tokens).post(crate::security::create_token))
+        .route("/api/v1/security/tokens/{id}", axum::routing::delete(crate::security::revoke_token))
+        .route("/api/v1/security/ssh", get(crate::security::ssh_status).put(crate::security::ssh_configure))
+        .route("/api/v1/security/webhooks", get(crate::security::list_webhooks).post(crate::security::create_webhook))
+        .route("/api/v1/security/webhooks/{id}", axum::routing::delete(crate::security::delete_webhook))
+        .route("/api/v1/security/webhooks/{id}/test", post(crate::security::test_webhook))
+        .route("/api/v1/audit/events", get(crate::security::list_audit))
+        .route("/api/v1/audit/verify", get(crate::security::verify_audit))
+        .route("/api/v1/system/logs", get(crate::security::system_logs))
+        .route("/api/v1/directory", get(crate::directory::get_directory).put(crate::directory::save_directory).delete(crate::directory::delete_directory))
+        .route("/api/v1/directory/test", post(crate::directory::test_directory))
+        .route("/api/v1/directory/sync", post(crate::directory::sync_directory))
+        .route("/api/v1/directory/disable", post(crate::directory::disable_directory))
+        .route("/api/v1/replication/sites", get(crate::replication::list_sites).post(crate::replication::create_site))
+        .route("/api/v1/replication/sites/scan", post(crate::replication::scan_site_keys))
+        .route("/api/v1/replication/sites/{id}", axum::routing::delete(crate::replication::delete_site))
+        .route("/api/v1/replication/sites/{id}/test", post(crate::replication::test_site))
+        .route("/api/v1/replication/jobs", get(crate::replication::list_jobs).post(crate::replication::create_job))
+        .route("/api/v1/replication/jobs/{id}", axum::routing::patch(crate::replication::update_job).delete(crate::replication::delete_job))
+        .route("/api/v1/replication/jobs/{id}/run", post(crate::replication::run_job))
+        .route("/api/v1/replication/jobs/{id}/runs", get(crate::replication::list_runs))
+        .route("/api/v1/storage/snapshot-policies", get(crate::completion::list_snapshot_policies).post(crate::completion::create_snapshot_policy))
+        .route("/api/v1/storage/snapshot-policies/{id}", axum::routing::put(crate::completion::update_snapshot_policy).delete(crate::completion::delete_snapshot_policy))
+        .route("/api/v1/storage/snapshot-policies/{id}/run", post(crate::completion::run_snapshot_policy))
+        .route("/api/v1/files/versions", get(crate::advanced::list_versions).post(crate::advanced::create_version))
+        .route("/api/v1/files/versions/{id}/restore", post(crate::advanced::restore_version))
+        .route("/api/v1/files/versions/{id}", axum::routing::delete(crate::advanced::delete_version))
+        .route("/api/v1/sync/jobs", get(crate::advanced::list_sync_jobs).post(crate::advanced::create_sync_job))
+        .route("/api/v1/sync/jobs/{id}", axum::routing::delete(crate::advanced::delete_sync_job))
+        .route("/api/v1/sync/jobs/{id}/run", post(crate::advanced::run_sync_job))
+        .route("/api/v1/seek/projects", get(crate::advanced::list_seek_projects).post(crate::advanced::create_seek_project))
+        .route("/api/v1/seek/projects/{id}", axum::routing::put(crate::advanced::update_seek_project).delete(crate::advanced::delete_seek_project))
+        .route("/api/v1/seek/projects/{id}/members", get(crate::advanced::list_seek_members).post(crate::advanced::add_seek_member))
+        .route("/api/v1/seek/projects/{id}/members/{user_id}", axum::routing::delete(crate::advanced::remove_seek_member))
+        .route("/api/v1/seek/projects/{id}/browse", get(crate::advanced::browse_seek_project))
+        .route("/api/v1/storage/disk-power", get(crate::advanced::list_disk_power))
+        .route("/api/v1/storage/disk-power/{disk}", axum::routing::put(crate::advanced::set_disk_power))
+        .route("/api/v1/storage/disk-power/{disk}/sleep", post(crate::advanced::sleep_disk))
+        .route("/api/v1/storage/ssd-cache", get(crate::advanced::list_ssd_cache))
+        .route("/api/v1/storage/ssd-cache/{pool}", post(crate::advanced::add_ssd_cache))
+        .route("/api/v1/storage/ssd-cache/{pool}/{disk}", axum::routing::delete(crate::advanced::remove_ssd_cache))
+        .route("/api/v1/system/sensors", get(crate::advanced::hardware_sensors))
+        .route("/api/v1/system/fan-pwm/{chip}/{fan}", axum::routing::put(crate::advanced::set_fan_pwm))
+        .route("/api/v1/system/ups", get(crate::advanced::list_ups))
+        .route("/api/v1/system/ups/{id}", axum::routing::put(crate::advanced::configure_ups))
+        .route("/api/v1/system/diagnostics", get(crate::security::diagnostics_archive))
+        .route("/api/v1/system/diagnostics/packages", get(crate::security::list_diagnostics))
+        .route("/api/v1/system/diagnostics/packages/{id}/download", get(crate::security::download_diagnostics))
+        .route("/api/v1/system/diagnostics/packages/{id}", axum::routing::delete(crate::security::delete_diagnostics))
+        .route("/api/v1/system/power", post(crate::security::power_action))
+        .route("/api/v1/system/tasks", get(crate::security::list_tasks).post(crate::security::create_task))
+        .route("/api/v1/system/tasks/{id}", axum::routing::delete(crate::security::delete_task))
+        .route("/api/v1/system/tasks/{id}/run", post(crate::security::run_manual_task))
+        .route("/api/v1/storage/datasets/{id}/unlock", post(crate::storage_ext::unlock_dataset))
+        .route("/api/v1/storage/datasets/{id}/lock", post(crate::storage_ext::lock_dataset))
+        .route("/api/v1/storage/datasets/{id}/recovery-key", get(crate::storage_ext::export_recovery_key))
+        .route("/api/v1/storage/external", get(crate::storage_ext::list_external))
+        .route("/api/v1/storage/external/mount", post(crate::storage_ext::mount_external))
+        .route("/api/v1/storage/external/unmount", post(crate::storage_ext::unmount_external))
+        .route("/api/v1/storage/remote-mounts", get(crate::storage_ext::list_remote_mounts).post(crate::storage_ext::create_remote_mount))
+        .route("/api/v1/storage/remote-mounts/{id}", axum::routing::delete(crate::storage_ext::delete_remote_mount))
+        .route("/api/v1/storage/remote-mounts/{id}/mount", post(crate::storage_ext::mount_remote))
+        .route("/api/v1/storage/remote-mounts/{id}/unmount", post(crate::storage_ext::unmount_remote))
+        .route("/api/v1/media/libraries", get(crate::media::list_libraries).post(crate::media::create_library))
+        .route("/api/v1/media/libraries/{id}", axum::routing::delete(crate::media::delete_library))
+        .route("/api/v1/media/libraries/{id}/scan", post(crate::media::scan_library))
+        .route("/api/v1/media/photos", get(crate::media::list_photos))
+        .route("/api/v1/media/photos/ai-index", post(crate::media::ai_index))
+        .route("/api/v1/media/photos/{id}", axum::routing::patch(crate::media::update_photo).delete(crate::media::delete_photo))
+        .route("/api/v1/media/photos/{id}/stream", get(crate::media::stream_photo))
+        .route("/api/v1/media/photos/{id}/transcode-info", get(crate::media::transcode_info))
+        .route("/api/v1/media/photos/{id}/transcode", get(crate::media::transcode_photo))
+        .route("/api/v1/media/albums", get(crate::media::list_albums).post(crate::media::create_album))
+        .route("/api/v1/media/albums/{id}", axum::routing::delete(crate::media::delete_album))
+        .route("/api/v1/media/albums/{id}/items", post(crate::media::add_album_item))
+        .route("/api/v1/media/albums/{id}/items/{photo_id}", axum::routing::delete(crate::media::remove_album_item))
+        .route("/api/v1/media/photos/{id}/favorite", post(crate::media_ext::set_favorite))
+        .route("/api/v1/media/photos/{id}/progress", put(crate::media_ext::save_progress))
+        .route("/api/v1/media/photos/{id}/share", post(crate::media_ext::create_media_share))
+        .route("/api/v1/media/progress", get(crate::media_ext::list_progress).post(crate::media_ext::clear_progress))
+        .route("/api/v1/media/playlists", get(crate::media_ext::list_playlists).post(crate::media_ext::create_playlist))
+        .route("/api/v1/media/playlists/{id}", get(crate::media_ext::list_playlist_items).delete(crate::media_ext::delete_playlist))
+        .route("/api/v1/media/playlists/{id}/items", post(crate::media_ext::add_playlist_item))
+        .route("/api/v1/media/playlists/{id}/items/{photo_id}", axum::routing::delete(crate::media_ext::remove_playlist_item))
+        .route("/api/v1/media/albums/{id}/shares", get(crate::media_ext::list_album_shares).post(crate::media_ext::share_album))
+        .route("/api/v1/media/albums/{id}/shares/{share_id}", axum::routing::delete(crate::media_ext::remove_album_share))
+        .route("/api/v1/media/duplicates", get(crate::media_ext::duplicate_groups))
+        .route("/api/v1/media/people", get(crate::media_ext::list_people))
+        .route("/api/v1/media/people/merge", post(crate::media_ext::merge_people))
+        .route("/api/v1/media/people/{id}/rename", post(crate::media_ext::rename_person))
+        .route("/api/v1/media/people/{id}/hide", post(crate::media_ext::hide_person))
+        .route("/api/v1/media/dlna", get(crate::media::get_dlna).put(crate::media::save_dlna))
+        .route("/api/v1/iscsi/summary", get(crate::iscsi::summary))
+        .route("/api/v1/iscsi/targets", get(crate::iscsi::list_targets).post(crate::iscsi::create_target))
+        .route("/api/v1/iscsi/targets/{id}", axum::routing::delete(crate::iscsi::delete_target))
+        .route("/api/v1/iscsi/targets/{id}/luns", post(crate::iscsi::create_lun))
+        .route("/api/v1/iscsi/targets/{id}/luns/{lun_id}", axum::routing::delete(crate::iscsi::delete_lun))
+        .route("/api/v1/iscsi/targets/{id}/initiators", post(crate::iscsi::create_initiator))
+        .route("/api/v1/iscsi/targets/{id}/initiators/{init_id}", axum::routing::delete(crate::iscsi::delete_initiator))
+        .route("/api/v1/notifications", get(crate::ops_ext::list_notifications).post(crate::ops_ext::create_notification))
+        .route("/api/v1/notifications/{id}", axum::routing::delete(crate::ops_ext::delete_notification))
+        .route("/api/v1/notifications/{id}/test", post(crate::ops_ext::test_notification))
+        .route("/api/v1/alerts/rules", get(crate::ops_ext::list_alert_rules).post(crate::ops_ext::create_alert_rule))
+        .route("/api/v1/alerts/rules/{id}", axum::routing::delete(crate::ops_ext::delete_alert_rule))
+        .route("/api/v1/security/clamav", get(crate::ops_ext::clamav_status))
+        .route("/api/v1/security/clamav/update", post(crate::ops_ext::update_clamav))
+        .route("/api/v1/security/scans", get(crate::ops_ext::list_scans).post(crate::ops_ext::start_scan))
+        .route("/api/v1/security/quarantine/{id}/restore", post(crate::ops_ext::restore_quarantine))
+        .route("/api/v1/security/quarantine/{id}", axum::routing::delete(crate::ops_ext::delete_quarantine))
+        .route("/api/v1/security/baseline", get(crate::ops_ext::baseline))
+        .route("/api/v1/system/modes", get(crate::ops_ext::get_system_modes))
+        .route("/api/v1/system/maintenance", put(crate::ops_ext::set_maintenance).delete(crate::ops_ext::clear_maintenance))
+        .route("/api/v1/system/offline-mode", put(crate::ops_ext::set_offline_mode))
+        .route("/api/v1/system/auto-update", put(crate::ops_ext::set_auto_update))
+        .route("/api/v1/system/reset", post(crate::ops_ext::reset_configuration))
+        .route("/api/v1/system/retire", post(crate::ops_ext::retire_disk))
+        .route("/api/v1/system/retire/records", get(crate::ops_ext::list_retire_records))
+        .route("/api/v1/ddns", get(crate::ops_ext::list_ddns).post(crate::ops_ext::create_ddns))
+        .route("/api/v1/ddns/{id}", axum::routing::delete(crate::ops_ext::delete_ddns))
+        .route("/api/v1/ddns/{id}/run", post(crate::ops_ext::run_ddns))
+        .route("/api/v1/acme", get(crate::ops_ext::list_acme).post(crate::ops_ext::request_acme))
+        .route("/api/v1/acme/{id}/renew", post(crate::ops_ext::renew_acme))
+        .route("/api/v1/apps/repositories", get(crate::app_repos::list_repositories).post(crate::app_repos::create_repository))
+        .route("/api/v1/apps/repositories/{id}", axum::routing::delete(crate::app_repos::delete_repository))
+        .route("/api/v1/apps/repositories/{id}/refresh", post(crate::app_repos::refresh_repository))
+        .route("/api/v1/apps/catalog", get(crate::app_repos::list_catalog))
+        .route("/api/v1/apps/catalog/{id}/install", post(crate::app_repos::install_catalog_app))
+        .route("/api/v1/apps/templates", get(crate::apps_ext::list_templates))
+        .route("/api/v1/apps/templates/{id}/deploy", post(crate::apps_ext::deploy_template))
+        .route("/api/v1/apps/compose", get(crate::apps_ext::list_compose).post(crate::apps_ext::create_compose))
+        .route("/api/v1/apps/compose/{id}", axum::routing::delete(crate::apps_ext::delete_compose))
+        .route("/api/v1/apps/compose/{id}/logs", get(crate::apps_ext::compose_logs))
+        .route("/api/v1/apps/compose/{id}/{action}", post(crate::apps_ext::compose_action))
+        .route("/api/v1/vms/isos/upload/{filename}", post(crate::apps_ext::upload_iso))
+        .route("/api/v1/vms/isos/delete", post(crate::apps_ext::delete_iso))
+        .route("/api/v1/system/gpus", get(crate::apps_ext::list_gpus))
+        .route("/api/v1/vms/{id}/gpu", post(crate::apps_ext::assign_gpu).delete(crate::apps_ext::release_gpu))
+        .route("/api/v1/vms/console/session", post(crate::apps_ext::create_console_session))
+        .route("/api/v1/vms/{id}/console/ws", get(crate::apps_ext::console_ws))
+        .route("/api/v1/sso/providers", get(crate::sso::list_providers).post(crate::sso::create_provider))
+        .route("/api/v1/sso/providers/{id}", axum::routing::put(crate::sso::update_provider).delete(crate::sso::delete_provider))
+        .route("/api/v1/sso/providers/{id}/test", post(crate::sso::test_provider))
+        .route("/api/v1/cloud/remotes", get(crate::client_sync::list_remotes).post(crate::client_sync::create_remote))
+        .route("/api/v1/cloud/remotes/{id}", axum::routing::delete(crate::client_sync::delete_remote))
+        .route("/api/v1/cloud/remotes/{id}/test", post(crate::client_sync::test_remote))
+        .route("/api/v1/cloud/jobs", get(crate::client_sync::list_cloud_jobs).post(crate::client_sync::create_cloud_job))
+        .route("/api/v1/cloud/jobs/{id}", axum::routing::delete(crate::client_sync::delete_cloud_job))
+        .route("/api/v1/cloud/jobs/{id}/run", post(crate::client_sync::run_cloud_job))
+        .route("/api/v1/client-sync", get(crate::client_sync::list_client_sync))
+        .route("/api/v1/client-sync/folders", post(crate::client_sync::create_sync_folder))
+        .route("/api/v1/client-sync/folders/{id}", axum::routing::delete(crate::client_sync::delete_sync_folder))
+        .route("/api/v1/client-sync/folders/{id}/pairings", post(crate::client_sync::create_pairing))
+        .route("/api/v1/client-sync/devices/{id}", axum::routing::delete(crate::client_sync::revoke_device))
+        .route("/api/v1/client-sync/agent", get(crate::client_sync::client_agent))
+        .route("/api/v1/client-backup/mobile", get(crate::client_sync::list_mobile_backups).post(crate::client_sync::upload_mobile_photo))
+        .route("/api/v1/client-backup/mobile/{id}", axum::routing::delete(crate::client_sync::delete_mobile_backup))
+        .route("/api/v1/client-backup/pc/plans", get(crate::client_sync::list_pc_plans).post(crate::client_sync::create_pc_plan))
+        .route("/api/v1/client-backup/pc/plans/{id}", axum::routing::delete(crate::client_sync::delete_pc_plan))
+        .route("/api/v1/client-backup/pc/plans/{id}/script/{os}", get(crate::client_sync::pc_script))
+        .route("/api/v1/backup/compliance", get(crate::client_sync::compliance))
+        .route("/api/v1/ai/ocr", get(crate::ai::list_ocr).post(crate::ai::run_ocr))
+        .route("/api/v1/ai/ocr/search", get(crate::ai::search_ocr))
+        .route("/api/v1/ai/vectors", get(crate::ai::stats_vectors))
+        .route("/api/v1/ai/vectors/index", post(crate::ai::index_vectors))
+        .route("/api/v1/ai/vectors/search", get(crate::ai::search_vectors))
+        .route("/api/v1/ai/vectors/clear", post(crate::ai::clear_vectors))
+        .route("/api/v1/ai/assistant", get(crate::ai::assistant_history).post(crate::ai::assistant_ask))
+        .route("/api/v1/ai/assistant/clear", post(crate::ai::assistant_clear))
+        .route("/api/v1/apps/{id}/sandbox", axum::routing::put(crate::apps::update_app_sandbox))
+        .route("/api/v1/vms/{id}/backups", get(crate::backup::list_vm_backups).post(crate::backup::create_vm_backup))
+        .route("/api/v1/vms/{id}/backups/{backup_id}", axum::routing::delete(crate::backup::delete_vm_backup))
+        .route("/api/v1/vms/{id}/backups/{backup_id}/restore", post(crate::backup::restore_vm_backup))
+        .route("/api/v1/network/bandwidth", get(crate::bandwidth::list_bandwidth))
+        .route("/api/v1/network/bandwidth/{iface}", axum::routing::put(crate::bandwidth::set_bandwidth).delete(crate::bandwidth::reset_bandwidth))
+        .route("/api/v1/k8s/status", get(crate::k8s::status))
+        .route("/api/v1/k8s/service", post(crate::k8s::service_action))
+        .route("/api/v1/k8s/deployments", post(crate::k8s::create_deployment))
+        .route("/api/v1/k8s/deployments/{namespace}/{name}", axum::routing::delete(crate::k8s::delete_deployment))
+        .route("/api/v1/k8s/deployments/{namespace}/{name}/scale", post(crate::k8s::scale_deployment))
+        .route("/api/v1/k8s/logs", get(crate::k8s::logs))
+        .route("/api/v1/remote-access", get(crate::remote_access::get_remote_access).put(crate::remote_access::set_remote_access))
+        .route("/api/v1/remote-access/status", get(crate::remote_access::remote_access_status))
+        .route("/api/v1/updates/status", get(crate::updates::status))
+        .route("/api/v1/updates/apply", post(crate::updates::apply))
+        .route("/api/v1/updates/confirm", post(crate::updates::confirm))
+        .route("/api/v1/updates/rollback", post(crate::updates::rollback))
         .fallback(fallback_not_found)
         .with_state(state.clone())
         .layer(middleware::from_fn(

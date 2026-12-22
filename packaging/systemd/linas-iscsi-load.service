@@ -1,0 +1,15 @@
+[Unit]
+Description=LINAS restore iSCSI target configuration
+Documentation=file:/usr/share/doc/linas/README.md
+After=local-fs.target systemd-modules-load.service
+Before=linasd.service
+ConditionPathExists=/etc/target/saveconfig.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/linas/linas-iscsi-init
+RemainAfterExit=yes
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

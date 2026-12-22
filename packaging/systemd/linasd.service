@@ -10,6 +10,7 @@ Type=simple
 User=linas
 Group=linas
 Environment=LINAS_DATA_DIR=/system-data
+Environment=HOME=/system-data
 Environment=LINASD_ADDR=127.0.0.1:8443
 Environment=LINAS_TRUST_PROXY=true
 Environment=LINAS_HOSTNAME=linas
@@ -22,12 +23,6 @@ RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=15
 NoNewPrivileges=true
-PrivateTmp=true
-ProtectHome=true
-ProtectSystem=strict
-ReadWritePaths=/system-data
-ProtectKernelTunables=true
-ProtectControlGroups=true
 RestrictSUIDSGID=true
 
 [Install]

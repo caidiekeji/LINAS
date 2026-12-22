@@ -9,11 +9,7 @@ Type=dbus
 BusName=org.linas.Priv1
 ExecStart=/usr/lib/linas/linasd-priv
 User=root
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
 NoNewPrivileges=yes
-ReadWritePaths=/etc
 Restart=on-failure
 RestartSec=2
 
