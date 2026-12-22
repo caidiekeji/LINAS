@@ -281,7 +281,7 @@ pub async fn effective_role(
 
 fn requires_mfa(role: Role, user: &UserRow, policy: &AuthPolicy) -> bool {
     user.mfa_required
-        || role.rank() >= Role::Admin.rank()
+        || (role.rank() >= Role::Admin.rank() && policy.admin_mfa_required)
         || (role == Role::Operator && policy.operator_mfa_required)
         || (role == Role::User && policy.user_mfa_required)
 }
@@ -1228,7 +1228,7 @@ pub async fn setup_owner(
     let result = sqlx::query(
         "INSERT INTO users \
          (id, username, display_name, role, auth_source, status, uid, gid, mfa_required, mfa_methods, password_hash, password_changed_at, must_change_password, version, created_at, updated_at) \
-         VALUES (?, ?, ?, 'owner', 'local', 'active', 10000, 20000, 1, '[]', ?, ?, 0, 1, ?, ?)",
+         VALUES (?, ?, ?, 'owner', 'local', 'active', 10000, 20000, 0, '[]', ?, ?, 0, 1, ?, ?)",
     )
     .bind(&user_id)
     .bind(&body.username)

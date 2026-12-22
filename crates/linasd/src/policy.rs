@@ -12,7 +12,7 @@ pub struct AuthPolicy {
     pub lock_minutes: i64,
     #[serde(default = "default_true")]
     pub owner_local_unlock: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub admin_mfa_required: bool,
     pub operator_mfa_required: bool,
     pub user_mfa_required: bool,
@@ -33,7 +33,7 @@ impl AuthPolicy {
             login_failure_threshold: 5,
             lock_minutes: 15,
             owner_local_unlock: true,
-            admin_mfa_required: true,
+            admin_mfa_required: false,
             operator_mfa_required: false,
             user_mfa_required: false,
             passkey_enabled: true,

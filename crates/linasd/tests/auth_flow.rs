@@ -211,14 +211,14 @@ async fn bootstrap_enrollment_and_problem_json() {
     let first_login = login(&t, OWNER_PASS, false).await;
     assert_eq!(first_login.status, StatusCode::OK, "{}", first_login.body);
     assert_eq!(first_login.body["status"], "active");
-    assert_eq!(first_login.body["mfa_enrollment_required"], true);
+    assert_eq!(first_login.body["mfa_enrollment_required"], false);
     let cookie = first_login.cookie.expect("cookie");
     assert_eq!(
         first_login.body["capabilities"].as_array().unwrap().len(),
         16
     );
 
-    let blocked = send(
+    let allowed = send(
         &t.app,
         Method::GET,
         "/api/v1/account/sessions",
@@ -226,8 +226,7 @@ async fn bootstrap_enrollment_and_problem_json() {
         None,
     )
     .await;
-    assert_eq!(blocked.status, StatusCode::FORBIDDEN);
-    assert_eq!(blocked.body["code"], "LINAS-MFA-ENROLL-REQUIRED");
+    assert_eq!(allowed.status, StatusCode::OK);
 
     let setup = send(
         &t.app,
@@ -599,6 +598,42 @@ async fn send_with_headers(
 }
 
 #[tokio::test]
+async fn auth_policy_is_optional_and_editable_without_mfa() {
+    let t = boot().await;
+    assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);
+    let first = login(&t, OWNER_PASS, false).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["mfa_enrollment_required"], false);
+    let cookie = first.cookie.expect("cookie");
+
+    let get = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(get.status, StatusCode::OK, "{}", get.body);
+    assert_eq!(get.body["policy"]["admin_mfa_required"], false);
+
+    let mut enable = policy_body();
+    enable["admin_mfa_required"] = json!(true);
+    let updated = send_with_headers(
+        &t.app,
+        Method::PUT,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        &[("if-match", "\"1\"")],
+        Some(enable),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["version"], 2);
+    assert_eq!(updated.body["policy"]["admin_mfa_required"], true);
+}
+
+#[tokio::test]
 async fn auth_policy_fixed_fields_version_reverify_and_recent_mfa() {
     let t = boot().await;
     assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);
@@ -617,12 +652,12 @@ async fn auth_policy_fixed_fields_version_reverify_and_recent_mfa() {
     assert_eq!(get.status, StatusCode::OK, "{}", get.body);
     assert_eq!(get.body["version"], 1);
     assert_eq!(get.body["policy"]["login_failure_threshold"], 5);
-    assert_eq!(get.body["policy"]["admin_mfa_required"], true);
+    assert_eq!(get.body["policy"]["admin_mfa_required"], false);
     assert_eq!(get.body["policy"]["owner_local_unlock"], true);
     assert_eq!(get.headers.get(header::ETAG).unwrap(), "\"1\"");
 
     let mut fixed = policy_body();
-    fixed["admin_mfa_required"] = json!(false);
+    fixed["owner_local_unlock"] = json!(false);
     let denied = send_with_headers(
         &t.app,
         Method::PUT,
@@ -643,7 +678,8 @@ async fn auth_policy_fixed_fields_version_reverify_and_recent_mfa() {
     )
     .await;
     assert_eq!(after_denied.body["version"], 1);
-    assert_eq!(after_denied.body["policy"]["admin_mfa_required"], true);
+    assert_eq!(after_denied.body["policy"]["owner_local_unlock"], true);
+    assert_eq!(after_denied.body["policy"]["admin_mfa_required"], false);
     let denied_audits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_events WHERE action = 'settings.auth_policy.update' AND outcome = 'denied'",
     )

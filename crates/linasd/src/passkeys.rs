@@ -82,7 +82,7 @@ fn validate_passkey_name(raw: &str, trace_id: &str) -> Result<String, ApiError> 
 
 fn policy_requires_mfa(role: Role, user_mfa_required: bool, policy: &AuthPolicy) -> bool {
     user_mfa_required
-        || role.rank() >= Role::Admin.rank()
+        || (role.rank() >= Role::Admin.rank() && policy.admin_mfa_required)
         || (role == Role::Operator && policy.operator_mfa_required)
         || (role == Role::User && policy.user_mfa_required)
 }

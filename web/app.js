@@ -86,7 +86,7 @@ function authShell(inner) { $('#app').innerHTML = `<div class="auth-wrap"><div c
 function setupBrand() { return `<div class="setup-brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M6 8.5 16 3l10 5.5v15L16 29 6 23.5z" stroke="currentColor" stroke-width="1.8"/><path d="M11 12.5h10M11 17h10M11 21.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="23" cy="21.5" r="1.5" fill="currentColor"/></svg></span><div><b>LINAS</b><span>私有云桌面</span></div></div>`; }
 function setupSvg(name) { return `<svg class="setup-icon" aria-hidden="true"><use href="/icons.svg#${name}"></use></svg>`; }
 function setupSteps(active) {
-  const items = [['owner','所有者账户','身份与口令'],['verify','登录与验证','会话与双因素'],['storage','存储池','磁盘与冗余']];
+  const items = [['owner','所有者账户','身份与口令'],['verify','登录','管理员登录'],['storage','存储池','磁盘与冗余']];
   const cur = Math.max(0, items.findIndex(x => x[0] === active));
   return `<ol class="setup-steps">${items.map(([id,title,sub],i) => `<li class="${i < cur ? 'done' : i === cur ? 'active' : ''}"><span class="setup-step-no">${i < cur ? '✓' : `0${i+1}`}</span><div><b>${title}</b><small>${sub}</small></div></li>`).join('')}</ol>`;
 }
@@ -215,7 +215,7 @@ window.finishStorageSetup = () => { sessionStorage.removeItem('linas.storage.ski
 window.skipStorageSetup = () => { sessionStorage.setItem('linas.storage.skip','1'); toast('已跳过存储池配置'); renderShell(); };
 function authOnboardStrip(active) {
   if(!window._LINAS_SETUP || window._LINAS_SETUP.storage_ready !== false) return '';
-  const items=[['owner','所有者账户'],['verify','登录与验证'],['storage','存储池']]; const cur=Math.max(0, items.findIndex(x => x[0]===active));
+  const items=[['owner','所有者账户'],['verify','登录'],['storage','存储池']]; const cur=Math.max(0, items.findIndex(x => x[0]===active));
   return `<div class="auth-step-strip">${items.map(([id,label],i) => `<span class="${i<cur?'done':i===cur?'active':''}"><i>${i<cur?'✓':`0${i+1}`}</i>${label}</span>`).join('<b></b>')}</div>`;
 }
 function showLogin() {
@@ -251,7 +251,7 @@ window.doMfaLogin = async () => {
   catch(e){ if(e.status===400||e.status===401){ try{ await api('/auth/mfa/recovery',{method:'POST',body:{code}}); toast('恢复码登录成功','ok'); return enterApp(); }catch(_){ } } showErr(e); }
 };
 function renderEnrollMfa() {
-  authShell(`${authOnboardStrip('verify')}<h1>双因素认证</h1><p class="sub">绑定 TOTP 身份验证器。</p><div id="enroll-box"><button class="btn primary" onclick="startTotp()">生成 TOTP 密钥</button></div>`);
+  authShell(`<h1>双因素认证</h1><p class="sub">管理员已要求绑定 TOTP 身份验证器；默认配置下双因素认证为可选功能。</p><div id="enroll-box"><button class="btn primary" onclick="startTotp()">生成 TOTP 密钥</button></div>`);
   startTotp();
 }
 window.startTotp = async () => {

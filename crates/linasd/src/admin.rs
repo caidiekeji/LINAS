@@ -173,11 +173,8 @@ pub async fn update_auth_policy(
         ));
     }
 
-    // Owner 本地解锁与 Owner/Admin 强制 MFA 是固定项，任何角色都不能关闭。
+    // Owner 本地解锁为固定项；双因素认证由管理员按需启用，默认关闭。
     let mut fixed_violations = Vec::new();
-    if !policy.admin_mfa_required {
-        fixed_violations.push("admin_mfa_required");
-    }
     if !policy.owner_local_unlock {
         fixed_violations.push("owner_local_unlock");
     }
@@ -206,7 +203,7 @@ pub async fn update_auth_policy(
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-POLICY-FIXED",
-            "Owner 本地解锁与 Owner/Admin 强制 MFA 为固定开启项，不能关闭",
+            "Owner 本地解锁为固定开启项，不能关闭",
         ));
     }
 
@@ -214,13 +211,14 @@ pub async fn update_auth_policy(
     let expected_version = parse_if_match(&headers, trace_id)?;
 
     let now = Utc::now();
+    let has_mfa = !ctx.user.mfa_methods.is_empty();
     let recently_verified = ctx
         .session
         .mfa_verified_at
         .as_deref()
         .and_then(parse_iso)
         .is_some_and(|verified| now - verified <= Duration::minutes(15));
-    if !recently_verified {
+    if has_mfa && !recently_verified {
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-POLICY-DENIED",
