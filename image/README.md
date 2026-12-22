@@ -2,6 +2,28 @@
 
 本目录提供可直接写入 U 盘 / 系统盘、通过 x86_64 UEFI 启动的完整磁盘镜像构建脚本与产物。
 
+## 构建配置（2026-12-23 整改）
+
+本项目现在有两套镜像配置，来源为 `image/profiles.json`：
+
+| 配置 | 命令 | 布局 | 用途 |
+| --- | --- | --- | --- |
+| `minimal`（默认） | `python3 image/build.py` | 8 GiB compact：ESP 256M×2 + ROOT 3G×2 + SWAP 256M + DATA 约 1.28G | 精简 NAS 基础系统，可写入 8GB 级系统盘 |
+| `full` | `python3 image/build.py --profile full --layout factory --size-gib 32` | 32 GiB factory：ESP 1G×2 + ROOT 8G×2 + SWAP 2G + DATA 12G | 工厂整机测试/离线全功能镜像 |
+
+- `minimal` 只注入 Debian 13 基础镜像缺少的 71 个核心 NAS 包（Nginx、Chrony、ZFS、Samba、NFS、SSH、Avahi、nftables、rsync、iSCSI 等），根文件系统实际占用约 **890 MiB**。
+- Docker、libvirt/QEMU、k3s、tesseract/vision、ffmpeg、ClamAV、aria2、minidlna、certbot、restic/rclone 等重组件仅保留在 `full`；后续应改为按需安装到数据池。
+- 当前仍为直写 raw 镜像，尚未实现飞牛/群晖式 ISO 安装器与首启剩余空间自动建池；设计调研和后续整改项见 [doc/NAS主流设计调研与整改方案-2026-12-23.md](../doc/NAS主流设计调研与整改方案-2026-12-23.md)。
+
+### 精简 8 GiB 镜像校验值
+
+- `out/linas-0.1.0-amd64-minimal-8g.img.gz`：`683,593,591` 字节，
+  SHA-256 `92af9800ab33efaa1d07d7a886b131188a1f1dc24744ff7b835fa01d2a1d0d79`
+- 解压后 raw：`8,589,934,592` 字节（8 GiB），
+  SHA-256 `80bb0e29af1c20e4a71190abe598bf8100c555f219f0298d703d3025e90a95ac`
+
+写入目标盘只需不小于 **8 GiB**（会清空目标盘）；压缩包 652 MiB，不必先解压，建议 Etcher 直接写 `.img.gz`。
+
 ## 交付物
 
 | 文件 | 说明 |
@@ -125,8 +147,11 @@ curl -k -i -c cookies.txt -X POST https://linas.local/api/v1/auth/login \
 ## 重新构建
 
 ```bash
-# 需要联网下载 Debian 13 基础镜像与工具包（首次），之后使用 image/.cache 缓存
-python3 image/build.py --size-gib 32
+# 默认精简 8 GiB（首次需要 Debian 13 基础镜像与工具包缓存）
+python3 image/build.py
+
+# 完整工厂测试 32 GiB
+python3 image/build.py --profile full --layout factory --size-gib 32
 ```
 
 - 默认构建目录为 `/tmp/linas-image-build`（可用环境变量 `LINAS_BUILD_DIR` 覆盖），因为工作区文件系统可能不支持稀疏文件，32 GiB raw 放在 `/tmp` 稀疏文件上实际只占约 3 GiB。

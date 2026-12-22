@@ -1,0 +1,54 @@
+{
+  "minimal": {
+    "description": "精简 NAS 基础系统：启动、Web 控制面、ZFS、SMB/NFS、SSH、网络与监控；Docker/KVM/k3s/OCR/媒体/杀毒/备份工具按需安装到数据池",
+    "packages": [
+      "nginx",
+      "chrony",
+      "zfsutils-linux",
+      "samba",
+      "samba-vfs-modules",
+      "nfs-kernel-server",
+      "nfs-common",
+      "rpcbind",
+      "openssh-server",
+      "smartmontools",
+      "nftables",
+      "avahi-daemon",
+      "net-tools",
+      "wireguard-tools",
+      "exfatprogs",
+      "ntfs-3g",
+      "kmod",
+      "tar",
+      "rsync",
+      "acl",
+      "targetcli-fb"
+    ],
+    "features": {
+      "docker": false,
+      "libvirt": false,
+      "k3s": false,
+      "vision": false,
+      "ffmpeg": false,
+      "clamav": false,
+      "aria2": false,
+      "minidlna": false,
+      "certbot": false
+    }
+  },
+  "full": {
+    "description": "工厂整机测试镜像：离线预装全部运行时与服务",
+    "all_packages": true,
+    "features": {
+      "docker": true,
+      "libvirt": true,
+      "k3s": true,
+      "vision": true,
+      "ffmpeg": true,
+      "clamav": true,
+      "aria2": true,
+      "minidlna": true,
+      "certbot": true
+    }
+  }
+}

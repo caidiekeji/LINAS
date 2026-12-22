@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -22,6 +24,7 @@ IMAGE_DIR = ROOT / "image"
 CACHE = IMAGE_DIR / ".cache"
 BUILD = Path(os.environ.get("LINAS_BUILD_DIR", "/tmp/linas-image-build"))
 OUT = IMAGE_DIR / "out"
+PROFILES_FILE = IMAGE_DIR / "profiles.json"
 TOOLS = CACHE / "tools"
 PKG = TOOLS / "pkgroot"
 EXTRACT = CACHE / "extract"
@@ -174,12 +177,111 @@ def ensure_tools() -> None:
             raise RuntimeError(f"missing build tool after extraction: {required}")
 
 
-def extract_packages(overlay: Path) -> None:
-    """Populate the root filesystem with the Debian 13 NAS runtime package set."""
+def load_profile(name: str) -> dict:
+    data = json.loads(PROFILES_FILE.read_text())
+    if name not in data:
+        raise RuntimeError(f"unknown image profile: {name}")
+    return data[name]
+
+
+def _deb_metadata(path: Path) -> dict:
+    out = subprocess.check_output(
+        ["dpkg-deb", "-f", str(path), "Package", "Depends", "Pre-Depends", "Provides"],
+        text=True, errors="replace")
+    fields: dict[str, str] = {}
+    for line in out.splitlines():
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            fields[key.strip()] = value.strip()
+    return fields
+
+
+def minimal_package_files(profile: dict) -> list[Path]:
+    """Resolve the minimal profile against both the Debian cloud base and cached debs.
+
+    Debian's nocloud rootfs already contains the essential libc/systemd layer. Only
+    packages that add NAS services (or are missing from the base) need to be injected,
+    which keeps the appliance root small enough for an 8 GiB system disk.
+    """
+    base_status = EXTRACT / "base-package-status"
+    if not base_status.exists() or base_status.stat().st_size == 0:
+        base_status.parent.mkdir(parents=True, exist_ok=True)
+        with base_status.open("w") as out:
+            subprocess.run(["debugfs", "-R", "cat /var/lib/dpkg/status",
+                            str(CACHE / "debian-rootfs.ext4")], stdout=out, check=True)
+    base_pkgs: set[str] = set()
+    provides: dict[str, list[str]] = {}
+    for block in base_status.read_text().split("\n\n"):
+        m = re.search(r"^Package: (.+)$", block, re.M)
+        if not m:
+            continue
+        name = m.group(1).strip()
+        base_pkgs.add(name)
+        pm = re.search(r"^Provides: (.+)$", block, re.M)
+        if pm:
+            for item in pm.group(1).split(","):
+                virtual = item.strip().split(" ")[0]
+                if virtual:
+                    provides.setdefault(virtual, []).append(name)
+
+    cached: dict[str, tuple[Path, dict]] = {}
+    for deb in sorted(TRIXIE_DEBS.glob("*.deb")):
+        meta = _deb_metadata(deb)
+        pkg = meta.get("Package")
+        if pkg:
+            cached[pkg] = (deb, meta)
+    for pkg, (_, meta) in cached.items():
+        for item in (meta.get("Provides") or "").split(","):
+            virtual = item.strip().split(" ")[0]
+            if virtual:
+                provides.setdefault(virtual, []).append(pkg)
+
+    selected: set[str] = set()
+    queue = list(profile.get("packages", []))
+    def resolve(dep: str) -> str | None:
+        name = re.split(r"[\s(:]", dep.strip())[0]
+        if name in base_pkgs or name in selected:
+            return "ok"
+        if name in cached:
+            return name
+        for provider in provides.get(name, []):
+            if provider in base_pkgs or provider in selected:
+                return "ok"
+            if provider in cached:
+                return provider
+        return None
+    while queue:
+        name = queue.pop()
+        if name in selected or name not in cached:
+            continue
+        selected.add(name)
+        meta = cached[name][1]
+        deps = (meta.get("Pre-Depends", "") + ", " + meta.get("Depends", "")).strip(", ")
+        for alt in deps.split(","):
+            alt = alt.strip()
+            if not alt:
+                continue
+            picked = None
+            for choice in alt.split("|"):
+                picked = resolve(choice)
+                if picked:
+                    break
+            if picked and picked != "ok":
+                queue.append(picked)
+    missing_top = [p for p in profile.get("packages", []) if p not in base_pkgs and p not in cached]
+    if missing_top:
+        raise RuntimeError(f"minimal profile packages missing from cache: {missing_top}")
+    return [cached[name][0] for name in sorted(selected)]
+
+
+def extract_packages(overlay: Path, profile: dict) -> None:
+    """Populate the root filesystem with the selected Debian 13 package set."""
     debs = sorted(TRIXIE_DEBS.glob("*.deb")) if TRIXIE_DEBS.exists() else []
     if not debs:
         raise RuntimeError(
             f"package cache is missing: {TRIXIE_DEBS}. Run image/fetch-packages.sh first.")
+    if not profile.get("all_packages"):
+        debs = minimal_package_files(profile)
     for deb in debs:
         proc = subprocess.run(["dpkg-deb", "-x", str(deb), str(overlay)],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -215,11 +317,18 @@ def build_release() -> None:
 
 
 class Layout:
-    def __init__(self, size_gib: int):
+    def __init__(self, size_gib: int, preset: str = "factory"):
         self.total_bytes = size_gib * GIB
         self.total_sectors = self.total_bytes // 512
-        if size_gib < 24:
-            raise SystemExit("size must be at least 24 GiB (data partition needs space)")
+        self.preset = preset
+        if preset == "compact":
+            if size_gib < 8:
+                raise SystemExit("compact layout requires at least 8 GiB")
+            esp_size, root_size, swap_size = 256 * MIB, 3 * GIB, 256 * MIB
+        else:
+            if size_gib < 24:
+                raise SystemExit("factory layout requires at least 24 GiB")
+            esp_size, root_size, swap_size = 1 * GIB, 8 * GIB, 2 * GIB
         self.first_usable = 34
         self.last_usable = self.total_sectors - 34
         start = 2048
@@ -231,20 +340,25 @@ class Layout:
             start += sectors
             return part
         self.parts = [
-            take("LINAS_ESP_A", ESP_TYPE, 1 * GIB, "esp_a"),
-            take("LINAS_ESP_B", ESP_TYPE, 1 * GIB, "esp_b"),
-            take("LINAS_ROOT_A", LINUX_FS_TYPE, 8 * GIB, "root_a"),
-            take("LINAS_ROOT_B", LINUX_FS_TYPE, 8 * GIB, "root_b"),
-            take("LINAS_SWAP", SWAP_TYPE, 2 * GIB, "swap"),
+            take("LINAS_ESP_A", ESP_TYPE, esp_size, "esp_a"),
+            take("LINAS_ESP_B", ESP_TYPE, esp_size, "esp_b"),
+            take("LINAS_ROOT_A", LINUX_FS_TYPE, root_size, "root_a"),
+            take("LINAS_ROOT_B", LINUX_FS_TYPE, root_size, "root_b"),
+            take("LINAS_SWAP", SWAP_TYPE, swap_size, "swap"),
         ]
         # Keep the data partition MiB-aligned so it maps cleanly onto block writes.
         data_sectors = ((self.last_usable - start + 1) // 2048) * 2048
-        if data_sectors < 2 * 1024 * 1024:
-            raise SystemExit("data partition would be smaller than 1 GiB")
+        minimum = (512 * 1024 * 1024 // 512) if preset == "compact" else (2 * 1024 * 1024)
+        if data_sectors < minimum:
+            raise SystemExit("data partition is too small for the selected layout")
         self.parts.append({"name": "LINAS_DATA", "type": LINUX_FS_TYPE, "start": start,
                            "end": start + data_sectors - 1, "role": "data", "unique": str(uuid.uuid4())})
         self.disk_guid = str(uuid.uuid4())
         self.by_role = {p["role"]: p for p in self.parts}
+
+    def bytes_of(self, role: str) -> int:
+        part = self.by_role[role]
+        return (part["end"] - part["start"] + 1) * 512
 
 
 def gpt_entry_bytes(part: dict) -> bytes:
@@ -398,13 +512,14 @@ def copy_tree(src: Path, dst: Path, *, skip: set[str] | None = None) -> None:
             copy_file(path, target)
 
 
-def stage_overlay(layout: Layout, fs_uuids: dict[str, str]) -> tuple[Path, dict, dict]:
+def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict) -> tuple[Path, dict, dict]:
     overlay = BUILD / "overlay"
     if overlay.exists():
         shutil.rmtree(overlay)
     overlay.mkdir(parents=True)
 
-    extract_packages(overlay)
+    features = profile.get("features", {})
+    extract_packages(overlay, profile)
 
     # Binaries and systemd/dbus integration.
     for name, src, mode in [
@@ -428,13 +543,14 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str]) -> tuple[Path, dict,
     copy_file(ROOT / "packaging/dbus/org.linas.Priv1.conf",
               overlay / "etc/dbus-1/system.d/org.linas.Priv1.conf", 0o644)
 
-    # Kubernetes (k3s): single-binary distribution, enabled on demand from the console.
-    k3s_cache = TOOLS / "k3s"
-    ensure_download(K3S_URL, k3s_cache, K3S_SHA256)
-    copy_file(k3s_cache, overlay / "usr/local/bin/k3s", 0o755)
-    k3s_unit = overlay / "usr/lib/systemd/system/k3s.service"
-    k3s_unit.parent.mkdir(parents=True, exist_ok=True)
-    k3s_unit.write_text("""[Unit]
+    # Kubernetes (k3s): optional heavy component, kept out of the minimal base image.
+    if features.get("k3s", True):
+        k3s_cache = TOOLS / "k3s"
+        ensure_download(K3S_URL, k3s_cache, K3S_SHA256)
+        copy_file(k3s_cache, overlay / "usr/local/bin/k3s", 0o755)
+        k3s_unit = overlay / "usr/lib/systemd/system/k3s.service"
+        k3s_unit.parent.mkdir(parents=True, exist_ok=True)
+        k3s_unit.write_text("""[Unit]
 Description=Lightweight Kubernetes (k3s)
 Documentation=https://docs.k3s.io/
 After=network-online.target
@@ -453,7 +569,7 @@ TasksMax=infinity
 [Install]
 WantedBy=multi-user.target
 """)
-    os.chmod(k3s_unit, 0o644)
+        os.chmod(k3s_unit, 0o644)
 
     # OpenZFS 2.3.9 modules compiled against the exact image kernel.
     zfs_dir = overlay / "usr/lib/modules" / KERNEL_VERSION / "extra"
@@ -478,11 +594,12 @@ WantedBy=multi-user.target
     for src in sorted((ROOT / "branding/wallpapers").glob("*.jpg")):
         copy_file(src, wall_dst / src.name, 0o644)
 
-    # Local vision models and worker (F-41 / F-43).
-    vision_dst = overlay / "usr/share/linas/vision"
-    vision_dst.mkdir(parents=True, exist_ok=True)
-    copy_tree(ROOT / "image/vision", vision_dst)
-    copy_file(ROOT / "image/vision_index.py", overlay / "usr/lib/linas/vision_index.py", 0o755)
+    # Local vision models and worker (F-41 / F-43): optional OCR runtime.
+    if features.get("vision", True):
+        vision_dst = overlay / "usr/share/linas/vision"
+        vision_dst.mkdir(parents=True, exist_ok=True)
+        copy_tree(ROOT / "image/vision", vision_dst)
+        copy_file(ROOT / "image/vision_index.py", overlay / "usr/lib/linas/vision_index.py", 0o755)
 
     # Nginx reverse proxy and TLS.
     (overlay / "etc/nginx/nginx.conf").write_text(
@@ -544,40 +661,42 @@ WantedBy=multi-user.target
     copy_file(ROOT / "packaging/nfs/exports", overlay / "etc/exports", 0o644)
     copy_file(ROOT / "packaging/nfs/linas.exports",
               overlay / "etc/exports.d/linas.exports", 0o644)
-    copy_file(ROOT / "packaging/docker/daemon.json", overlay / "etc/docker/daemon.json", 0o644)
+    if features.get("docker", True):
+        copy_file(ROOT / "packaging/docker/daemon.json", overlay / "etc/docker/daemon.json", 0o644)
     copy_file(ROOT / "packaging/avahi/linas.service",
               overlay / "etc/avahi/services/linas.service", 0o644)
     apparmor_local = overlay / "etc/apparmor.d/local"
     apparmor_local.mkdir(parents=True, exist_ok=True)
     (apparmor_local / "usr.sbin.chronyd").write_text("# Managed by LINAS\n")
     (apparmor_local / "usr.sbin.chronyd").chmod(0o644)
-    # ClamAV profiles confine scans to package paths; NAS scanning needs /mnt.
-    for profile in ["usr.sbin.clamd", "usr.bin.freshclam"]:
-        target = overlay / "etc/apparmor.d" / profile
-        if target.exists():
-            target.unlink()
-    (overlay / "etc/clamav").mkdir(parents=True, exist_ok=True)
-    (overlay / "etc/clamav/clamd.conf").write_text(
-        "# Managed by LINAS\n"
-        "LocalSocket /run/clamav/clamd.ctl\n"
-        "LocalSocketGroup clamav\n"
-        "LocalSocketMode 660\n"
-        "User clamav\n"
-        "DatabaseDirectory /var/lib/clamav\n"
-        "LogFile /var/log/clamav/clamd.log\n"
-        "Foreground true\n"
-        "StreamMaxLength 256M\n"
-    )
-    (overlay / "etc/clamav/clamd.conf").chmod(0o644)
-    (overlay / "etc/clamav/freshclam.conf").write_text(
-        "# Managed by LINAS\n"
-        "DatabaseDirectory /var/lib/clamav\n"
-        "UpdateLogFile /var/log/clamav/freshclam.log\n"
-        "DatabaseOwner clamav\n"
-        "DatabaseMirror database.clamav.net\n"
-        "NotifyClamd /etc/clamav/clamd.conf\n"
-    )
-    (overlay / "etc/clamav/freshclam.conf").chmod(0o644)
+    if features.get("clamav", True):
+        # ClamAV profiles confine scans to package paths; NAS scanning needs /mnt.
+        for profile in ["usr.sbin.clamd", "usr.bin.freshclam"]:
+            target = overlay / "etc/apparmor.d" / profile
+            if target.exists():
+                target.unlink()
+        (overlay / "etc/clamav").mkdir(parents=True, exist_ok=True)
+        (overlay / "etc/clamav/clamd.conf").write_text(
+            "# Managed by LINAS\n"
+            "LocalSocket /run/clamav/clamd.ctl\n"
+            "LocalSocketGroup clamav\n"
+            "LocalSocketMode 660\n"
+            "User clamav\n"
+            "DatabaseDirectory /var/lib/clamav\n"
+            "LogFile /var/log/clamav/clamd.log\n"
+            "Foreground true\n"
+            "StreamMaxLength 256M\n"
+        )
+        (overlay / "etc/clamav/clamd.conf").chmod(0o644)
+        (overlay / "etc/clamav/freshclam.conf").write_text(
+            "# Managed by LINAS\n"
+            "DatabaseDirectory /var/lib/clamav\n"
+            "UpdateLogFile /var/log/clamav/freshclam.log\n"
+            "DatabaseOwner clamav\n"
+            "DatabaseMirror database.clamav.net\n"
+            "NotifyClamd /etc/clamav/clamd.conf\n"
+        )
+        (overlay / "etc/clamav/freshclam.conf").chmod(0o644)
     (overlay / "etc/linas").mkdir(parents=True, exist_ok=True)
     update_pub = ROOT / "image/keys/update.pub"
     if not update_pub.exists():
@@ -596,11 +715,12 @@ WantedBy=multi-user.target
     (overlay / "etc/ssh/sshd_config.d/linas.conf").write_text(
         "# Managed by LINAS. Do not edit.\n")
     (overlay / "etc/ssh/sshd_config.d/linas.conf").chmod(0o644)
-    libvirt_net = overlay / "etc/libvirt/qemu/networks/default.xml"
-    libvirt_net.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(overlay / "usr/share/libvirt/networks/default.xml", libvirt_net)
-    libvirt_autostart = overlay / "etc/libvirt/qemu/networks/autostart"
-    libvirt_autostart.mkdir(parents=True, exist_ok=True)
+    if features.get("libvirt", True):
+        libvirt_net = overlay / "etc/libvirt/qemu/networks/default.xml"
+        libvirt_net.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(overlay / "usr/share/libvirt/networks/default.xml", libvirt_net)
+        libvirt_autostart = overlay / "etc/libvirt/qemu/networks/autostart"
+        libvirt_autostart.mkdir(parents=True, exist_ok=True)
 
     # Account database, host identity, mounts and timezone.
     append_users()
@@ -647,20 +767,41 @@ WantedBy=multi-user.target
     ]:
         (overlay / d).mkdir(parents=True, exist_ok=True)
     wants = overlay / "etc/systemd/system/multi-user.target.wants"
-    for unit in [
+    optional_units = {
+        "docker.service": "docker", "docker.socket": "docker",
+        "libvirtd.service": "libvirt", "aria2-linas.service": "aria2",
+        "clamav-daemon.service": "clamav",
+    }
+    base_units = [
         "linasd.service", "linasd-priv.service", "linas-tls-init.service",
         "linas-zfs-load.service", "linas-webdav.service", "nginx.service",
         "chrony.service", "smbd.service", "nmbd.service", "nfs-server.service",
-        "docker.service", "libvirtd.service", "avahi-daemon.service", "ssh.service",
-        "aria2-linas.service", "nftables.service", "clamav-daemon.service",
+        "avahi-daemon.service", "ssh.service", "nftables.service",
         "linas-iscsi-load.service",
-    ]:
+    ]
+    for unit in base_units:
+        if not (overlay / "usr/lib/systemd/system" / unit).exists():
+            continue
+        link = wants / unit
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(f"/usr/lib/systemd/system/{unit}")
+    for unit, feature in optional_units.items():
+        if not features.get(feature, False):
+            continue
+        if not (overlay / "usr/lib/systemd/system" / unit).exists():
+            continue
         link = wants / unit
         if link.exists() or link.is_symlink():
             link.unlink()
         link.symlink_to(f"/usr/lib/systemd/system/{unit}")
     sockets = overlay / "etc/systemd/system/sockets.target.wants"
     for unit in ["docker.socket", "rpcbind.socket"]:
+        feature = optional_units.get(unit)
+        if feature and not features.get(feature, True):
+            continue
+        if not (overlay / "usr/lib/systemd/system" / unit).exists():
+            continue
         link = sockets / unit
         if link.exists() or link.is_symlink():
             link.unlink()
@@ -668,9 +809,10 @@ WantedBy=multi-user.target
     symlinks = {
         "/etc/localtime": "/usr/share/zoneinfo/Etc/UTC",
         "/etc/systemd/system/systemd-firstboot.service": "/dev/null",
-        "/var/lib/libvirt/images": "/system-data/libvirt/images",
-        "/etc/libvirt/qemu/networks/autostart/default.xml": "/etc/libvirt/qemu/networks/default.xml",
     }
+    if features.get("libvirt", True):
+        symlinks["/var/lib/libvirt/images"] = "/system-data/libvirt/images"
+        symlinks["/etc/libvirt/qemu/networks/autostart/default.xml"] = "/etc/libvirt/qemu/networks/default.xml"
     # Explicit owner/mode metadata for directories and selected files.
     attrs = {
         "/etc": (0, 0, 0o755),
@@ -875,12 +1017,21 @@ def build_rootfs(layout: Layout, overlay: Path, attrs: dict, extra: dict, root_u
     if "Inode:" in out:
         run(["debugfs", "-w", "-R", "rm /lost+found/#12", rootfs])
     run(["e2fsck", "-f", "-n", rootfs])
-    run(["truncate", "-s", "8G", rootfs])
+    root_bytes = layout.bytes_of("root_a")
+    run(["truncate", "-s", str(root_bytes), rootfs])
     run(["resize2fs", rootfs])
     run(["tune2fs", "-U", root_uuid, "-L", "LINAS_ROOT_A", rootfs])
     inject_overlay(rootfs, overlay, attrs, extra)
     e2fsck_fix(rootfs)
     run(["e2fsck", "-f", "-n", rootfs])
+    stats = run(["debugfs", "-R", "stats", rootfs], capture=True)
+    block_count = int(re.search(r"Block count:\s+(\d+)", stats).group(1))
+    free_blocks = int(re.search(r"Free blocks:\s+(\d+)", stats).group(1))
+    block_size = int(re.search(r"Block size:\s+(\d+)", stats).group(1))
+    used_mib = (block_count - free_blocks) * block_size // MIB
+    print(f"rootfs data usage: {used_mib} MiB / {root_bytes // MIB} MiB", flush=True)
+    if used_mib * MIB > root_bytes * 0.92:
+        raise RuntimeError("rootfs exceeds safe capacity of ROOT_A; use a larger layout or smaller profile")
     return rootfs
 
 
@@ -922,7 +1073,7 @@ def build_other_fs(layout: Layout, fs_uuids: dict[str, str]) -> dict[str, Path]:
     root_b = BUILD / "root_b.ext4"
     if root_b.exists():
         root_b.unlink()
-    run(["truncate", "-s", "8G", root_b])
+    run(["truncate", "-s", str(layout.bytes_of("root_b")), root_b])
     run(["mke2fs", "-q", "-t", "ext4", "-F", "-L", "LINAS_ROOT_B", "-U", fs_uuids["root_b"], root_b])
     run(["e2fsck", "-f", "-n", root_b])
     result["root_b"] = root_b
@@ -930,7 +1081,7 @@ def build_other_fs(layout: Layout, fs_uuids: dict[str, str]) -> dict[str, Path]:
     swap = BUILD / "swap.img"
     if swap.exists():
         swap.unlink()
-    run(["truncate", "-s", "2G", swap])
+    run(["truncate", "-s", str(layout.bytes_of("swap")), swap])
     run(["mkswap", "-L", "LINAS_SWAP", "-U", fs_uuids["swap"], swap])
 
     esp_a = BUILD / "esp_a.fat"
@@ -939,7 +1090,7 @@ def build_other_fs(layout: Layout, fs_uuids: dict[str, str]) -> dict[str, Path]:
                               (esp_b, "LINAS_ESP_B", fs_uuids["esp_b_bit"])]:
         if img.exists():
             img.unlink()
-        run(["truncate", "-s", "1G", img])
+        run(["truncate", "-s", str(layout.bytes_of("esp_a")), img])
         run([PKG / "sbin/mkfs.vfat", "-F", "32", "-n", label, "-i", volid, img])
     return {"root_b": root_b, "swap": swap, "esp_a": esp_a, "esp_b": esp_b}
 
@@ -1005,7 +1156,7 @@ def blkid_at(disk: Path, part: dict, tag: str) -> str:
     return out.strip()
 
 
-def verify_disk(disk: Path, layout: Layout) -> dict:
+def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
     validate_gpt(disk, layout)
     report = {}
     expected = {"esp_a": ("vfat", "LINAS_ESP_A"), "esp_b": ("vfat", "LINAS_ESP_B"),
@@ -1028,52 +1179,65 @@ def verify_disk(disk: Path, layout: Layout) -> dict:
     whole = run(["blkid", "-p", "-o", "value", "-s", "PTTYPE", disk], capture=True).strip()
     if whole != "gpt":
         raise RuntimeError(f"whole-disk PTTYPE expected gpt, got {whole!r}")
-    # Confirm critical rootfs paths exist after injection.
-    for path in ["/usr/lib/linas/linasd", "/usr/lib/linas/linasd-priv", "/usr/lib/linas/linas-tls-init",
-                 "/usr/lib/systemd/system/linasd.service", "/usr/lib/systemd/system/linasd-priv.service",
-                 "/usr/lib/systemd/system/linas-tls-init.service",
-                 "/etc/systemd/system/multi-user.target.wants/linasd.service",
-                 "/etc/systemd/system/multi-user.target.wants/linasd-priv.service",
-                 "/etc/systemd/system/multi-user.target.wants/linas-tls-init.service",
-                 "/etc/systemd/system/multi-user.target.wants/nginx.service",
-                 "/etc/systemd/system/multi-user.target.wants/chrony.service",
-                 "/etc/nginx/nginx.conf", "/etc/nginx/conf.d/linas.conf",
-                 "/etc/chrony/chrony.conf", "/etc/chrony/chrony.keys",
-                 "/usr/sbin/chronyd", "/usr/bin/chronyc", "/usr/sbin/nginx",
-                 "/usr/lib/x86_64-linux-gnu/libedit.so.2", "/etc/fstab",
-                 "/usr/lib/modules/6.12.122+deb13-amd64/extra/zfs.ko",
-                 "/usr/lib/modules/6.12.122+deb13-amd64/extra/spl.ko",
-                 "/usr/share/linas/web/index.html", "/usr/share/linas/web/app.js",
-                 "/usr/share/linas/web/style.css",
-                 "/usr/sbin/smbd", "/usr/bin/docker", "/usr/sbin/exportfs", "/usr/sbin/rpc.nfsd",
-                 "/usr/bin/rclone", "/usr/bin/restic", "/usr/sbin/dockerd",
-                 "/usr/sbin/libvirtd", "/usr/bin/qemu-system-x86_64",
-                 "/usr/bin/virsh", "/usr/sbin/nft",
-                 "/usr/sbin/sshd", "/usr/sbin/avahi-daemon", "/usr/bin/aria2c", "/usr/bin/setfacl",
-                 "/usr/share/linas/web/desktop.js", "/usr/share/linas/web/desktop.css",
-                 "/usr/sbin/vsftpd", "/usr/sbin/netatalk", "/usr/sbin/afpd", "/usr/bin/rsync",
-                 "/usr/local/bin/k3s", "/usr/lib/systemd/system/k3s.service",
-                 "/usr/bin/tesseract", "/usr/share/tesseract-ocr/5/tessdata/chi_sim.traineddata",
-                 "/usr/share/tesseract-ocr/5/tessdata/eng.traineddata",
-                 "/usr/lib/systemd/system/linas-webdav.service",
-                 "/usr/lib/systemd/system/linas-zfs-load.service",
-                 "/usr/lib/systemd/system/aria2-linas.service",
-                 "/etc/nginx/conf.d/linas.conf", "/etc/nginx/conf.d/linas-webdav.conf",
-                 "/etc/nginx/linas/http-listen.inc", "/etc/nginx/linas/https-listen.inc",
-                 "/etc/nginx/linas/https-redirect.inc", "/etc/linas/ports.json",
-                 "/usr/share/backgrounds/linas/linas-night-peaks.jpg",
-                 "/etc/samba/smb.conf", "/etc/samba/linas/linas.conf",
-                 "/etc/exports", "/etc/docker/daemon.json",
-                 "/etc/ssh/sshd_config",
-                 "/etc/dbus-1/system.d/org.linas.Priv1.conf",
-                 "/usr/bin/targetcli", "/usr/sbin/minidlnad", "/usr/bin/ffmpeg",
-                 "/usr/sbin/clamd", "/usr/bin/clamscan", "/usr/bin/freshclam",
-                 "/usr/bin/certbot", "/usr/bin/docker-compose", "/usr/share/novnc/vnc.html",
-                 "/etc/clamav/clamd.conf", "/etc/clamav/freshclam.conf",
-                 "/etc/linas/update.pub", "/etc/minidlna.conf", "/etc/tmpfiles.d/linas.conf",
-                 "/usr/lib/systemd/system/linas-iscsi-load.service",
-                 "/etc/systemd/system/multi-user.target.wants/clamav-daemon.service",
-                 "/etc/systemd/system/multi-user.target.wants/linas-iscsi-load.service"]:
+    required = [
+        "/usr/lib/linas/linasd", "/usr/lib/linas/linasd-priv", "/usr/lib/linas/linas-tls-init",
+        "/usr/lib/systemd/system/linasd.service", "/usr/lib/systemd/system/linasd-priv.service",
+        "/usr/lib/systemd/system/linas-tls-init.service",
+        "/etc/systemd/system/multi-user.target.wants/linasd.service",
+        "/etc/systemd/system/multi-user.target.wants/linasd-priv.service",
+        "/etc/systemd/system/multi-user.target.wants/linas-tls-init.service",
+        "/etc/systemd/system/multi-user.target.wants/nginx.service",
+        "/etc/systemd/system/multi-user.target.wants/chrony.service",
+        "/etc/nginx/nginx.conf", "/etc/nginx/conf.d/linas.conf",
+        "/etc/chrony/chrony.conf", "/etc/chrony/chrony.keys",
+        "/usr/sbin/chronyd", "/usr/bin/chronyc", "/usr/sbin/nginx",
+        "/etc/fstab",
+        "/usr/lib/modules/6.12.122+deb13-amd64/extra/zfs.ko",
+        "/usr/lib/modules/6.12.122+deb13-amd64/extra/spl.ko",
+        "/usr/share/linas/web/index.html", "/usr/share/linas/web/app.js",
+        "/usr/share/linas/web/style.css", "/usr/share/linas/web/desktop.js",
+        "/usr/share/linas/web/desktop.css",
+        "/usr/sbin/smbd", "/usr/sbin/exportfs", "/usr/sbin/rpc.nfsd",
+        "/usr/sbin/nft", "/usr/sbin/sshd", "/usr/sbin/avahi-daemon",
+        "/usr/bin/setfacl", "/usr/bin/rsync", "/usr/bin/targetcli",
+        "/usr/lib/systemd/system/linas-webdav.service",
+        "/usr/lib/systemd/system/linas-zfs-load.service",
+        "/usr/lib/systemd/system/linas-iscsi-load.service",
+        "/etc/nginx/conf.d/linas-webdav.conf",
+        "/etc/nginx/linas/http-listen.inc", "/etc/nginx/linas/https-listen.inc",
+        "/etc/nginx/linas/https-redirect.inc", "/etc/linas/ports.json",
+        "/usr/share/backgrounds/linas/linas-night-peaks.jpg",
+        "/etc/samba/smb.conf", "/etc/samba/linas/linas.conf",
+        "/etc/exports", "/etc/ssh/sshd_config",
+        "/etc/dbus-1/system.d/org.linas.Priv1.conf",
+        "/etc/linas/update.pub", "/etc/tmpfiles.d/linas.conf",
+        "/etc/systemd/system/multi-user.target.wants/linas-iscsi-load.service",
+    ]
+    features = profile.get("features", {})
+    optional = {
+        "docker": ["/usr/bin/docker", "/usr/sbin/dockerd", "/usr/bin/docker-compose", "/etc/docker/daemon.json",
+                   "/etc/systemd/system/multi-user.target.wants/docker.service"],
+        "libvirt": ["/usr/sbin/libvirtd", "/usr/bin/qemu-system-x86_64", "/usr/bin/virsh",
+                    "/etc/systemd/system/multi-user.target.wants/libvirtd.service"],
+        "k3s": ["/usr/local/bin/k3s", "/usr/lib/systemd/system/k3s.service"],
+        "vision": ["/usr/bin/tesseract", "/usr/share/tesseract-ocr/5/tessdata/chi_sim.traineddata",
+                   "/usr/share/tesseract-ocr/5/tessdata/eng.traineddata"],
+        "ffmpeg": ["/usr/bin/ffmpeg"],
+        "clamav": ["/usr/sbin/clamd", "/usr/bin/clamscan", "/usr/bin/freshclam",
+                   "/etc/clamav/clamd.conf", "/etc/clamav/freshclam.conf",
+                   "/etc/systemd/system/multi-user.target.wants/clamav-daemon.service"],
+        "aria2": ["/usr/bin/aria2c", "/usr/lib/systemd/system/aria2-linas.service"],
+        "minidlna": ["/usr/sbin/minidlnad", "/etc/minidlna.conf"],
+        "certbot": ["/usr/bin/certbot", "/usr/share/novnc/vnc.html"],
+    }
+    for feature, paths in optional.items():
+        if features.get(feature, True):
+            required.extend(paths)
+    # Optional extra daemons installed by the full factory image.
+    if profile.get("all_packages"):
+        required.extend(["/usr/bin/rclone", "/usr/bin/restic", "/usr/sbin/vsftpd",
+                         "/usr/sbin/netatalk", "/usr/sbin/afpd", "/usr/lib/x86_64-linux-gnu/libedit.so.2"])
+    for path in required:
         code = f"stat {path}"
         out = run(["debugfs", "-R", code, BUILD / "rootfs.ext4"], capture=True)
         if "Inode:" not in out:
@@ -1083,10 +1247,19 @@ def verify_disk(disk: Path, layout: Layout) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--size-gib", type=int, default=32)
+    parser.add_argument("--profile", choices=["minimal", "full"], default="minimal",
+                        help="minimal = lean NAS system (default, 8 GiB compact); full = offline factory image")
+    parser.add_argument("--layout", choices=["compact", "factory"], default=None,
+                        help="compact = small system disk; factory = 32 GiB six-partition test image")
+    parser.add_argument("--size-gib", type=int, default=None)
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--no-compress", action="store_true")
     args = parser.parse_args()
+    profile = load_profile(args.profile)
+    layout_mode = args.layout or ("factory" if args.profile == "full" else "compact")
+    if args.profile == "full" and layout_mode != "factory":
+        raise SystemExit("full profile requires --layout factory (8 GiB reserved root slots)")
+    size_gib = args.size_gib if args.size_gib is not None else (32 if layout_mode == "factory" else 8)
     BUILD.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
     ensure_base()
@@ -1094,7 +1267,7 @@ def main() -> None:
     if not args.skip_build:
         build_release()
 
-    layout = Layout(args.size_gib)
+    layout = Layout(size_gib, layout_mode)
     fs_uuids = {
         "root_a": str(uuid.uuid4()),
         "root_b": str(uuid.uuid4()),
@@ -1112,7 +1285,7 @@ def main() -> None:
     )
     efi = build_uki(layout)
     verify_uki(efi)
-    overlay, attrs, extra = stage_overlay(layout, fs_uuids)
+    overlay, attrs, extra = stage_overlay(layout, fs_uuids, profile)
     rootfs = build_rootfs(layout, overlay, attrs, extra, fs_uuids["root_a"])
     data_fs = build_data_fs(layout, fs_uuids["data"])
     others = build_other_fs(layout, fs_uuids)
@@ -1131,9 +1304,10 @@ def main() -> None:
     write_partition(disk, parts["root_b"], others["root_b"])
     write_partition(disk, parts["swap"], others["swap"])
     write_partition(disk, parts["data"], data_fs)
-    report = verify_disk(disk, layout)
+    report = verify_disk(disk, layout, profile)
 
-    out_base = OUT / f"linas-0.1.0-amd64-{args.size_gib}g"
+    suffix = f"{args.profile}-{size_gib}g" if args.profile != "full" or layout_mode != "factory" else f"{size_gib}g"
+    out_base = OUT / f"linas-0.1.0-amd64-{suffix}"
     raw_sha = sha256_file(disk)
     lines = [f"raw_sha256={raw_sha}", f"raw_bytes={layout.total_bytes}", f"disk_guid={layout.disk_guid}"]
     for p in layout.parts:

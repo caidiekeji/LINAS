@@ -51,13 +51,22 @@ LINAS/
 ## 刷机镜像
 
 可直接写入 U 盘/系统盘并经 x86_64 UEFI 启动的镜像构建脚本、产物校验值、写入步骤与已验证范围见
-[image/README.md](image/README.md)。构建命令：
+[image/README.md](image/README.md)。主流 NAS 设计调研与本轮精简整改记录见
+[doc/NAS主流设计调研与整改方案-2026-12-23.md](doc/NAS主流设计调研与整改方案-2026-12-23.md)。
+
+默认构建精简 NAS 基础系统（8 GiB 系统盘布局，根文件系统约 890 MiB）：
 
 ```bash
-python3 image/build.py --size-gib 32
+python3 image/build.py
+# 产物：image/out/linas-0.1.0-amd64-minimal-8g.img.gz
 ```
 
-产物输出到 `image/out/linas-0.1.0-amd64-32g.img.gz`（解压后 32 GiB raw 镜像）。
+需要包含 Docker/QEMU/k3s/OCR/媒体/杀毒等离线组件的工厂整机测试镜像时使用：
+
+```bash
+python3 image/build.py --profile full --layout factory --size-gib 32
+# 产物：image/out/linas-0.1.0-amd64-32g.img.gz
+```
 
 ## 开发与运行
 
