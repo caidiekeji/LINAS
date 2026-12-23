@@ -26,9 +26,9 @@ docker run --rm \
   debian:trixie bash -euxo pipefail -c '
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources
     cat > /etc/apt/sources.list.d/linas-ci.list <<'EOF_SOURCES'
-deb https://deb.debian.org/debian trixie main contrib non-free-firmware
-deb https://deb.debian.org/debian trixie-updates main contrib non-free-firmware
-deb https://deb.debian.org/debian-security trixie-security main contrib non-free-firmware
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie main contrib non-free-firmware
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-updates main contrib non-free-firmware
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian-security trixie-security main contrib non-free-firmware
 EOF_SOURCES
     apt-get update
     apt-get install -y --no-install-recommends ca-certificates python3
