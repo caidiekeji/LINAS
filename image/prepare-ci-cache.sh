@@ -24,8 +24,12 @@ docker run --rm \
   -e DEBIAN_FRONTEND=noninteractive \
   -e KERNEL_VERSION="${KERNEL_VERSION}" \
   debian:trixie bash -euxo pipefail -c '
-    printf "deb https://deb.debian.org/debian-security trixie-security main\n" \
-      > /etc/apt/sources.list.d/trixie-security.list
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources
+    cat > /etc/apt/sources.list.d/linas-ci.list <<'EOF_SOURCES'
+deb https://deb.debian.org/debian trixie main contrib non-free-firmware
+deb https://deb.debian.org/debian trixie-updates main contrib non-free-firmware
+deb https://deb.debian.org/debian-security trixie-security main contrib non-free-firmware
+EOF_SOURCES
     apt-get update
     apt-get install -y --no-install-recommends ca-certificates python3
 
