@@ -56,14 +56,15 @@ PY
 
     ZFS_VERSION="$(awk -F= "/^PACKAGE_VERSION=/{gsub(/\"/,\"\",\$2);print \$2}" /usr/src/zfs-*/dkms.conf | head -1)"
     test -n "${ZFS_VERSION}"
-    dkms add -m zfs -v "${ZFS_VERSION}" || true
-    dkms build -m zfs -v "${ZFS_VERSION}" -k "${KERNEL_VERSION}" --force
-
-    MODDIR="/var/lib/dkms/zfs/${ZFS_VERSION}/${KERNEL_VERSION}/module"
-    find "${MODDIR}" -name "*.ko" -type f -exec cp -f {} "image/.cache/zfs-modules/${KERNEL_VERSION}/" \;
-    if ! compgen -G "image/.cache/zfs-modules/${KERNEL_VERSION}/*.ko" >/dev/null; then
-      find '/var/lib/dkms/zfs' -name "*.ko.zst" -type f -print0 \
-        | while IFS= read -r -d "" f; do zstd -d -f "$f" -o "image/.cache/zfs-modules/${KERNEL_VERSION}/$(basename "${f%.zst}")"; done
+    MODDIR="/var/lib/dkms/zfs/${ZFS_VERSION}/build/module"
+    if [ ! -f "${MODDIR}/zfs.ko" ] || [ ! -f "${MODDIR}/spl.ko" ]; then
+      dkms add -m zfs -v "${ZFS_VERSION}" || true
+      dkms build -m zfs -v "${ZFS_VERSION}" -k "${KERNEL_VERSION}" --force
+    fi
+    cp -f "${MODDIR}/zfs.ko" "${MODDIR}/spl.ko" "image/.cache/zfs-modules/${KERNEL_VERSION}/"
+    if [ ! -f "image/.cache/zfs-modules/${KERNEL_VERSION}/zfs.ko" ] || [ ! -f "image/.cache/zfs-modules/${KERNEL_VERSION}/spl.ko" ]; then
+      find '/var/lib/dkms/zfs' -name "*.ko.xz" -type f -print0 \
+        | while IFS= read -r -d "" f; do xz -dc "$f" > "image/.cache/zfs-modules/${KERNEL_VERSION}/$(basename "${f%.xz}")"; done
     fi
     ls -lh "image/.cache/zfs-modules/${KERNEL_VERSION}"/*.ko
     test -f "image/.cache/zfs-modules/${KERNEL_VERSION}/spl.ko"
