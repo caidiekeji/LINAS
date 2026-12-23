@@ -33,6 +33,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             e2fsprogs gzip xz-utils curl dpkg-dev python3 python3-pefile python3-cryptography
 
+      - name: Install Python image tooling
+        run: python3 -m pip install --no-cache-dir pefile cryptography
+
       - name: Prepare Debian package cache and ZFS modules
         run: bash image/prepare-ci-cache.sh
 
