@@ -1,0 +1,57 @@
+name: Build LINAS Image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linas-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  minimal-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            e2fsprogs gzip xz-utils curl dpkg-dev python3
+
+      - name: Prepare Debian package cache and ZFS modules
+        run: bash image/prepare-ci-cache.sh
+
+      - name: Build minimal 8 GiB image
+        run: python3 image/build.py --profile minimal --layout compact --size-gib 8
+
+      - name: Verify image artifacts
+        run: |
+          ls -lh image/out
+          cd image/out
+          sha256sum -c linas-0.1.0-amd64-minimal-8g.img.gz.sha256
+          cat linas-0.1.0-amd64-minimal-8g.manifest.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linas-0.1.0-amd64-minimal-8g
+          path: |
+            image/out/linas-0.1.0-amd64-minimal-8g.img.gz
+            image/out/linas-0.1.0-amd64-minimal-8g.img.gz.sha256
+            image/out/linas-0.1.0-amd64-minimal-8g.img.sha256
+            image/out/linas-0.1.0-amd64-minimal-8g.manifest.txt
+          if-no-files-found: error
