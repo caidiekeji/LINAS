@@ -130,6 +130,44 @@ pub async fn preflight(State(state): State<AppState>, Extension(req): Extension<
     let free = crate::p5::free_bytes(&dir).unwrap_or(u64::MAX);
     let space_ok = free >= 1024 * 1024 * 1024;
     check("更新包所在空间", space_ok, if space_ok { format!("可用 {} MiB", free / 1024 / 1024) } else { format!("可用空间不足 1 GiB（剩余 {} MiB）", free / 1024 / 1024) }, &mut blockers, &mut checks);
+    // Verify signature and payload hash during preflight too, so the confirmation screen never claims a bad bundle is installable.
+    let mut signature_valid = false;
+    if manifest_ok && sig_ok && payload_ok {
+        let pubkey = "/etc/linas/update.pub";
+        if !Path::new(pubkey).is_file() { check("更新签名", false, "未配置 /etc/linas/update.pub 更新签名公钥".into(), &mut blockers, &mut checks); }
+        else {
+            let sig_text = tokio::fs::read_to_string(format!("{dir}/manifest.sig")).await.unwrap_or_default(); let sig_text = sig_text.trim().to_string();
+            let sig_bytes = base64::engine::general_purpose::STANDARD.decode(&sig_text).or_else(|_| hex_decode(&sig_text));
+            match sig_bytes {
+                Err(_) => check("更新签名", false, "manifest.sig 不是合法 Base64/Hex".into(), &mut blockers, &mut checks),
+                Ok(bytes) => {
+                    let manifest_path = "/run/linas/preflight.manifest"; let sig_path = "/run/linas/preflight.sig";
+                    let prep = async {
+                        priv_write_file(&state, manifest_path, &manifest_text, 0o644, t).await?;
+                        tokio::fs::write("/tmp/linas-preflight.sig", &bytes).await.map_err(|_| internal(t))?;
+                        let cp = priv_exec(&state, "cp", &["/tmp/linas-preflight.sig".into(), sig_path.into()], None, t).await?;
+                        let _ = tokio::fs::remove_file("/tmp/linas-preflight.sig").await;
+                        if !cp.ok { return Err(ApiError::internal(t)); }
+                        let _ = priv_exec(&state, "chmod", &["0600".into(), sig_path.into()], None, t).await?;
+                        let ed = priv_exec(&state, "openssl", &["pkeyutl".into(), "-verify".into(), "-pubin".into(), "-inkey".into(), pubkey.into(), "-rawin".into(), "-in".into(), manifest_path.into(), "-sigfile".into(), sig_path.into()], None, t).await?;
+                        if ed.ok { return Ok(true); }
+                        let dg = priv_exec(&state, "openssl", &["dgst".into(), "-sha256".into(), "-verify".into(), pubkey.into(), "-signature".into(), sig_path.into(), manifest_path.into()], None, t).await?;
+                        Ok(dg.ok)
+                    }.await;
+                    let _ = tokio::fs::remove_file(manifest_path).await; let _ = tokio::fs::remove_file(sig_path).await;
+                    match prep { Ok(true) => signature_valid = true, Ok(false) => check("更新签名", false, "manifest.sig 验签失败".into(), &mut blockers, &mut checks), Err(_) => check("更新签名", false, "无法完成验签（特权文件写入或 OpenSSL 调用失败）".into(), &mut blockers, &mut checks) }
+                    if signature_valid { check("更新签名", true, "manifest.sig 验签通过".into(), &mut blockers, &mut checks); }
+                }
+            }
+        }
+        let root_check = root_path.clone(); let expected = manifest["sha256"].as_str().unwrap_or("").to_string();
+        let actual = tokio::task::spawn_blocking(move || -> Result<String, std::io::Error> {
+            use std::io::Read; let mut file = std::fs::File::open(&root_check)?; let mut hasher = Sha256::new(); let mut buf = vec![0u8; 1024 * 1024];
+            loop { let n = file.read(&mut buf)?; if n == 0 { break; } hasher.update(&buf[..n]); }
+            Ok(hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect())
+        }).await.unwrap_or(Err(std::io::Error::other("hash task failed")));
+        match actual { Ok(v) if v.eq_ignore_ascii_case(&expected) => check("载荷 SHA-256", true, "根镜像 SHA-256 与 manifest 一致".into(), &mut blockers, &mut checks), Ok(_) => check("载荷 SHA-256", false, "根镜像 SHA-256 与 manifest 不一致".into(), &mut blockers, &mut checks), Err(_) => check("载荷 SHA-256", false, "无法读取根镜像计算 SHA-256".into(), &mut blockers, &mut checks) }
+    }
     if !blockers.is_empty() { return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-PREFLIGHT", "更新预检未通过", blockers.join("；"))); }
     let running_vms: Vec<String> = sqlx::query_scalar("SELECT name FROM vms WHERE state IN ('running','paused')").fetch_all(&state.pool).await.unwrap_or_default();
     let running_apps: Vec<String> = sqlx::query_scalar("SELECT name FROM apps WHERE enabled=1").fetch_all(&state.pool).await.unwrap_or_default();
@@ -139,7 +177,7 @@ pub async fn preflight(State(state): State<AppState>, Extension(req): Extension<
     Ok(Json(json!({
         "preflight_token": token, "expires_in_seconds": 600, "version": version, "from_version": current_version(), "bundle_dir": dir,
         "target_slot": target_slot, "requires_reboot": true, "stop_apps": running_apps, "stop_vms": running_vms, "estimated_downtime_seconds": 180,
-        "checks": checks, "signature_valid": false, "note": "预检报告不等同验签；安装时仍会完整校验签名与 SHA-256"
+        "checks": checks, "signature_valid": signature_valid, "note": "预检已完成验签与载荷 SHA-256 校验；安装时仍会再次校验"
     })))
 }
 

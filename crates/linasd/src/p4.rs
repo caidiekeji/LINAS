@@ -340,7 +340,19 @@ pub async fn ai_index_state(State(state): State<AppState>, Extension(req): Exten
     let active=get_setting(&state.pool,"ai.active_model").await;
     let indexed:i64=sqlx::query_scalar("SELECT COUNT(*) FROM media_photos WHERE indexed_at IS NOT NULL AND indexed_at != ''").fetch_one(&state.pool).await.unwrap_or(0);
     let total:i64=sqlx::query_scalar("SELECT COUNT(*) FROM media_photos").fetch_one(&state.pool).await.unwrap_or(0);
-    Ok(Json(json!({"paused":paused,"active_model_id":active,"indexed":indexed,"total":total,"pending":(total-indexed).max(0)})))
+    // Photos/DLNA-independent media apps have their own app.db; merge its photo index counters so the governance page reflects both control-plane and app scans.
+    let app_db=state.config.data_dir.join("apps").join("photos").join("app.db");
+    let (mut app_total,mut app_indexed)=(0i64,0i64); let mut app_available=false;
+    if app_db.is_file() {
+        let opts=sqlx::sqlite::SqliteConnectOptions::new().filename(&app_db).read_only(true).busy_timeout(Duration::from_secs(1));
+        if let Ok(app_pool)=sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(opts).await {
+            app_available=true;
+            app_total=sqlx::query_scalar("SELECT COUNT(*) FROM media_photos WHERE media_type='photo'").fetch_one(&app_pool).await.unwrap_or(0);
+            app_indexed=sqlx::query_scalar("SELECT COUNT(*) FROM media_photos WHERE media_type='photo' AND indexed_at IS NOT NULL AND indexed_at != ''").fetch_one(&app_pool).await.unwrap_or(0);
+        }
+    }
+    let sum_total=total+app_total; let sum_indexed=indexed+app_indexed;
+    Ok(Json(json!({"paused":paused,"active_model_id":active,"indexed":sum_indexed,"total":sum_total,"pending":(sum_total-sum_indexed).max(0),"host":{"indexed":indexed,"total":total,"pending":(total-indexed).max(0)},"photos_app":{"available":app_available,"indexed":app_indexed,"total":app_total,"pending":(app_total-app_indexed).max(0)}})))
 }
 pub async fn set_ai_index_pause(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(b): NasJson<ConfirmReq>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"apps.manage")?; let paused=if b.confirm=="pause"{true}else if b.confirm=="resume"{false}else{return Err(ApiError::field(t,"confirm","confirm 允许 pause 或 resume"));};

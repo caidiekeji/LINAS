@@ -241,3 +241,18 @@ html[data-theme="dark"] .acc-avatar{background:var(--os-accent-solid);color:var(
 .ge-emergency-card{width:min(760px,100%);max-height:90vh;overflow:auto;box-shadow:0 24px 80px rgba(0,0,0,.28)}
 #gap-body textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 #gap-body .tabs{flex-wrap:wrap}
+
+/* Governance forms and mobile touch targets (shared by capability governance and media modals) */
+.check-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;margin:6px 0 12px}
+.check-line{display:flex;align-items:center;gap:10px;min-height:40px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--surface-muted);font-size:13px;color:var(--text);cursor:pointer}
+.check-line input[type=checkbox]{width:18px;height:18px;min-height:0;flex:0 0 18px;accent-color:var(--accent)}
+.vinfo-label{display:block;font-size:13px;color:var(--muted);margin-top:12px}
+@media(max-width:860px){
+  .check-grid{grid-template-columns:1fr}
+  .check-line{min-height:44px;font-size:14px}
+  .check-line input[type=checkbox]{width:22px;height:22px;flex-basis:22px}
+  .modal input,.modal select,.modal textarea{font-size:16px;min-height:44px}
+  .modal .btn,.modal .btn.sm{min-height:44px}
+  #gap-tabs .tab{min-height:40px}
+  #gap-body .toolbar .btn{min-height:40px}
+}

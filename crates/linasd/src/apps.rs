@@ -324,12 +324,15 @@ pub async fn list_vms(State(state): State<AppState>, Extension(req): Extension<R
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct VmReq { pub name: String, #[serde(default = "default_vcpus")] pub vcpus: i64, #[serde(default = "default_mem")] pub memory_mb: i64, #[serde(default = "default_disk")] pub disk_gb: i64, #[serde(default)] pub iso_path: String, #[serde(default = "default_net")] pub network: String, #[serde(default)] pub start: bool }
+pub struct VmReq { pub name: String, #[serde(default = "default_vcpus")] pub vcpus: i64, #[serde(default = "default_mem")] pub memory_mb: i64, #[serde(default = "default_disk")] pub disk_gb: i64, #[serde(default)] pub iso_path: String, #[serde(default = "default_net")] pub network: String, #[serde(default)] pub start: bool, #[serde(default = "default_vm_firmware")] pub firmware: String, #[serde(default = "default_vm_machine")] pub machine: String, #[serde(default = "default_vm_cpu_mode")] pub cpu_mode: String, #[serde(default)] pub tpm: bool, #[serde(default)] pub autostart: bool }
+fn default_vm_firmware() -> String { "uefi".into() } fn default_vm_machine() -> String { "q35".into() } fn default_vm_cpu_mode() -> String { "host-passthrough".into() }
 fn default_vcpus() -> i64 { 2 } fn default_mem() -> i64 { 2048 } fn default_disk() -> i64 { 20 } fn default_net() -> String { "default".into() }
 
-fn vm_xml(name: &str, vcpus: i64, memory_mb: i64, disk_path: &str, iso_path: &str, network: &str) -> String {
+fn vm_xml(name: &str, vcpus: i64, memory_mb: i64, disk_path: &str, iso_path: &str, network: &str, firmware: &str, machine: &str, cpu_mode: &str, tpm: bool) -> String {
     let iso = if iso_path.is_empty() { String::new() } else { format!("    <disk type='file' device='cdrom'>\n      <driver name='qemu' type='raw'/>\n      <source file='{}'/>\n      <target dev='sda' bus='sata'/>\n      <readonly/>\n    </disk>\n", xml_escape(iso_path)) };
-    format!("<domain type='kvm'>\n  <name>{}</name>\n  <memory unit='MiB'>{memory_mb}</memory>\n  <vcpu>{vcpus}</vcpu>\n  <os>\n    <type arch='x86_64' machine='q35'>hvm</type>\n    <boot dev='cdrom'/>\n    <boot dev='hd'/>\n  </os>\n  <features><acpi/><apic/></features>\n  <cpu mode='host-passthrough' check='none'/>\n  <devices>\n    <disk type='file' device='disk'>\n      <driver name='qemu' type='qcow2' discard='unmap'/>\n      <source file='{}'/>\n      <target dev='vda' bus='virtio'/>\n    </disk>\n{}    <interface type='network'>\n      <source network='{}'/>\n      <model type='virtio'/>\n    </interface>\n    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>\n    <video><model type='virtio'/></video>\n    <console type='pty'/>\n    <serial type='pty'/>\n  </devices>\n</domain>\n", xml_escape(&vm_name(name)), xml_escape(disk_path), iso, xml_escape(network))
+    let os_attr = if firmware == "uefi" { " firmware='efi'" } else { "" };
+    let tpm_xml = if tpm { "    <tpm model='tpm-crb'>\n      <backend type='emulator' version='2.0'/>\n    </tpm>\n" } else { "" };
+    format!("<domain type='kvm'>\n  <name>{}</name>\n  <memory unit='MiB'>{memory_mb}</memory>\n  <vcpu>{vcpus}</vcpu>\n  <os{os_attr}>\n    <type arch='x86_64' machine='{}'>hvm</type>\n    <boot dev='cdrom'/>\n    <boot dev='hd'/>\n  </os>\n  <features><acpi/><apic/></features>\n  <cpu mode='{}' check='none'/>\n  <devices>\n    <disk type='file' device='disk'>\n      <driver name='qemu' type='qcow2' discard='unmap'/>\n      <source file='{}'/>\n      <target dev='vda' bus='virtio'/>\n    </disk>\n{}    <interface type='network'>\n      <source network='{}'/>\n      <model type='virtio'/>\n    </interface>\n{tpm_xml}    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>\n    <video><model type='virtio'/></video>\n    <console type='pty'/>\n    <serial type='pty'/>\n  </devices>\n</domain>\n", xml_escape(&vm_name(name)), xml_escape(machine), xml_escape(cpu_mode), xml_escape(disk_path), iso, xml_escape(network))
 }
 
 pub async fn create_vm(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<VmReq>) -> ApiResult<(StatusCode, Json<Value>)> {
@@ -344,7 +347,11 @@ pub async fn create_vm(State(state): State<AppState>, Extension(req): Extension<
         if !iso.starts_with("/mnt/") && !iso.starts_with("/var/lib/libvirt/images/") { return Err(ApiError::field(trace, "iso_path", "ISO 路径必须位于 /mnt/ 或 /var/lib/libvirt/images/ 下")); }
         if iso.contains("..") || !iso.to_ascii_lowercase().ends_with(".iso") || !std::path::Path::new(&iso).is_file() { return Err(ApiError::field(trace, "iso_path", "ISO 文件不存在或不是 .iso 文件")); }
     }
+    if !matches!(body.firmware.as_str(), "uefi" | "bios") { return Err(ApiError::field(trace, "firmware", "固件类型仅支持 uefi 或 bios")); }
+    if !matches!(body.machine.as_str(), "q35" | "i440fx") { return Err(ApiError::field(trace, "machine", "机型仅支持 q35 或 i440fx")); }
+    if !matches!(body.cpu_mode.as_str(), "host-model" | "host-passthrough") { return Err(ApiError::field(trace, "cpu_mode", "CPU 模式仅支持 host-model 或 host-passthrough")); }
     if !std::path::Path::new("/dev/kvm").exists() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-VM-NO-KVM", "KVM 不可用", "当前主机未提供 /dev/kvm，无法创建硬件加速虚拟机")); }
+    if body.tpm && !std::path::Path::new("/usr/bin/swtpm").exists() && !std::path::Path::new("/usr/sbin/swtpm").exists() && !std::path::Path::new("/usr/bin/swtpm_setup").exists() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-VM-NO-SWTPM", "TPM 2.0 不可用", "当前主机缺少 swtpm，无法创建 TPM 2.0 模拟设备")); }
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM vms WHERE name = ?").bind(&body.name).fetch_optional(&state.pool).await.unwrap_or(None);
     if exists.is_some() { return Err(conflict(trace, "虚拟机名称已存在")); }
     let id = new_id(); let now = iso_now(); let name = vm_name(&body.name);
@@ -352,10 +359,14 @@ pub async fn create_vm(State(state): State<AppState>, Extension(req): Extension<
     let create = priv_exec(&state, "qemu-img", &["create".into(), "-f".into(), "qcow2".into(), disk_path.clone(), format!("{}G", body.disk_gb)], None, trace).await?;
     if !create.ok { return Err(bad_cmd_error(trace, "创建虚拟磁盘", &create)); }
     let xml_path = format!("/run/linas/vm-{id}.xml");
-    let xml = vm_xml(&body.name, body.vcpus, body.memory_mb, &disk_path, &iso, &body.network);
+    let xml = vm_xml(&body.name, body.vcpus, body.memory_mb, &disk_path, &iso, &body.network, &body.firmware, &body.machine, &body.cpu_mode, body.tpm);
     if let Err(error) = priv_write_file(&state, &xml_path, &xml, 0o600, trace).await { let _ = priv_exec(&state, "rm".into(), &["-f".into(), disk_path], None, trace).await; return Err(error); }
     let define = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "define".into(), xml_path.clone()], None, trace).await?;
     if !define.ok { let _ = priv_exec(&state, "rm".into(), &["-f".into(), disk_path], None, trace).await; return Err(bad_cmd_error(trace, "定义虚拟机", &define)); }
+    if body.autostart {
+        let auto = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "autostart".into(), name.clone()], None, trace).await?;
+        if !auto.ok { let _ = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "undefine".into(), name.clone()], None, trace).await; let _ = priv_exec(&state, "rm".into(), &["-f".into(), disk_path], None, trace).await; return Err(bad_cmd_error(trace, "设置虚拟机自动启动", &auto)); }
+    }
     let mut cur_state = "shut off".to_string();
     if body.start {
         let start = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "start".into(), name.clone()], None, trace).await?;
@@ -363,11 +374,20 @@ pub async fn create_vm(State(state): State<AppState>, Extension(req): Extension<
         cur_state = "running".into();
     }
     let vnc = if cur_state == "running" { vnc_port_for(&state, &body.name, trace).await } else { None };
-    sqlx::query("INSERT INTO vms (id, name, vcpus, memory_mb, disk_gb, iso_path, network, vnc_port, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(&id).bind(&body.name).bind(body.vcpus).bind(body.memory_mb).bind(body.disk_gb).bind(&iso).bind(&body.network).bind(vnc).bind(&cur_state).bind(&now).bind(&now)
-        .execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "vms.create", "vm", Some(&id), json!({"name": body.name, "vcpus": body.vcpus, "memory_mb": body.memory_mb, "disk_gb": body.disk_gb})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id": id, "name": body.name, "state": cur_state, "vnc_port": vnc}))))
+    let nics = json!([{"idx":0,"kind":"network","model":"virtio","bridge":body.network,"enabled":true}]);
+    let disks = json!([{"idx":0,"target":"vda","bus":"virtio","format":"qcow2","path":disk_path,"readonly":false}]);
+    let db_ok = async {
+        sqlx::query("INSERT INTO vms (id, name, vcpus, memory_mb, disk_gb, iso_path, network, vnc_port, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(&id).bind(&body.name).bind(body.vcpus).bind(body.memory_mb).bind(body.disk_gb).bind(&iso).bind(&body.network).bind(vnc).bind(&cur_state).bind(&now).bind(&now)
+            .execute(&state.pool).await.map_err(|_| internal(trace))?;
+        sqlx::query("INSERT INTO vm_runtime_configs (vm_id,machine,firmware,cpu_mode,nics_json,disks_json,passthrough_json,tpm,autostart,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+            .bind(&id).bind(&body.machine).bind(&body.firmware).bind(&body.cpu_mode).bind(nics.to_string()).bind(disks.to_string()).bind("[]").bind(i64::from(body.tpm)).bind(i64::from(body.autostart)).bind(&now)
+            .execute(&state.pool).await.map_err(|_| internal(trace))?;
+        Ok::<(), ApiError>(())
+    }.await;
+    if let Err(e) = db_ok { let _ = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "undefine".into(), name.clone(), "--nvram".into()], None, trace).await; let _ = priv_exec(&state, "rm".into(), &["-f".into(), disk_path], None, trace).await; return Err(e); }
+    audit_action(&state, &headers, &ctx, "vms.create", "vm", Some(&id), json!({"name": body.name, "vcpus": body.vcpus, "memory_mb": body.memory_mb, "disk_gb": body.disk_gb, "firmware": body.firmware, "machine": body.machine, "tpm": body.tpm, "autostart": body.autostart})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "name": body.name, "state": cur_state, "vnc_port": vnc, "firmware": body.firmware, "tpm": body.tpm, "autostart": body.autostart}))))
 }
 
 #[derive(Debug, Deserialize)]
