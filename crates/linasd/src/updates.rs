@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 use axum::{
     Extension, Json,
@@ -68,12 +68,118 @@ pub struct ApplyReq {
     pub uki_path: Option<String>,
     pub sha256: Option<String>,
     pub signature_b64: Option<String>,
+    #[serde(default)]
+    pub preflight_token: Option<String>,
     pub confirm: String,
+    #[serde(skip)]
+    pub internal_bypass: bool,
+    #[serde(skip)]
+    pub schedule_id: Option<String>,
+}
+
+struct PreflightEntry { user_id: String, bundle_dir: String, expires_ms: i64, version: String }
+static PREFLIGHTS: LazyLock<Mutex<HashMap<String, PreflightEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+struct ActiveInstall { id: String, version: String, target_slot: String, schedule_id: Option<String>, phase: Arc<Mutex<String>>, cancel: Arc<AtomicBool>, started_at: String }
+static ACTIVE_INSTALL: LazyLock<Mutex<Option<ActiveInstall>>> = LazyLock::new(|| Mutex::new(None));
+struct ActiveGuard { id: String }
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let mut g = ACTIVE_INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|a| a.id == self.id) { *g = None; }
+    }
+}
+fn lock_m<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+fn valid_bundle_path(dir: &str) -> bool { !dir.is_empty() && (dir.starts_with("/system-data/updates/") || dir.starts_with("/mnt/")) && !dir.contains("..") && !dir.contains(['\n','\r','\0']) && dir.len() <= 512 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreflightReq { pub bundle_dir: String, pub current_password: String }
+pub async fn preflight(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<PreflightReq>) -> ApiResult<Json<Value>> {
+    let t = &req.0; require_cap(&ctx, t, "system.manage")?;
+    if !matches!(ctx.effective_role, crate::auth::Role::Admin | crate::auth::Role::Owner) { return Err(ApiError::forbidden(t, "LINAS-AUTHZ-001", "仅管理员或所有者可执行更新预检")); }
+    let hash = ctx.user.password_hash.as_deref().unwrap_or("");
+    if hash.is_empty() || !crate::crypto::verify_password(&body.current_password, hash) { return Err(ApiError::new(t, StatusCode::FORBIDDEN, "LINAS-REAUTH-FAILED", "当前口令验证失败", "执行系统更新前必须输入当前账户口令确认")); }
+    let dir = body.bundle_dir.trim().trim_end_matches('/').to_string();
+    if !valid_bundle_path(&dir) { return Err(ApiError::field(t, "bundle_dir", "更新包目录必须位于 /system-data/updates/ 或 /mnt/")); }
+    let mut checks: Vec<Value> = Vec::new(); let mut blockers: Vec<String> = Vec::new();
+    let mut check = |name: &str, ok: bool, detail: String, blockers: &mut Vec<String>, checks: &mut Vec<Value>| { if !ok { blockers.push(detail.clone()); } checks.push(json!({"name": name, "ok": ok, "detail": detail})); };
+    if Path::new("/system-data/update-pending.json").exists() { check("无待确认更新", false, "已有待确认的更新任务".into(), &mut blockers, &mut checks); } else { check("无待确认更新", true, "无待确认更新".into(), &mut blockers, &mut checks); }
+    if Path::new("/run/linas/recovery-mode").exists() { check("非恢复模式", false, "系统处于恢复模式".into(), &mut blockers, &mut checks); } else { check("非恢复模式", true, "正常系统模式".into(), &mut blockers, &mut checks); }
+    let active = lock_m(&ACTIVE_INSTALL).is_some();
+    check("无并发安装任务", !active, if active { "已有安装任务正在执行".into() } else { "无进行中的安装任务".into() }, &mut blockers, &mut checks);
+    let running_tasks: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM scheduled_task_runs WHERE state='running'").fetch_one(&state.pool).await.unwrap_or(0);
+    check("无运行中计划任务", running_tasks == 0, if running_tasks > 0 { format!("有 {running_tasks} 个计划任务正在运行") } else { "无运行中计划任务".into() }, &mut blockers, &mut checks);
+    let running_backups: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM backup_jobs WHERE state='running'").fetch_one(&state.pool).await.unwrap_or(0);
+    check("无运行中备份", running_backups == 0, if running_backups > 0 { format!("有 {running_backups} 个备份任务正在运行") } else { "无运行中备份".into() }, &mut blockers, &mut checks);
+    let battery = crate::p5::ups_on_battery();
+    check("UPS 供电状态", !battery, if battery { "UPS 正在电池供电".into() } else { "市电供电或未配置 UPS".into() }, &mut blockers, &mut checks);
+    let manifest_text = tokio::fs::read_to_string(format!("{dir}/manifest.json")).await.unwrap_or_default();
+    let manifest: Value = serde_json::from_str(&manifest_text).unwrap_or(json!({}));
+    let manifest_ok = !manifest_text.is_empty() && manifest.is_object();
+    check("manifest.json 可读", manifest_ok, if manifest_ok { "manifest.json 有效".into() } else { "缺少或无法解析 manifest.json".into() }, &mut blockers, &mut checks);
+    let version = manifest["version"].as_str().unwrap_or("").to_string();
+    let sig_ok = Path::new(&format!("{dir}/manifest.sig")).is_file();
+    check("签名文件存在", sig_ok, if sig_ok { "manifest.sig 存在".into() } else { "缺少 manifest.sig".into() }, &mut blockers, &mut checks);
+    let resolve = |p: &str| -> String { if p.starts_with('/') { p.to_string() } else { format!("{}/{}", dir, p) } };
+    let root_path = resolve(manifest["root_image"].as_str().unwrap_or("")); let uki_path = resolve(manifest["uki"].as_str().unwrap_or(""));
+    let payload_ok = !version.is_empty() && manifest["sha256"].as_str().is_some_and(|v| v.len() == 64) && !root_path.contains("..") && !uki_path.contains("..") && Path::new(&root_path).is_file() && Path::new(&uki_path).is_file() && root_path.len() <= 512 && uki_path.len() <= 512;
+    check("更新包文件完整", payload_ok, if payload_ok { "root_image 与 uki 存在且路径合法".into() } else { "manifest 不完整，或 root_image / uki 缺失、路径非法".into() }, &mut blockers, &mut checks);
+    let (active_slot, _) = slot_from_cmdline(); let target_slot = if active_slot == "A" { "B" } else { "A" };
+    let target_dev = format!("/dev/disk/by-partlabel/LINAS_ROOT_{target_slot}"); let slot_ok = Path::new(&target_dev).exists();
+    check("非活动槽位可用", slot_ok, if slot_ok { format!("目标槽位 {target_slot} 存在且非当前槽") } else { format!("目标槽位 {target_slot} 不存在") }, &mut blockers, &mut checks);
+    let free = crate::p5::free_bytes(&dir).unwrap_or(u64::MAX);
+    let space_ok = free >= 1024 * 1024 * 1024;
+    check("更新包所在空间", space_ok, if space_ok { format!("可用 {} MiB", free / 1024 / 1024) } else { format!("可用空间不足 1 GiB（剩余 {} MiB）", free / 1024 / 1024) }, &mut blockers, &mut checks);
+    if !blockers.is_empty() { return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-PREFLIGHT", "更新预检未通过", blockers.join("；"))); }
+    let running_vms: Vec<String> = sqlx::query_scalar("SELECT name FROM vms WHERE state IN ('running','paused')").fetch_all(&state.pool).await.unwrap_or_default();
+    let running_apps: Vec<String> = sqlx::query_scalar("SELECT name FROM apps WHERE enabled=1").fetch_all(&state.pool).await.unwrap_or_default();
+    let token = new_id(); let expires_ms = chrono::Utc::now().timestamp_millis() + 10 * 60 * 1000;
+    { let mut p = lock_m(&PREFLIGHTS); p.retain(|_, v| v.expires_ms > chrono::Utc::now().timestamp_millis()); p.insert(token.clone(), PreflightEntry { user_id: ctx.user.id.clone(), bundle_dir: dir.clone(), expires_ms, version: version.clone() }); if p.len() > 16 { let oldest = p.iter().min_by_key(|(_, v)| v.expires_ms).map(|(k, _)| k.clone()); if let Some(k) = oldest { p.remove(&k); } } }
+    audit_action(&state, &headers, &ctx, "updates.preflight", "update", None, json!({"version": version, "target_slot": target_slot, "blockers": 0})).await;
+    Ok(Json(json!({
+        "preflight_token": token, "expires_in_seconds": 600, "version": version, "from_version": current_version(), "bundle_dir": dir,
+        "target_slot": target_slot, "requires_reboot": true, "stop_apps": running_apps, "stop_vms": running_vms, "estimated_downtime_seconds": 180,
+        "checks": checks, "signature_valid": false, "note": "预检报告不等同验签；安装时仍会完整校验签名与 SHA-256"
+    })))
+}
+
+pub async fn install_job_active(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let t = &req.0; require_cap(&ctx, t, "monitor.read")?;
+    let g = lock_m(&ACTIVE_INSTALL);
+    Ok(Json(match g.as_ref() { Some(a) => json!({"active": true, "id": a.id, "version": a.version, "target_slot": a.target_slot, "phase": lock_m(&a.phase).clone(), "cancellable": lock_m(&a.phase).as_str() == "writing", "cancel_requested": a.cancel.load(Ordering::SeqCst), "started_at": a.started_at, "schedule_id": a.schedule_id}), None => json!({"active": false}) }))
+}
+pub fn cancel_active_install(schedule_id: Option<&str>, t: &str) -> ApiResult<Value> {
+    let g = lock_m(&ACTIVE_INSTALL);
+    let Some(a) = g.as_ref() else { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-UPDATE-NO-ACTIVE", "没有正在进行的安装任务", "当前没有可取消的更新写槽任务")); };
+    if let Some(sid) = schedule_id { if a.schedule_id.as_deref() != Some(sid) { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-UPDATE-NO-ACTIVE", "该预约当前未处于写入阶段", "未找到对应的进行中安装任务")); } }
+    let phase = lock_m(&a.phase).clone();
+    if phase != "writing" { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-UPDATE-E09", "已进入启动切换阶段，不可取消", "仅阶段 1 写槽期间可以取消；已切换启动项时无法回退")); }
+    a.cancel.store(true, Ordering::SeqCst);
+    Ok(json!({"cancelling": true, "id": a.id, "phase": phase}))
+}
+pub async fn cancel_install_job(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let t = &req.0; require_cap(&ctx, t, "system.manage")?;
+    if !matches!(ctx.effective_role, crate::auth::Role::Admin | crate::auth::Role::Owner) { return Err(ApiError::forbidden(t, "LINAS-AUTHZ-001", "仅管理员或所有者可取消安装")); }
+    let out = cancel_active_install(None, t)?;
+    audit_action(&state, &headers, &ctx, "updates.install.cancel", "update", out["id"].as_str(), json!({"phase": out["phase"]})).await;
+    Ok(Json(out))
 }
 
 pub async fn apply(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ApplyReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
     if body.confirm != "UPDATE" { return Err(ApiError::field(trace, "confirm", "确认文本必须为 UPDATE")); }
+    if !matches!(ctx.effective_role, crate::auth::Role::Admin | crate::auth::Role::Owner) { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅管理员或所有者可执行系统更新")); }
+    if !body.internal_bypass {
+        let token = body.preflight_token.as_deref().unwrap_or("").trim();
+        if token.is_empty() { return Err(ApiError::new(trace, StatusCode::PRECONDITION_REQUIRED, "LINAS-UPDATE-PREFLIGHT-REQUIRED", "需要先完成更新预检", "请先调用更新预检并凭预检 token 在 10 分钟内确认安装")); }
+        let entry = { let mut p = lock_m(&PREFLIGHTS); p.remove(token) };
+        let entry = entry.ok_or_else(|| ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-PREFLIGHT-TOKEN", "更新预检 token 无效或已使用", "请重新执行预检"))?;
+        if entry.expires_ms <= chrono::Utc::now().timestamp_millis() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-PREFLIGHT-TOKEN", "更新预检已过期", "预检 token 有效期为 10 分钟，请重新执行预检")); }
+        if entry.user_id != ctx.user.id { return Err(ApiError::forbidden(trace, "LINAS-UPDATE-PREFLIGHT-TOKEN", "更新预检 token 不属于当前用户")); }
+        let submitted = body.bundle_dir.as_deref().unwrap_or("").trim().trim_end_matches('/');
+        if submitted != entry.bundle_dir { return Err(ApiError::field(trace, "bundle_dir", "安装包路径与预检时的路径不一致，请重新预检")); }
+        if !entry.version.is_empty() && body.version.as_deref().is_some_and(|v| !v.is_empty() && v != entry.version) { return Err(ApiError::field(trace, "version", "版本与预检结果不一致")); }
+    }
     let pubkey = "/etc/linas/update.pub";
     if !Path::new(pubkey).is_file() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-NO-KEY", "更新通道未配置签名公钥", "缺少 /etc/linas/update.pub，拒绝安装未签名更新")); }
     let (bundle_dir, manifest_text) = if let Some(dir) = &body.bundle_dir {
@@ -141,8 +247,31 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
     std::fs::create_dir_all(backup_dir).ok();
     let _ = priv_exec(&state, "cp", &["/boot/efi/EFI/BOOT/BOOTX64.EFI".into(), format!("{backup_dir}/BOOTX64.EFI")], None, trace).await;
     let _ = priv_exec(&state, "cp", &["/boot/efi/EFI/LINUX/linas-a.efi".into(), format!("{backup_dir}/linas-a.efi")], None, trace).await;
-    let dd = priv_exec(&state, "dd", &[format!("if={root_path}"), format!("of={target_dev}"), "bs=4M".into(), "conv=fsync".into(), "status=none".into()], None, trace).await?;
-    if !dd.ok { return Err(bad_cmd_error(trace, "写入非活动根槽位", &dd)); }
+    let job_id = new_id(); let cancel_flag = Arc::new(AtomicBool::new(false)); let phase = Arc::new(Mutex::new("writing".to_string()));
+    {
+        let mut g = lock_m(&ACTIVE_INSTALL);
+        if g.is_some() { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-UPDATE-E09", "已有安装任务正在执行", "请等待当前安装任务完成或取消")); }
+        *g = Some(ActiveInstall { id: job_id.clone(), version: version.clone(), target_slot: target_slot.to_string(), schedule_id: body.schedule_id.clone(), phase: phase.clone(), cancel: cancel_flag.clone(), started_at: iso_now() });
+    }
+    let _active_guard = ActiveGuard { id: job_id.clone() };
+    let root_size = tokio::fs::metadata(&root_path).await.map(|m| m.len()).unwrap_or(0);
+    if root_size == 0 { let _ = wipe_inactive_slot(&state, &target_dev, trace).await; return Err(ApiError::field(trace, "root_image", "根镜像为空，无法写入")); }
+    let chunk: u64 = 64 * 1024 * 1024; let chunks = root_size.div_ceil(chunk);
+    for i in 0..chunks {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = wipe_inactive_slot(&state, &target_dev, trace).await;
+            audit_action(&state, &headers, &ctx, "updates.apply.cancelled", "update", Some(&job_id), json!({"target_slot": target_slot, "chunks_written": i, "total_chunks": chunks})).await;
+            return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-UPDATE-CANCELLED", "更新已取消", "已停止写入并清理非活动槽位，当前系统槽保持不变"));
+        }
+        let dd = priv_exec(&state, "dd", &[format!("if={root_path}"), format!("of={target_dev}"), "bs=64M".into(), format!("skip={i}"), "count=1".into(), format!("seek={i}"), "conv=notrunc".into(), "status=none".into()], None, trace).await?;
+        if !dd.ok { let _ = wipe_inactive_slot(&state, &target_dev, trace).await; return Err(bad_cmd_error(trace, "写入非活动根槽位", &dd)); }
+    }
+    if cancel_flag.load(Ordering::SeqCst) {
+        let _ = wipe_inactive_slot(&state, &target_dev, trace).await;
+        audit_action(&state, &headers, &ctx, "updates.apply.cancelled", "update", Some(&job_id), json!({"target_slot": target_slot, "chunks_written": chunks, "total_chunks": chunks})).await;
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-UPDATE-CANCELLED", "更新已取消", "已停止写入并清理非活动槽位，当前系统槽保持不变"));
+    }
+    { *lock_m(&phase) = "switching".into(); }
     // Mount both ESPs and install the new UKI under both slot names.
     let mount_a = if Path::new("/boot/efi/EFI/BOOT").is_dir() { true } else { priv_exec(&state, "mount", &["/dev/disk/by-partlabel/LINAS_ESP_A".into(), "/boot/efi".into()], None, trace).await.map(|o| o.ok).unwrap_or(false) };
     if !mount_a { return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-UPDATE-ESP", "无法挂载 ESP A", "更新未写入启动项")); }
@@ -158,6 +287,14 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
         .bind(&id).bind(&version).bind(current_version()).bind(target_slot).bind(&actual_sha).bind("等待重启进入新槽位并进行健康确认").bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
     audit_action(&state, &headers, &ctx, "updates.apply", "update", Some(&id), json!({"version": version, "target_slot": target_slot})).await;
     Ok((StatusCode::CREATED, Json(json!({"id": id, "version": version, "target_slot": target_slot, "restart_required": true, "signed": true}))))
+}
+
+async fn wipe_inactive_slot(state: &AppState, target_dev: &str, trace: &str) -> ApiResult<()> {
+    // Wipe the superblock area only: the target is never the active slot, and this is fast enough to run during cancellation.
+    let zero = priv_exec(state, "dd", &["if=/dev/zero".into(), format!("of={target_dev}"), "bs=1M".into(), "count=8".into(), "conv=fsync".into(), "status=none".into()], None, trace).await;
+    let _ = priv_exec(state, "sync", &[], None, trace).await;
+    if let Ok(o) = zero { if !o.ok { tracing::error!(stderr = %o.stderr, target_dev, "清理取消后的非活动槽位失败"); } }
+    Ok(())
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {

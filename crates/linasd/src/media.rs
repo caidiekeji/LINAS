@@ -458,7 +458,11 @@ pub async fn get_dlna(State(state): State<AppState>, Extension(req): Extension<R
     let val: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
     let cfg: Value = val.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_else(|| json!({"enabled": false, "library_ids": [], "user_groups": [], "port": 8200}));
     let active = priv_exec(&state, "systemctl", &["is-active".into(), "minidlna".into()], None, trace).await.map(|o| o.stdout.trim().to_string()).unwrap_or_else(|_| "unknown".into());
-    Ok(Json(json!({"config": cfg, "service_state": active})))
+    let hostname = state.config.hostname.replace(['\n','\r'], "");
+    let ids: Vec<String> = cfg["library_ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let mut libraries: Vec<Value> = Vec::new();
+    for id in &ids { let row = sqlx::query("SELECT id,name,enabled FROM media_libraries WHERE id=?").bind(id).fetch_optional(&state.pool).await.ok().flatten(); if let Some(r) = row { libraries.push(json!({"id": row_str(&r,"id"), "name": row_str(&r,"name"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0})); } }
+    Ok(Json(json!({"config": cfg, "service_state": active, "service_name": format!("LINAS Media ({hostname})"), "hostname": hostname, "libraries": libraries})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,15 +472,19 @@ fn default_port() -> u16 { 8200 }
 
 pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<DlnaReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "storage.manage")?;
+    if body.port < 1 { return Err(ApiError::field(trace, "port", "端口必须在 1–65535 之间")); }
     if body.enabled {
         if body.library_ids.is_empty() || body.user_groups.is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DLNA-CONFIG", "DLNA 配置不完整", "启用 DLNA 前必须配置媒体库与用户组映射")); }
+        if body.library_ids.len() > 64 || body.user_groups.len() > 64 { return Err(ApiError::field(trace, "library_ids", "媒体库或用户组数量超出限制")); }
+        let mut seen_ids = std::collections::HashSet::new(); if body.library_ids.iter().any(|id| id.trim().is_empty() || !seen_ids.insert(id)) { return Err(ApiError::field(trace, "library_ids", "媒体库 ID 不能为空或重复")); }
         for gid in &body.user_groups { let exists: Option<String> = sqlx::query_scalar("SELECT id FROM groups WHERE id = ? OR name = ?").bind(gid).bind(gid).fetch_optional(&state.pool).await.unwrap_or(None); if exists.is_none() { return Err(ApiError::field(trace, "user_groups", format!("用户组不存在: {gid}"))); } }
         let mut lines = format!("# Managed by LINAS\nfriendly_name=LINAS Media ({})\nexpand_wide=yes\ninotify=yes\nnotify_interval=60\n", state.config.hostname.replace(['\n','\r'], ""));
         lines.push_str(&format!("port={}\n", body.port));
         let mut seen = 0usize;
         for lib in &body.library_ids {
-            let row = sqlx::query("SELECT l.subpath, d.mount_path FROM media_libraries l JOIN storage_datasets d ON d.id = l.dataset_id WHERE l.id = ?").bind(lib).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+            let row = sqlx::query("SELECT l.subpath, l.enabled, d.mount_path FROM media_libraries l JOIN storage_datasets d ON d.id = l.dataset_id WHERE l.id = ?").bind(lib).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
             let row = row.ok_or_else(|| ApiError::field(trace, "library_ids", format!("媒体库不存在: {lib}")))?;
+            if row.try_get::<i64,_>("enabled").unwrap_or(1) == 0 { return Err(ApiError::field(trace, "library_ids", format!("媒体库已停用: {lib}"))); }
             let mount = row_str(&row, "mount_path"); let sub = row_str(&row, "subpath");
             let full = if sub.is_empty() { mount } else { format!("{}/{}", mount.trim_end_matches('/'), sub) };
             if !Path::new(&full).is_dir() { continue; }
