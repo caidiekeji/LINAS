@@ -47,6 +47,15 @@ async fn dataset_info(state: &AppState, id: &str, trace: &str) -> ApiResult<(Str
     Ok((name, root, readonly))
 }
 
+/// 判断相对路径是否落在该数据集的 WORM 共享范围内（空 subpath 表示整个数据集）。
+pub(crate) async fn worm_protected(state: &AppState, dataset_id: &str, rel: &str, trace: &str) -> ApiResult<bool> {
+    let subpaths: Vec<String> = sqlx::query_scalar("SELECT subpath FROM shares WHERE dataset_id = ? AND worm = 1").bind(dataset_id).fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    Ok(subpaths.iter().any(|sub| {
+        let sub = clean_relative(sub).unwrap_or_default();
+        sub.is_empty() || rel == sub || rel.starts_with(&format!("{sub}/")) || rel.starts_with(&format!(".trash/{sub}"))
+    }))
+}
+
 fn clean_rel(path: &str) -> ApiResult<String> {
     let clean = clean_relative(path).map_err(|e| bad_request("path", e))?;
     if clean.split('/').any(|p| p == TRASH_DIR || p.starts_with(".linas-")) {
@@ -208,6 +217,11 @@ pub async fn upload_file(
     let (_, root, readonly) = dataset_info(&state, ds, trace).await?;
     require_write_rights(&ctx, trace, readonly)?;
     let target = safe_join(&root, &rel)?;
+    let worm = worm_protected(&state, ds, &rel, trace).await?;
+    if worm {
+        if target.exists() { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-EXISTS", "WORM 文件不可覆盖", "WORM 共享只允许一次性写入，目标已存在且不可修改/删除")); }
+        if overwrite { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 文件不可覆盖", "WORM 共享禁止 overwrite，即使上传同名文件也会被拒绝")); }
+    }
     if target.exists() && !overwrite { return Err(ApiError::conflict(trace, "目标文件已存在，追加 overwrite=true 可覆盖")); }
     if target.is_dir() { return Err(ApiError::conflict(trace, "目标是目录")); }
     let parent = target.parent().ok_or_else(|| bad_request(trace, "目标路径非法"))?;
@@ -229,8 +243,20 @@ pub async fn upload_file(
         tracing::error!(error = %e, "rename upload failed");
         return Err(internal(trace));
     }
-    audit_action(&state, &headers, &ctx, "files.upload", "file", Some(&rel), json!({"dataset_id": ds, "bytes": bytes})).await;
-    Ok((StatusCode::CREATED, Json(json!({"path": rel, "size": bytes}))))
+    if worm {
+        // chattr +i 让文件在内核层也不能被普通写入/截断/删除，覆盖 SMB/NFS 只读之外的本地绕过路径。
+        let locked = priv_exec(&state, "chattr", &["+i".into(), target.to_string_lossy().to_string()], None, trace).await;
+        match locked {
+            Ok(out) if out.ok => {}
+            other => {
+                let _ = tokio::fs::remove_file(&target).await;
+                let detail = match other { Ok(o) => o.stderr, Err(e) => e.detail };
+                return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-WORM-LOCK-FAILED", "WORM 文件锁定失败", format!("已回滚上传，无法设置不可变属性: {}", detail.trim().chars().take(160).collect::<String>())));
+            }
+        }
+    }
+    audit_action(&state, &headers, &ctx, "files.upload", "file", Some(&rel), json!({"dataset_id": ds, "bytes": bytes, "worm": worm})).await;
+    Ok((StatusCode::CREATED, Json(json!({"path": rel, "size": bytes, "immutable": worm}))))
 }
 
 fn parse_range(raw: &str, len: u64) -> Option<(u64, u64)> {
@@ -296,6 +322,7 @@ pub async fn download_file(State(state): State<AppState>, Extension(req): Extens
     let target = safe_join(&root, &rel)?;
     let inline = matches!(q.get("inline").map(String::as_str), Some("1" | "true"));
     let filename = rel.rsplit('/').next().unwrap_or("download").to_string();
+    audit_action(&state, &headers, &ctx, "files.download", "file", Some(&rel), json!({"dataset_id": ds, "inline": inline})).await;
     stream_file(target, &headers, &filename, inline, trace).await
 }
 
@@ -308,6 +335,9 @@ pub async fn delete_path(State(state): State<AppState>, Extension(req): Extensio
     let rel = clean_rel(&body.path)?;
     if rel.is_empty() { return Err(ApiError::field(trace, "path", "不能删除数据集根目录")); }
     let (_, root, readonly) = dataset_info(&state, &body.dataset_id, trace).await?;
+    if worm_protected(&state, &body.dataset_id, &rel, trace).await? {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 文件不可删除", "WORM 共享内的文件在保留策略外禁止删除或移入回收站"));
+    }
     require_write_rights(&ctx, trace, readonly)?;
     let target = safe_join(&root, &rel)?;
     let meta = std::fs::symlink_metadata(&target).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "路径不存在"))?;
@@ -333,6 +363,9 @@ pub async fn move_path(State(state): State<AppState>, Extension(req): Extension<
     if from_rel.is_empty() || to_rel.is_empty() { return Err(bad_request(trace, "源路径和目标路径不能为空")); }
     if to_rel == from_rel || to_rel.starts_with(&format!("{from_rel}/")) { return Err(bad_request(trace, "不能移动到自身或子目录")); }
     let (_, root, readonly) = dataset_info(&state, &body.dataset_id, trace).await?;
+    if worm_protected(&state, &body.dataset_id, &from_rel, trace).await? || worm_protected(&state, &body.dataset_id, &to_rel, trace).await? {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 文件不可移动", "WORM 共享内文件禁止移动/重命名，且不能向 WORM 目录移动内容"));
+    }
     require_write_rights(&ctx, trace, readonly)?;
     let source = safe_join(&root, &from_rel)?; let target = safe_join(&root, &to_rel)?;
     if !source.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "源路径不存在")); }
@@ -369,6 +402,9 @@ pub async fn copy_path(State(state): State<AppState>, Extension(req): Extension<
     if from_rel.is_empty() || to_rel.is_empty() { return Err(bad_request(trace, "源路径和目标路径不能为空")); }
     if to_rel == from_rel || to_rel.starts_with(&format!("{from_rel}/")) { return Err(bad_request(trace, "不能复制到自身或子目录")); }
     let (_, root, readonly) = dataset_info(&state, &body.dataset_id, trace).await?;
+    if worm_protected(&state, &body.dataset_id, &from_rel, trace).await? || worm_protected(&state, &body.dataset_id, &to_rel, trace).await? {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 文件不可复制覆盖", "WORM 共享内文件禁止复制/修改，且不能向 WORM 目录复制内容；请使用一次性上传"));
+    }
     require_write_rights(&ctx, trace, readonly)?;
     let source = safe_join(&root, &from_rel)?; let target = safe_join(&root, &to_rel)?;
     if !source.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "源路径不存在")); }
@@ -424,6 +460,10 @@ pub async fn restore_trash(State(state): State<AppState>, Extension(req): Extens
     let original = meta["original_path"].as_str().unwrap_or("").to_string();
     if original.is_empty() { return Err(internal(trace)); }
     let target = safe_join(&root, &original)?;
+    // WORM 保护范围内不允许通过回收站恢复/覆盖原路径，避免绕过不可变写入边界。
+    if worm_protected(&state, &body.dataset_id, &original, trace).await? {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "目标路径位于 WORM 不可变范围内，不能恢复覆盖"));
+    }
     if target.exists() { return Err(ApiError::conflict(trace, "原路径已存在同名对象")); }
     if let Some(parent) = target.parent() { tokio::fs::create_dir_all(parent).await.map_err(|_| internal(trace))?; }
     tokio::fs::rename(trash.join(&body.trash_id), &target).await.map_err(|_| internal(trace))?;
@@ -439,8 +479,33 @@ pub async fn purge_trash(State(state): State<AppState>, Extension(req): Extensio
     require_write_rights(&ctx, trace, readonly)?;
     let trash = root.join(TRASH_DIR);
     if body.trash_id == "*" {
+        // 清空回收站前逐项检查原始路径，WORM 保护范围内条目不得被批量清除。
+        if let Ok(mut entries) = tokio::fs::read_dir(&trash).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+                if let Ok(raw) = tokio::fs::read_to_string(&path).await {
+                    if let Ok(meta) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(orig) = meta["original_path"].as_str() {
+                            if worm_protected(&state, &body.dataset_id, orig, trace).await? {
+                                return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "回收站包含 WORM 保护条目，不能批量清除"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let _ = tokio::fs::remove_dir_all(&trash).await;
     } else {
+        if let Ok(raw) = tokio::fs::read_to_string(trash.join(format!("{}.json", body.trash_id))).await {
+            if let Ok(meta) = serde_json::from_str::<Value>(&raw) {
+                if let Some(orig) = meta["original_path"].as_str() {
+                    if worm_protected(&state, &body.dataset_id, orig, trace).await? {
+                        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "该回收站条目位于 WORM 保护范围内，不能永久删除"));
+                    }
+                }
+            }
+        }
         match tokio::fs::remove_dir_all(trash.join(&body.trash_id)).await {
             Ok(_) => {}
             Err(_) => { let _ = tokio::fs::remove_file(trash.join(&body.trash_id)).await; }

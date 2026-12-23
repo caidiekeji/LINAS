@@ -143,8 +143,8 @@ pub async fn test_notification(State(state): State<AppState>, Extension(req): Ex
 
 pub async fn list_alert_rules(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
-    let rows = sqlx::query("SELECT id, metric, operator, threshold, duration_seconds, severity, enabled, created_at, updated_at FROM alert_rules ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "metric": row_str(&r,"metric"), "operator": row_str(&r,"operator"), "threshold": r.try_get::<f64,_>("threshold").unwrap_or(0.0), "duration_seconds": r.try_get::<i64,_>("duration_seconds").unwrap_or(60), "severity": row_str(&r,"severity"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "created_at": row_str(&r,"created_at"), "updated_at": row_str(&r,"updated_at")})).collect();
+    let rows = sqlx::query("SELECT id, name, metric, operator, threshold, duration_seconds, severity, enabled, muted_until, created_at, updated_at FROM alert_rules ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "name": row_str(&r,"name"), "metric": row_str(&r,"metric"), "operator": row_str(&r,"operator"), "threshold": r.try_get::<f64,_>("threshold").unwrap_or(0.0), "duration_seconds": r.try_get::<i64,_>("duration_seconds").unwrap_or(60), "severity": row_str(&r,"severity"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "muted_until": row_opt_str(&r,"muted_until"), "created_at": row_str(&r,"created_at"), "updated_at": row_str(&r,"updated_at")})).collect();
     Ok(Json(json!({"items": items, "metrics": ["cpu_pct", "mem_pct", "disk_pct", "load1", "temperature_c", "uptime_secs"]})))
 }
 
@@ -185,8 +185,11 @@ pub async fn evaluate_custom_rules(state: &AppState, m: &Metrics) {
     let metric_value = |metric: &str| -> Option<f64> {
         match metric { "cpu_pct" => Some(m.cpu_pct), "mem_pct" => Some(mem_pct), "disk_pct" => Some(disk_pct), "load1" => Some(m.load1), "temperature_c" => m.temperature_c, "uptime_secs" => Some(m.uptime_secs as f64), _ => None }
     };
-    let rows = sqlx::query("SELECT id, metric, operator, threshold, duration_seconds, severity FROM alert_rules WHERE enabled = 1").fetch_all(&state.pool).await.unwrap_or_default();
+    let rows = sqlx::query("SELECT id, metric, operator, threshold, duration_seconds, severity, muted_until FROM alert_rules WHERE enabled = 1").fetch_all(&state.pool).await.unwrap_or_default();
+    let now_ts = chrono::Utc::now();
     for r in rows {
+        let muted = row_opt_str(&r, "muted_until").and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok()).is_some_and(|d| d.with_timezone(&chrono::Utc) > now_ts);
+        if muted { continue; }
         let id = row_str(&r, "id"); let metric = row_str(&r, "metric"); let op = row_str(&r, "operator"); let threshold = r.try_get::<f64,_>("threshold").unwrap_or(0.0); let severity = row_str(&r, "severity");
         let Some(value) = metric_value(&metric) else { continue; };
         let active = compare(value, &op, threshold);
@@ -339,8 +342,8 @@ pub async fn baseline(State(state): State<AppState>, Extension(req): Extension<R
     checks.push(json!({"id": "owner_mfa", "title": "所有者已启用 MFA", "status": owner_mfa == Some(1), "detail": format!("mfa_enabled={owner_mfa:?}")}));
     let tls_cert = tokio::fs::read("/etc/nginx/tls/linas.crt").await.ok();
     checks.push(json!({"id": "tls_cert", "title": "HTTPS 证书存在", "status": tls_cert.is_some(), "detail": "/etc/nginx/tls/linas.crt"}));
-    let disabled_tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE disabled_at IS NULL").fetch_one(&state.pool).await.unwrap_or(0);
-    checks.push(json!({"id": "api_tokens", "title": "无长期未撤销的 API Token", "status": disabled_tokens == 0, "detail": format!("{} 个有效 API Token", disabled_tokens)}));
+    let active_tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)").bind(iso_now()).fetch_one(&state.pool).await.unwrap_or(0);
+    checks.push(json!({"id": "api_tokens", "title": "无未撤销的有效 API Token", "status": active_tokens == 0, "detail": format!("{} 个未撤销且未过期的 API Token", active_tokens)}));
     let update_pub = tokio::fs::metadata("/etc/linas/update.pub").await.is_ok();
     checks.push(json!({"id": "update_signing", "title": "更新签名公钥已配置", "status": update_pub, "detail": "/etc/linas/update.pub"}));
     let auto_updates: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'auto_update_enabled'").fetch_optional(&state.pool).await.ok().flatten();
@@ -373,7 +376,7 @@ pub async fn baseline(State(state): State<AppState>, Extension(req): Extension<R
     let journal = tokio::fs::metadata("/var/log/journal").await.is_ok();
     checks.push(json!({"id": "journal_persistent", "title": "系统日志已启用持久化存储", "status": journal, "detail": "/var/log/journal"}));
     let failed = checks.iter().filter(|c| c["status"].as_bool() != Some(true) && c["recommendation"].as_bool() != Some(true)).count();
-    let passed = checks.len().saturating_sub(failed);
+    let passed = checks.iter().filter(|c| c["status"].as_bool() == Some(true)).count();
     let now = iso_now(); let id = new_id();
     let _ = sqlx::query("INSERT INTO baseline_runs (id, passed, checks_json, created_at) VALUES (?, ?, ?, ?)").bind(&id).bind(failed == 0).bind(Value::Array(checks.clone()).to_string()).bind(&now).execute(&state.pool).await;
     Ok(Json(json!({"id": id, "passed": failed == 0, "passed_count": passed, "total": checks.len(), "checks": checks, "checked_at": now})))
@@ -437,6 +440,10 @@ pub async fn set_offline_mode(State(state): State<AppState>, Extension(req): Ext
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
     if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅所有者可切换离线模式")); }
     set_setting(&state, "offline_mode", if body.offline_mode { "true" } else { "false" }).await?;
+    if let Err(error) = crate::p5::apply_offline_firewall(&state, body.offline_mode).await {
+        let _ = set_setting(&state, "offline_mode", if body.offline_mode { "false" } else { "true" }).await;
+        return Err(error);
+    }
     audit_action(&state, &headers, &ctx, "system.offline_mode.update", "system_settings", None, json!({"offline_mode": body.offline_mode})).await;
     Ok(Json(json!({"offline_mode": body.offline_mode})))
 }

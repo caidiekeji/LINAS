@@ -116,7 +116,8 @@ async fn enroll_totp(t: &TestApp, cookie: &str) -> (String, Vec<String>, u64) {
     .await;
     assert_eq!(setup.status, StatusCode::OK, "totp setup: {}", setup.body);
     let secret = setup.body["secret"].as_str().unwrap().to_string();
-    let step = (chrono::Utc::now().timestamp() as u64) / 30;
+    // 用当前时间步的前一步完成注册：服务端允许 ±1 窗口，但会把 last_step 记为注册步；这样后续两次验证都能在同一窗口内使用更大时间步，不会因测试耗时跨 30 秒边界而偶发失败。
+    let step = ((chrono::Utc::now().timestamp() as u64) / 30).saturating_sub(1);
     let code = totp::code_at(&secret, step).unwrap();
     let enable = send(
         &t.app,
@@ -211,7 +212,8 @@ async fn bootstrap_enrollment_and_problem_json() {
     let first_login = login(&t, OWNER_PASS, false).await;
     assert_eq!(first_login.status, StatusCode::OK, "{}", first_login.body);
     assert_eq!(first_login.body["status"], "active");
-    assert_eq!(first_login.body["mfa_enrollment_required"], false);
+    // 默认安全策略要求管理员（Owner）首次登录后完成 MFA 注册。
+    assert_eq!(first_login.body["mfa_enrollment_required"], true);
     let cookie = first_login.cookie.expect("cookie");
     assert_eq!(
         first_login.body["capabilities"].as_array().unwrap().len(),
@@ -226,7 +228,8 @@ async fn bootstrap_enrollment_and_problem_json() {
         None,
     )
     .await;
-    assert_eq!(allowed.status, StatusCode::OK);
+    assert_eq!(allowed.status, StatusCode::FORBIDDEN);
+    assert_eq!(allowed.body["code"], "LINAS-MFA-ENROLL-REQUIRED");
 
     let setup = send(
         &t.app,
@@ -380,7 +383,9 @@ async fn mfa_login_replay_recovery_and_password_change() {
     .await;
     assert_eq!(blocked.status, StatusCode::UNAUTHORIZED);
 
-    let next_step = enroll_step + 1;
+    // TOTP 校验窗口为当前时间步 ±1；测试耗时可能跨过 30 秒边界，按当前时间步生成下一个可用验证码。
+    let now_step = (chrono::Utc::now().timestamp() as u64) / 30;
+    let next_step = now_step.max(enroll_step + 1);
     let code = totp::code_at(&secret, next_step).unwrap();
     let verify = send(
         &t.app,
@@ -448,12 +453,14 @@ async fn mfa_login_replay_recovery_and_password_change() {
 
     let pending = login(&t, OWNER_PASS, false).await;
     let pending_cookie = pending.cookie.clone().unwrap();
+    let now_step_b = (chrono::Utc::now().timestamp() as u64) / 30;
+    let next_step_b = now_step_b.max(next_step + 1);
     let verify = send(
         &t.app,
         Method::POST,
         "/api/v1/auth/mfa/verify",
         Some(&pending_cookie),
-        Some(json!({"code": totp::code_at(&secret, enroll_step + 2).unwrap()})),
+        Some(json!({"code": totp::code_at(&secret, next_step_b).unwrap()})),
     )
     .await;
     assert_eq!(verify.status, StatusCode::OK, "{}", verify.body);
@@ -603,8 +610,9 @@ async fn auth_policy_is_optional_and_editable_without_mfa() {
     assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);
     let first = login(&t, OWNER_PASS, false).await;
     assert_eq!(first.status, StatusCode::OK, "{}", first.body);
-    assert_eq!(first.body["mfa_enrollment_required"], false);
+    assert_eq!(first.body["mfa_enrollment_required"], true);
     let cookie = first.cookie.expect("cookie");
+    let _ = enroll_totp(&t, &cookie).await;
 
     let get = send(
         &t.app,
@@ -615,22 +623,22 @@ async fn auth_policy_is_optional_and_editable_without_mfa() {
     )
     .await;
     assert_eq!(get.status, StatusCode::OK, "{}", get.body);
-    assert_eq!(get.body["policy"]["admin_mfa_required"], false);
+    assert_eq!(get.body["policy"]["admin_mfa_required"], true);
 
-    let mut enable = policy_body();
-    enable["admin_mfa_required"] = json!(true);
+    let mut disable = policy_body();
+    disable["admin_mfa_required"] = json!(false);
     let updated = send_with_headers(
         &t.app,
         Method::PUT,
         "/api/v1/settings/auth-policy",
         Some(&cookie),
         &[("if-match", "\"1\"")],
-        Some(enable),
+        Some(disable),
     )
     .await;
     assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
     assert_eq!(updated.body["version"], 2);
-    assert_eq!(updated.body["policy"]["admin_mfa_required"], true);
+    assert_eq!(updated.body["policy"]["admin_mfa_required"], false);
 }
 
 #[tokio::test]
@@ -652,7 +660,7 @@ async fn auth_policy_fixed_fields_version_reverify_and_recent_mfa() {
     assert_eq!(get.status, StatusCode::OK, "{}", get.body);
     assert_eq!(get.body["version"], 1);
     assert_eq!(get.body["policy"]["login_failure_threshold"], 5);
-    assert_eq!(get.body["policy"]["admin_mfa_required"], false);
+    assert_eq!(get.body["policy"]["admin_mfa_required"], true);
     assert_eq!(get.body["policy"]["owner_local_unlock"], true);
     assert_eq!(get.headers.get(header::ETAG).unwrap(), "\"1\"");
 
@@ -679,7 +687,7 @@ async fn auth_policy_fixed_fields_version_reverify_and_recent_mfa() {
     .await;
     assert_eq!(after_denied.body["version"], 1);
     assert_eq!(after_denied.body["policy"]["owner_local_unlock"], true);
-    assert_eq!(after_denied.body["policy"]["admin_mfa_required"], false);
+    assert_eq!(after_denied.body["policy"]["admin_mfa_required"], true);
     let denied_audits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_events WHERE action = 'settings.auth_policy.update' AND outcome = 'denied'",
     )

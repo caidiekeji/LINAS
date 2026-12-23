@@ -15,7 +15,7 @@ use sqlx::Row;
 use crate::{
     AppState,
     error::{ApiError, ApiResult},
-    nas_common::{NasJson, audit_action, bad_cmd_error, clean_relative, iso_now, new_id, priv_exec, priv_write_file, require_cap, row_opt_str, row_str, valid_name},
+    nas_common::{NasJson, audit_action, bad_cmd_error, clean_relative, get_setting, iso_now, new_id, priv_exec, priv_write_file, require_cap, row_opt_str, row_str, valid_name},
     request_id::RequestId,
 };
 
@@ -320,6 +320,9 @@ pub async fn delete_photo(State(state): State<AppState>, Extension(req): Extensi
 
 pub async fn ai_index(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "storage.operate")?;
+    if get_setting(&state.pool, "ai.index_paused").await.and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Err(crate::error::ApiError::new(trace, StatusCode::CONFLICT, "LINAS-AI-INDEX-PAUSED", "AI 索引已暂停", "请在模型与 AI 索引页面恢复索引后再试"));
+    }
     let rows = sqlx::query("SELECT p.id, p.filename, p.media_type, p.width, p.height, d.mount_path FROM media_photos p LEFT JOIN storage_datasets d ON d.id = p.dataset_id ORDER BY p.created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
     let mut photo_rows = Vec::new();
     let mut job_inputs = String::new();

@@ -1,9 +1,9 @@
 [Unit]
 Description=LINAS Control Plane Daemon
 Documentation=file:/usr/share/doc/linas/README.md
-After=network-online.target dbus.service linasd-priv.service
-Wants=network-online.target linasd-priv.service
-Requires=dbus.service
+After=network-online.target dbus.service linasd-priv.service linas-firstboot.service
+Wants=network-online.target linasd-priv.service linas-firstboot.service
+Requires=dbus.service linasd-priv.service
 
 [Service]
 Type=simple

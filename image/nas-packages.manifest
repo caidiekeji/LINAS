@@ -288,6 +288,7 @@ libnss-mdns_0.15.1-4+b1_amd64.deb
 libnss3_2%3a3.110-1+deb13u5_amd64.deb
 libntfs-3g89t64_1%3a2022.10.3-5+deb13u3_amd64.deb
 libnuma1_2.0.19-1_amd64.deb
+libnutscan2_2.8.1-5+deb13u1_amd64.deb
 libnvpair3linux_2.3.9-0+deb13u1_amd64.deb
 libogg0_1.3.5-3+b2_amd64.deb
 libopenal-data_1%3a1.24.2-1_all.deb
@@ -388,6 +389,7 @@ libudev1_257.13-1~deb13u1_amd64.deb
 libudfread0_1.1.2-1+b2_amd64.deb
 libunibreak6_6.1-3_amd64.deb
 libupower-glib3_1.90.9-1_amd64.deb
+libupsclient6t64_2.8.1-5+deb13u1_amd64.deb
 liburing2_2.9-1_amd64.deb
 libusb-1.0-0_2%3a1.0.28-1_amd64.deb
 libusbredirparser1t64_0.15.0-1_amd64.deb
@@ -512,6 +514,8 @@ node-xtend_4.0.2-3_all.deb
 nodejs_20.19.2+dfsg-1+deb13u3_amd64.deb
 novnc_1%3a1.6.0-2_all.deb
 ntfs-3g_1%3a2022.10.3-5+deb13u3_amd64.deb
+nut-client_2.8.1-5+deb13u1_amd64.deb
+nut-server_2.8.1-5+deb13u1_amd64.deb
 ocl-icd-libopencl1_2.3.3-1_amd64.deb
 openssh-client_1%3a10.0p1-7+deb13u4_amd64.deb
 openssh-server_1%3a10.0p1-7+deb13u4_amd64.deb

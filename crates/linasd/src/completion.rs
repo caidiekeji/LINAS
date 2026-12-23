@@ -38,6 +38,7 @@ pub struct SnapshotPolicyReq {
     #[serde(default = "auto_prefix")] pub name_prefix: String,
     pub schedule: String,
     #[serde(default = "seven")] pub keep: i64,
+    #[serde(default)] pub immutable_days: i64,
     #[serde(default = "yes")] pub enabled: bool,
 }
 fn auto_prefix() -> String { "auto".into() }
@@ -47,11 +48,12 @@ fn yes() -> bool { true }
 fn validate_policy(body: &SnapshotPolicyReq, trace: &str) -> ApiResult<i64> {
     if !valid_name(&body.name_prefix, 32) || body.name_prefix.contains('@') { return Err(ApiError::field(trace, "name_prefix", "快照前缀不合法")); }
     if !(1..=500).contains(&body.keep) { return Err(ApiError::field(trace, "keep", "保留数量允许 1–500")); }
+    if !(0..=3650).contains(&body.immutable_days) { return Err(ApiError::field(trace, "immutable_days", "不可变保留天数允许 0–3650（0 表示不自动 hold）")); }
     schedule_seconds(&body.schedule, trace)
 }
 
 async fn dataset_zfs(state: &AppState, dataset_id: &str, trace: &str) -> ApiResult<String> {
-    let zfs: Option<String> = sqlx::query_scalar("SELECT p.name || '/' || d.name FROM storage_datasets d JOIN storage_pools p ON p.id = d.pool_id WHERE d.id = ?")
+    let zfs: Option<String> = sqlx::query_scalar("SELECT p.name || '/' || d.name FROM storage_datasets d JOIN storage_pools p ON p.name = d.pool_id WHERE d.id = ?")
         .bind(dataset_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
     zfs.ok_or_else(|| nf(trace, "数据集"))
 }
@@ -59,11 +61,11 @@ async fn dataset_zfs(state: &AppState, dataset_id: &str, trace: &str) -> ApiResu
 pub async fn list_snapshot_policies(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let rows = if let Some(ds) = q.get("dataset_id") {
-        sqlx::query("SELECT id, dataset_id, name_prefix, schedule, keep, enabled, last_run_at, created_at, updated_at FROM snapshot_policies WHERE dataset_id = ? ORDER BY created_at DESC").bind(ds).fetch_all(&state.pool).await.map_err(|_| internal(trace))?
+        sqlx::query("SELECT id, dataset_id, name_prefix, schedule, keep, immutable_days, enabled, last_run_at, created_at, updated_at FROM snapshot_policies WHERE dataset_id = ? ORDER BY created_at DESC").bind(ds).fetch_all(&state.pool).await.map_err(|_| internal(trace))?
     } else {
-        sqlx::query("SELECT id, dataset_id, name_prefix, schedule, keep, enabled, last_run_at, created_at, updated_at FROM snapshot_policies ORDER BY created_at DESC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?
+        sqlx::query("SELECT id, dataset_id, name_prefix, schedule, keep, immutable_days, enabled, last_run_at, created_at, updated_at FROM snapshot_policies ORDER BY created_at DESC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?
     };
-    let items: Vec<Value> = rows.iter().map(|r| json!({"id": row_str(r,"id"), "dataset_id": row_str(r,"dataset_id"), "name_prefix": row_str(r,"name_prefix"), "schedule": row_str(r,"schedule"), "keep": r.try_get::<i64,_>("keep").unwrap_or(7), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "last_run_at": row_opt_str(r,"last_run_at"), "created_at": row_str(r,"created_at")})).collect();
+    let items: Vec<Value> = rows.iter().map(|r| json!({"id": row_str(r,"id"), "dataset_id": row_str(r,"dataset_id"), "name_prefix": row_str(r,"name_prefix"), "schedule": row_str(r,"schedule"), "keep": r.try_get::<i64,_>("keep").unwrap_or(7), "immutable_days": r.try_get::<i64,_>("immutable_days").unwrap_or(0), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "last_run_at": row_opt_str(r,"last_run_at"), "created_at": row_str(r,"created_at")})).collect();
     Ok(Json(json!({"items": items})))
 }
 
@@ -72,8 +74,8 @@ pub async fn create_snapshot_policy(State(state): State<AppState>, Extension(req
     validate_policy(&body, trace)?;
     let _ = dataset_zfs(&state, &body.dataset_id, trace).await?;
     let id = new_id(); let now = iso_now();
-    let res = sqlx::query("INSERT INTO snapshot_policies (id, dataset_id, name_prefix, schedule, keep, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(&id).bind(&body.dataset_id).bind(&body.name_prefix).bind(&body.schedule).bind(body.keep).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await;
+    let res = sqlx::query("INSERT INTO snapshot_policies (id, dataset_id, name_prefix, schedule, keep, immutable_days, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&id).bind(&body.dataset_id).bind(&body.name_prefix).bind(&body.schedule).bind(body.keep).bind(body.immutable_days).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await;
     if let Err(e) = res { if e.to_string().contains("UNIQUE") { return Err(ApiError::conflict(trace, "该数据集已存在相同计划")); } return Err(internal(trace)); }
     audit_action(&state, &headers, &ctx, "storage.snapshot_policy.create", "snapshot_policy", Some(&id), json!({"dataset_id": body.dataset_id, "schedule": body.schedule, "keep": body.keep})).await;
     Ok((StatusCode::CREATED, Json(json!({"id": id}))))
@@ -85,17 +87,18 @@ pub struct SnapshotPolicyPatch {
     pub name_prefix: Option<String>,
     pub schedule: Option<String>,
     pub keep: Option<i64>,
+    pub immutable_days: Option<i64>,
     pub enabled: Option<bool>,
 }
 
 pub async fn update_snapshot_policy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<SnapshotPolicyPatch>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "storage.operate")?;
-    let row = sqlx::query("SELECT dataset_id, name_prefix, schedule, keep, enabled FROM snapshot_policies WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "快照策略"))?;
+    let row = sqlx::query("SELECT dataset_id, name_prefix, schedule, keep, immutable_days, enabled FROM snapshot_policies WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "快照策略"))?;
     let ds = row_str(&row, "dataset_id");
-    let checked = SnapshotPolicyReq { dataset_id: ds, name_prefix: body.name_prefix.unwrap_or_else(|| row_str(&row, "name_prefix")), schedule: body.schedule.clone().unwrap_or_else(|| row_str(&row, "schedule")), keep: body.keep.unwrap_or_else(|| row.try_get::<i64,_>("keep").unwrap_or(7)), enabled: body.enabled.unwrap_or_else(|| row.try_get::<i64,_>("enabled").unwrap_or(1) != 0) };
+    let checked = SnapshotPolicyReq { dataset_id: ds, name_prefix: body.name_prefix.unwrap_or_else(|| row_str(&row, "name_prefix")), schedule: body.schedule.clone().unwrap_or_else(|| row_str(&row, "schedule")), keep: body.keep.unwrap_or_else(|| row.try_get::<i64,_>("keep").unwrap_or(7)), immutable_days: body.immutable_days.unwrap_or_else(|| row.try_get::<i64,_>("immutable_days").unwrap_or(0)), enabled: body.enabled.unwrap_or_else(|| row.try_get::<i64,_>("enabled").unwrap_or(1) != 0) };
     validate_policy(&checked, trace)?;
-    sqlx::query("UPDATE snapshot_policies SET name_prefix = ?, schedule = ?, keep = ?, enabled = ?, updated_at = ? WHERE id = ?")
-        .bind(&checked.name_prefix).bind(&checked.schedule).bind(checked.keep).bind(if checked.enabled {1} else {0}).bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    sqlx::query("UPDATE snapshot_policies SET name_prefix = ?, schedule = ?, keep = ?, immutable_days = ?, enabled = ?, updated_at = ? WHERE id = ?")
+        .bind(&checked.name_prefix).bind(&checked.schedule).bind(checked.keep).bind(checked.immutable_days).bind(if checked.enabled {1} else {0}).bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
     audit_action(&state, &headers, &ctx, "storage.snapshot_policy.update", "snapshot_policy", Some(&id), json!({"schedule": body.schedule, "keep": body.keep, "enabled": body.enabled})).await;
     Ok(Json(json!({"updated": true, "id": id})))
 }
@@ -108,7 +111,7 @@ pub async fn delete_snapshot_policy(State(state): State<AppState>, Extension(req
     Ok(Json(json!({"deleted": true, "id": id})))
 }
 
-async fn run_policy_once(state: &AppState, id: &str, dataset_id: &str, prefix: &str, keep: i64, trace: &str) -> ApiResult<String> {
+async fn run_policy_once(state: &AppState, id: &str, dataset_id: &str, prefix: &str, keep: i64, immutable_days: i64, trace: &str) -> ApiResult<String> {
     let zfs = dataset_zfs(state, dataset_id, trace).await?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
     let snap = format!("{prefix}-{stamp}");
@@ -118,7 +121,21 @@ async fn run_policy_once(state: &AppState, id: &str, dataset_id: &str, prefix: &
     let sid = new_id(); let now = iso_now();
     let _ = sqlx::query("INSERT INTO storage_snapshots (id, dataset_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(dataset_id, name) DO UPDATE SET created_at = excluded.created_at, updated_at = excluded.updated_at")
         .bind(&sid).bind(dataset_id).bind(&snap).bind(&now).bind(&now).execute(&state.pool).await;
-    // Prune only snapshots created by this policy prefix, keeping newest `keep`.
+    // 策略要求不可变保留时，创建后立即 ZFS hold，避免窗口期被勒索软件删除。
+    if immutable_days > 0 {
+        let hold = priv_exec(state, "zfs", &["hold".into(), "linas-worm".into(), full.clone()], None, trace).await?;
+        if !hold.ok {
+            let _ = priv_exec(state, "zfs", &["destroy".into(), full.clone()], None, trace).await;
+            let _ = sqlx::query("DELETE FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(dataset_id).bind(&snap).execute(&state.pool).await;
+            return Err(bad_cmd_error(trace, "设置策略快照不可变保留", &hold));
+        }
+        let set_at = chrono::Utc::now();
+        let until = (set_at + chrono::Duration::days(immutable_days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let set_at_s = set_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let _ = sqlx::query("UPDATE storage_snapshots SET immutable = 1, immutable_until = ?, immutable_set_at = ?, updated_at = ? WHERE dataset_id = ? AND name = ?")
+            .bind(&until).bind(&set_at_s).bind(&set_at_s).bind(dataset_id).bind(&snap).execute(&state.pool).await;
+    }
+    // Prune only snapshots created by this policy prefix, keeping newest `keep`; held snapshots are skipped by ZFS and remain in DB.
     let live = priv_exec(state, "zfs", &["list".into(), "-H".into(), "-t".into(), "snapshot".into(), "-o".into(), "name,creation".into(), "-s".into(), "creation".into(), format!("{zfs}@{prefix}-*")], None, trace).await.ok().filter(|o| o.ok);
     if let Some(out) = live {
         let names: Vec<&str> = out.stdout.lines().filter_map(|l| l.split('\t').next()).filter(|n| n.contains(&format!("@{prefix}-"))).collect();
@@ -139,9 +156,9 @@ async fn run_policy_once(state: &AppState, id: &str, dataset_id: &str, prefix: &
 
 pub async fn run_snapshot_policy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "storage.operate")?;
-    let row = sqlx::query("SELECT dataset_id, name_prefix, keep FROM snapshot_policies WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "快照策略"))?;
-    let dataset_id = row_str(&row, "dataset_id"); let prefix = row_str(&row, "name_prefix"); let keep = row.try_get::<i64,_>("keep").unwrap_or(7);
-    let full = run_policy_once(&state, &id, &dataset_id, &prefix, keep, trace).await?;
+    let row = sqlx::query("SELECT dataset_id, name_prefix, keep, immutable_days FROM snapshot_policies WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "快照策略"))?;
+    let dataset_id = row_str(&row, "dataset_id"); let prefix = row_str(&row, "name_prefix"); let keep = row.try_get::<i64,_>("keep").unwrap_or(7); let immutable_days = row.try_get::<i64,_>("immutable_days").unwrap_or(0);
+    let full = run_policy_once(&state, &id, &dataset_id, &prefix, keep, immutable_days, trace).await?;
     audit_action(&state, &headers, &ctx, "storage.snapshot_policy.run", "snapshot_policy", Some(&id), json!({"snapshot": full})).await;
     Ok(Json(json!({"id": id, "snapshot": full})))
 }
@@ -149,15 +166,15 @@ pub async fn run_snapshot_policy(State(state): State<AppState>, Extension(req): 
 pub async fn file_request_tick(state: &AppState) { fr_release_expired(state).await; }
 
 pub async fn snapshot_policy_tick(state: &AppState) {
-    let rows = sqlx::query("SELECT id, dataset_id, name_prefix, schedule, keep, last_run_at FROM snapshot_policies WHERE enabled = 1").fetch_all(&state.pool).await.unwrap_or_default();
+    let rows = sqlx::query("SELECT id, dataset_id, name_prefix, schedule, keep, immutable_days, last_run_at FROM snapshot_policies WHERE enabled = 1").fetch_all(&state.pool).await.unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
     for row in rows {
         let schedule = row_str(&row, "schedule");
         let Ok(period) = schedule_seconds(&schedule, "snapshot-tick") else { continue; };
         let last = row_opt_str(&row, "last_run_at").and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok()).map(|d| d.timestamp()).unwrap_or(0);
         if now - last < period { continue; }
-        let id = row_str(&row, "id"); let ds = row_str(&row, "dataset_id"); let prefix = row_str(&row, "name_prefix"); let keep = row.try_get::<i64,_>("keep").unwrap_or(7);
-        if let Err(e) = run_policy_once(state, &id, &ds, &prefix, keep, "snapshot-tick").await {
+        let id = row_str(&row, "id"); let ds = row_str(&row, "dataset_id"); let prefix = row_str(&row, "name_prefix"); let keep = row.try_get::<i64,_>("keep").unwrap_or(7); let immutable_days = row.try_get::<i64,_>("immutable_days").unwrap_or(0);
+        if let Err(e) = run_policy_once(state, &id, &ds, &prefix, keep, immutable_days, "snapshot-tick").await {
             tracing::warn!(policy = %id, code = %e.code, "scheduled snapshot failed");
         }
     }

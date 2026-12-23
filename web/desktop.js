@@ -3,11 +3,16 @@
    The shell is native DOM; each business app runs in its own same-origin iframe
    so window state, focus, geometry and reloads stay isolated per application. */
 
+// Each media app is now an independent backend + account system on its own HTTPS port.
+const OS_APP_PORTS = { videos: 8005, photos: 8006, music: 8007 };
+const OS_APP_ENTRIES = Object.fromEntries(Object.entries(OS_APP_PORTS).map(([k, port]) => [k, `https://${location.hostname}:${port}/`]));
 const OS_APPS = [
   { id:'settings', name:'系统设置', icon:'i-settings', group:'系统管理', caps:[], tile:['#7d8fa1','#43546a'], w:960, h:660, desktop:false, native:true, keywords:'系统设置 控制面板 外观 壁纸 主题 Dock 玻璃 桌面 快捷方式' },
   { id:'dashboard', name:'仪表盘', icon:'i-home', group:'系统管理', caps:[], tile:['#2d8b84','#135b57'], w:1080, h:720, desktop:true, pinned:true, keywords:'首页 概览 资源 状态' },
   { id:'files', name:'文件管理', icon:'i-folder', group:'文件与协作', caps:['files.use'], tile:['#3f8bb8','#1f5a85'], w:1080, h:720, desktop:true, pinned:true, keywords:'文件 文件夹 上传 下载 回收站 分享' },
-  { id:'media', name:'媒体中心', icon:'i-film', group:'媒体', caps:['media.use'], tile:['#8a62b5','#563b84'], w:1100, h:740, desktop:true, pinned:true, keywords:'照片 相册 视频 音乐 播放' },
+  { id:'videos', name:'影视', icon:'i-film', group:'影音', caps:['media.use'], tile:['#3f6788','#1d3f5c'], w:1100, h:740, desktop:true, pinned:true, keywords:'影视 电影 视频 影片 片库 放映厅 继续观看 播放 转码 DLNA 媒体库' },
+  { id:'photos', name:'相册', icon:'i-image', group:'影音', caps:['media.use'], tile:['#a58a72','#6d5643'], w:1080, h:720, desktop:true, pinned:false, keywords:'相册 照片 人物 收藏 相册共享 去重 时光轴' },
+  { id:'music', name:'音乐', icon:'i-music', group:'影音', caps:['media.use'], tile:['#7b8f7f','#4a5f4f'], w:1060, h:700, desktop:true, pinned:false, keywords:'音乐 歌单 音频 播放 继续听 听歌' },
   { id:'storage', name:'存储管理', icon:'i-hard-drive', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['#398d6c','#1c5a48'], w:1060, h:720, desktop:true, pinned:true, keywords:'存储池 数据集 磁盘 ZFS 快照' },
   { id:'apps', name:'Docker 应用', icon:'i-container', group:'应用与虚拟化', caps:['apps.manage','apps.operate'], tile:['#2f82a8','#175473'], w:1080, h:720, desktop:true, pinned:true, keywords:'应用 容器 Docker' },
   { id:'network', name:'网络与防火墙', icon:'i-globe', group:'网络与安全', caps:['network.manage'], tile:['#2d7da7','#174d6c'], w:1040, h:700, desktop:true, pinned:true, keywords:'网络 接口 IP 防火墙 代理 VPN' },
@@ -16,7 +21,7 @@ const OS_APPS = [
   { id:'mounts', name:'外接与远程挂载', icon:'i-server', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['#59829d','#33536b'], w:980, h:680, desktop:true, keywords:'外接 USB 远程挂载' },
   { id:'iscsi', name:'iSCSI 存储', icon:'i-database', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['#4d7898','#2c4d68'], w:1000, h:680, desktop:true, keywords:'iSCSI LUN target' },
   { id:'versions', name:'同步与版本', icon:'i-history', group:'文件与协作', caps:['files.use'], tile:['#4f8b91','#285b61'], w:1000, h:680, desktop:true, keywords:'同步 版本 历史' },
-  { id:'seek', name:'素材库 Seek', icon:'i-image', group:'媒体', caps:['media.use'], tile:['#6380aa','#38537a'], w:1040, h:700, desktop:true, keywords:'素材 索引 搜索 图片' },
+  { id:'seek', name:'素材库 Seek', icon:'i-image', group:'文件与协作', caps:['media.use'], tile:['#6380aa','#38537a'], w:1040, h:700, desktop:true, keywords:'素材 索引 搜索 图片' },
   { id:'backup', name:'备份与恢复', icon:'i-archive', group:'数据保护', caps:['backup.manage'], tile:['#498a74','#265c4c'], w:1040, h:700, desktop:true, keywords:'备份 恢复 restic' },
   { id:'replication', name:'存储复制', icon:'i-git-branch', group:'数据保护', caps:['backup.manage'], tile:['#4b7d9c','#2b506a'], w:1040, h:700, desktop:true, keywords:'复制 异地 ZFS send' },
   { id:'compose', name:'应用中心', icon:'i-store', group:'应用与虚拟化', caps:['apps.manage','apps.operate'], tile:['#6b6fe0','#3d3e9e'], w:1040, h:700, desktop:true, keywords:'应用中心 应用 仓 仓库 模板 compose' },
@@ -55,7 +60,8 @@ const OS_ACCENTS = {
   amber:{ name:'琥珀', a:'#9a5a16', hover:'#7c480f', soft:'#f6ebdc', bright:'#e0a867', darkText:'#e2ac6e', darkSoft:'#40311e', darkSolid:'#9a5a16', darkHover:'#7d4912' }
 };
 const OS_TILE_KINDS = {
-  settings:'settings', files:'files', compose:'appcenter', dashboard:'monitor', backup:'backup', media:'media',
+  settings:'settings', files:'files', compose:'appcenter', dashboard:'monitor', backup:'backup', videos:'media',
+  photos:'photos', music:'music',
   downloads:'downloads', apps:'docker', logs:'logs', logsAlias:'logs', help:'help', storage:'storage', network:'network',
   shares:'share', mounts:'mounts', iscsi:'iscsi', versions:'versions', seek:'seek', replication:'replication', vms:'vms',
   ddns:'ddns', users:'users', directory:'directory', security:'security', alerts:'alerts', hardware:'hardware',
@@ -69,9 +75,9 @@ const OS_SPECIAL_SHORTCUTS = [
   { key:'logs', appId:'logs', name:'日志', icon:'i-terminal', kind:'logs', tile:['#4b6f82','#29485a'], caps:['monitor.read'], keywords:'日志 系统运维 诊断' },
   { key:'downloads', appId:'downloads', name:'下载', icon:'i-download', kind:'downloads', tile:['#3d8a7a','#1d5b50'], caps:['apps.operate'], keywords:'下载 任务 aria2' }
 ];
-const OS_DEFAULT_SHORTCUTS = ['files','trash','settings','appcenter','backup','monitor','logs','apps','media','downloads'];
+const OS_DEFAULT_SHORTCUTS = ['files','trash','settings','appcenter','backup','monitor','logs','apps','videos','photos','downloads'];
 const OS_SETTINGS_PANES = [
-  { id:'appearance', name:'外观', icon:'i-palette', desc:'主题、材质与壁纸', kw:'主题 颜色 壁纸 玻璃 外观 强调色 浅色 深色 磨砂' },
+  { id:'appearance', name:'外观', icon:'i-palette', desc:'主题、材质与壁纸', kw:'主题 颜色 壁纸 玻璃 液态玻璃 外观 强调色 浅色 深色 清透 浓郁' },
   { id:'desktop', name:'桌面与 Dock', icon:'i-layout', desc:'快捷方式、组件与 Dock', kw:'桌面 快捷方式 图标 小组件 布局 图标大小 dock 程序坞 放大 自动隐藏 固定' },
   { id:'storage', name:'存储与共享', icon:'i-hard-drive', desc:'存储池、数据集与共享协议', kw:'存储 硬盘 磁盘 zfs 存储池 数据集 快照 共享 smb nfs webdav 协议 挂载 iscsi' },
   { id:'users', name:'用户与权限', icon:'i-users', desc:'账户、角色与用户组', kw:'用户 账户 角色 权限 用户组 群组 账号 管理员 mfa 目录 安全' },
@@ -95,7 +101,7 @@ const OS_ACTIONS = [
   { id:'update', name:'查看系统更新', icon:'i-refresh', run:()=>osOpen('ops') }
 ];
 const OS_HELP = [
-  {cat:'锚点', title:'桌面与窗口', kw:'窗口 隐藏 放大 关闭 分屏 移动 调整大小 Dock 顶栏 毛玻璃', body:'窗口标题栏左侧显示应用标识，右侧为“隐藏 / 放大（还原）/ 关闭”窗口操作。标题栏支持拖动与左右半屏吸附，窗口边缘可调整尺寸。桌面快捷方式、小组件与 Dock 沿用同一套青瓷外壳材质。'},
+  {cat:'锚点', title:'桌面与窗口', kw:'窗口 隐藏 放大 关闭 分屏 移动 调整大小 Dock 液态玻璃', body:'窗口标题栏左侧显示应用标识，右侧为“隐藏 / 放大（还原）/ 关闭”窗口操作。标题栏支持拖动与左右半屏吸附，窗口边缘可调整尺寸。桌面快捷方式、小组件与 Dock 统一采用液态玻璃材质，以高光边缘与低对比层次呈现内容。'},
   {cat:'锚点', title:'启动器与全局搜索', kw:'启动器 搜索 应用 文件 Ctrl+K', body:'Ctrl+K 或顶栏搜索入口打开启动器，范围覆盖当前账户可访问的应用、设置操作与文件。文件结果在文件管理器中定位到父目录并高亮目标。'},
   {cat:'锚点', title:'通知、任务与连接状态', kw:'通知 告警 任务中心 离线 重连', body:'顶栏铃铛汇总活动告警，任务中心展示诊断包与备份运行记录。连接中断时页面顶部显示离线状态并暂停写操作，恢复后继续轮询。'},
   {cat:'数据', title:'共享文件夹与权限', kw:'共享 文件夹 ACL 权限 配额', body:'共享服务管理 SMB、NFS 与 WebDAV 入口，按用户或组授予数据集访问权限；普通用户仅能看到已授权数据。'},
@@ -103,7 +109,7 @@ const OS_HELP = [
   {cat:'数据', title:'存储池与快照', kw:'存储池 ZFS 数据集 快照 扩容', body:'存储管理维护 ZFS 存储池、数据集与快照方案；销毁、替换和导出操作要求确认文本。'},
   {cat:'数据', title:'备份与恢复', kw:'备份 restic 恢复 保留 演练', body:'备份与恢复管理目标、任务、保留策略与恢复预检；空间不足或路径异常会被服务端阻止，运行记录汇总在任务中心。'},
   {cat:'应用', title:'Docker 与虚拟机', kw:'Docker Compose 虚拟机 KVM 应用仓库', body:'应用容器以无特权最小权限运行；虚拟机提供启动、停止、快照与控制台。原始容器策略关闭时不暴露绕过入口。'},
-  {cat:'媒体', title:'照片、人脸与播放', kw:'照片 相册 播放 音乐 人脸 去重', body:'媒体中心聚合照片、视频、音乐、歌单、播放进度、收藏、相册共享、本地人脸聚类与重复项检测；视觉索引可关闭和清除，原图保持不变。'},
+  {cat:'影音', title:'影视、相册与音乐', kw:'影视 电影 视频 相册 照片 音乐 播放 人脸 去重 片源 DLNA 端口 独立应用', body:'影视、相册、音乐是三个独立应用，各自有独立入口、独立页面与独立端口：影视 https://<主机>:8005/（主入口 /v），相册 https://<主机>:8006/（/p），音乐 https://<主机>:8007/（/music）。影视提供放映厅、继续观看、视频片库与片源/DLNA 管理；相册提供时光轴、相册共享、人物聚类、收藏与重复项；音乐提供歌单、队列与续播同步。三者共用 LINAS 媒体库索引与登录会话，但应用页面与端口彼此隔离；视觉索引只处理照片，可关闭和清除，原图保持不变。'},
   {cat:'网络', title:'网络与防火墙', kw:'网络 接口 防火墙 代理 WireGuard DDNS', body:'网络接口、代理、WireGuard 与防火墙变更进入 120 秒试运行，未确认的配置自动回滚。'},
   {cat:'账户', title:'锁屏、切换账户与退出', kw:'锁屏 切换账户 退出 登录 口令', body:'用户菜单提供修改口令、锁定屏幕、切换账户与退出登录。桌面空闲后自动锁定；切换账户会关闭当前会话中的全部应用窗口。'}
 ];
@@ -116,12 +122,24 @@ const OS_SHORTCUTS = [
 
 const OSK = {
   root:null, windows:[], active:null, z:30, mobile:false,
-  pinned:[], layout:{}, settings:{theme:'light',dnd:false,wallpaper:'linas-celadon',widgets:true,recent:[],accent:'teal',glass:'frosted',iconSize:'md',dockSize:'md',dockMagnify:true,dockAutoHide:false,shortcuts:null}, settingsPane:'appearance', settingsQuery:'', settingsAux:{}, netHistory:[],
+  pinned:[], layout:{}, settings:{theme:'light',dnd:false,wallpaper:'linas-celadon',widgets:true,recent:[],accent:'teal',glass:'liquid',iconSize:'md',dockSize:'md',dockMagnify:true,dockAutoHide:false,shortcuts:null}, settingsPane:'appearance', settingsQuery:'', settingsAux:{}, netHistory:[],
   timers:[], alerts:[], tasks:null, taskTab:'running', helpTab:'docs', helpQuery:'', expandedTasks:new Set(),
   panel:null, menu:null, switcher:null, offline:false, locked:false, lastNet:null, lastInput:Date.now(), dragging:false
 };
 
 function osIcon(name, cls='') { return `<svg class="os-icon ${cls}" aria-hidden="true"><use href="/icons.svg#${name}"></use></svg>`; }
+function osFocusables(root) {
+  return [...root.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]):not([type=hidden]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])')]
+    .filter(el => el.getClientRects().length > 0 && !el.closest('.hidden'));
+}
+function osTrapTab(e, root) {
+  if (e.key !== 'Tab') return;
+  const items = osFocusables(root);
+  if (!items.length) { e.preventDefault(); return; }
+  const first = items[0], last = items[items.length - 1], active = document.activeElement;
+  if (e.shiftKey && (active === first || !root.contains(active))) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && (active === last || !root.contains(active))) { e.preventDefault(); first.focus(); }
+}
 function osApp(id) { return OS_APPS.find(a => a.id === id); }
 function osCaps() { return Array.isArray(ME?.capabilities) ? ME.capabilities : []; }
 function osCan(caps) { return !caps || !caps.length || caps.some(c => osCaps().includes(c)); }
@@ -165,10 +183,11 @@ function osActiveShortcuts() {
 function osLoadSettings() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(osStorageKey()) || '{}') || {}; } catch (_) { saved = {}; }
-  const defaults = {theme:'light',dnd:false,wallpaper:'linas-celadon',widgets:true,recent:[],accent:'teal',glass:'frosted',iconSize:'md',dockSize:'md',dockMagnify:true,dockAutoHide:false,shortcuts:null};
+  const defaults = {theme:'light',dnd:false,wallpaper:'linas-celadon',widgets:true,recent:[],accent:'teal',glass:'liquid',iconSize:'md',dockSize:'md',dockMagnify:true,dockAutoHide:false,shortcuts:null};
   OSK.settings = Object.assign(defaults, saved.settings || {});
   if (!OS_ACCENTS[OSK.settings.accent]) OSK.settings.accent = 'teal';
-  if (!['clear','frosted','dense'].includes(OSK.settings.glass)) OSK.settings.glass = 'frosted';
+  if (OSK.settings.glass === 'frosted') OSK.settings.glass = 'liquid';
+  if (!['liquid','clear','dense'].includes(OSK.settings.glass)) OSK.settings.glass = 'liquid';
   if (!['sm','md','lg'].includes(OSK.settings.iconSize)) OSK.settings.iconSize = 'md';
   if (!['sm','md','lg'].includes(OSK.settings.dockSize)) OSK.settings.dockSize = 'md';
   OSK.layout = saved.layout || {};
@@ -207,7 +226,7 @@ function osApplyTheme() {
   document.documentElement.dataset.theme = t;
   try { localStorage.setItem('linas.theme', t); } catch (_) { /* ignore */ }
   const tokens = osAccentTokens();
-  OSK.windows.forEach(w => { const ifr = w.el?.querySelector('iframe'); if (ifr?.contentWindow) ifr.contentWindow.postMessage({type:'linas-theme', theme:t, tokens}, location.origin); });
+  OSK.windows.forEach(w => { const ifr = w.el?.querySelector('iframe'); if (ifr?.contentWindow) ifr.contentWindow.postMessage({type:'linas-theme', theme:t, tokens}, '*'); });
 }
 function osApplySettings() {
   osApplyTheme(); osApplyAccent();
@@ -233,7 +252,7 @@ function osRefreshAppearanceHosts() {
 function osSetTheme(choice) { OSK.settings.theme = choice; osSaveSettings(); osApplySettings(); osRefreshAppearanceHosts(); osToast('主题已保存', 'ok'); }
 function osSetWallpaper(id) { OSK.settings.wallpaper = id; osSaveSettings(); osApplySettings(); osRefreshAppearanceHosts(); osToast('壁纸已更新', 'ok'); }
 function osSetAccent(id) { if (!OS_ACCENTS[id]) return; OSK.settings.accent = id; osSaveSettings(); osApplySettings(); osRefreshAppearanceHosts(); osToast('强调色已更新', 'ok'); }
-function osSetGlass(id) { if (!['clear','frosted','dense'].includes(id)) return; OSK.settings.glass = id; osSaveSettings(); osApplySettings(); osRefreshAppearanceHosts(); osToast('玻璃材质已更新', 'ok'); }
+function osSetGlass(id) { if (!['liquid','clear','dense'].includes(id)) return; OSK.settings.glass = id; osSaveSettings(); osApplySettings(); osRefreshAppearanceHosts(); osToast('玻璃材质已更新', 'ok'); }
 function osSetIconSize(id) { if (!['sm','md','lg'].includes(id)) return; OSK.settings.iconSize = id; osSaveSettings(); osApplySettings(); osRefreshAppearanceHosts(); }
 function osSetDockSize(id) { if (!['sm','md','lg'].includes(id)) return; OSK.settings.dockSize = id; osSaveSettings(); osApplySettings(); osRefreshAppearanceHosts(); }
 function osSetDockMagnify(on) { OSK.settings.dockMagnify = !!on; osSaveSettings(); osApplySettings(); osRefreshAppearanceHosts(); osToast(on ? 'Dock 悬停放大已开启' : 'Dock 悬停放大已关闭', 'ok'); }
@@ -336,7 +355,8 @@ function osRestoreSession() {
   let ids = requested.filter(id => osAllowed(osApp(id)));
   if (requested.length && ids.length < requested.length) osToast('已跳过不可访问或已卸载的应用窗口', 'err');
   // Explicit deep-link wins on a cold open.
-  const hashApp = (location.hash || '').replace(/^#\/?/, '').split('/')[0];
+  let hashApp = (location.hash || '').replace(/^#\/?/, '').split('/')[0];
+  if (hashApp === 'media') { hashApp = 'videos'; history.replaceState(null, '', '#/videos'); }
   if (!OSK.windows.length && osAllowed(osApp(hashApp))) ids = [hashApp];
   if (!OSK.windows.length && OSK.mobile && ids.length > 1) ids = ids.slice(-1);
   ids.forEach(id => osOpen(id, {silent:true, restore:true}));
@@ -604,6 +624,7 @@ function osInitialGeom(app, index=0) {
   return {x:Math.max(8, Math.round((wa.w - w) / 2 + off - 40)), y:Math.max(8, Math.round((wa.h - h) / 2 + off - 20)), w, h};
 }
 function osOpen(id, opts={}) {
+  if (id === 'media') id = 'videos';
   const app = osApp(id);
   if (!app) return;
   closeMenus(); closePanels(); osCloseLauncher();
@@ -623,7 +644,7 @@ function osOpen(id, opts={}) {
         <button class="os-win-action close" title="关闭窗口" aria-label="关闭窗口" onclick="osCloseWindow(${js(id)})">${osIcon('i-close')}<span>关闭</span></button>
       </div>
     </div>
-    <div class="os-win-body">${app.native ? `<div class="os-win-native${id === 'settings' ? ' os-settings-native' : ''}" id="os-native-${id}">${osRenderNative(id)}</div>` : `<div class="os-win-loading">正在打开 ${esc(app.name)}…</div><iframe title="${esc(app.name)}" src="/desktop?app=${encodeURIComponent(id)}#/${encodeURIComponent(id)}" allow="clipboard-read; clipboard-write; fullscreen"></iframe>`}</div>
+    <div class="os-win-body">${app.native ? `<div class="os-win-native${id === 'settings' ? ' os-settings-native' : ''}" id="os-native-${id}">${osRenderNative(id)}</div>` : `<div class="os-win-loading">正在打开 ${esc(app.name)}…</div><iframe title="${esc(app.name)}" src="${OS_APP_ENTRIES[id] || `/desktop?app=${encodeURIComponent(id)}#/${encodeURIComponent(id)}`}" allow="clipboard-read; clipboard-write; fullscreen"></iframe>`}</div>
     ${['n','s','e','w','ne','nw','se','sw'].map(d => `<div class="os-rh ${d}" data-edge="${d}"></div>`).join('')}`;
   $('#os-windows').appendChild(el);
   win = {id, app, el, geom, restoreGeom:null, minimized:false, max:false, snapped:null, iframeReady:false};
@@ -637,7 +658,7 @@ function osOpen(id, opts={}) {
   const iframe = el.querySelector('iframe');
   if (iframe) iframe.addEventListener('load', () => {
     win.iframeReady = true; el.querySelector('.os-win-loading')?.classList.add('hidden');
-    if (iframe.contentWindow) iframe.contentWindow.postMessage({type:'linas-theme', theme:osResolvedTheme(), tokens:osAccentTokens()}, location.origin);
+    if (iframe.contentWindow) iframe.contentWindow.postMessage({type:'linas-theme', theme:osResolvedTheme(), tokens:osAccentTokens()}, '*');
   });
   if (!OSK.mobile) requestAnimationFrame(() => {
     const dockBtn = document.querySelector(`#os-dock .os-dock-app[data-app="${CSS.escape(id)}"]`);
@@ -645,7 +666,7 @@ function osOpen(id, opts={}) {
   });
   OSK.settings.recent = [id, ...(OSK.settings.recent || []).filter(x => x !== id)].slice(0, 8);
   if (!opts.restore) osSaveSettings();
-  osFocus(id); osLoadWidgets(); osSaveSession();
+  osFocus(id, !opts.restore); osLoadWidgets(); osSaveSession();
   if (opts.message && iframe) osSendToApp(id, opts.message);
   if (!opts.restore) osBounceDock(id);
   if (id === 'settings') osLoadSettingsAux();
@@ -667,7 +688,7 @@ function osApplyGeom(win, g, animate=false) {
     btn.querySelector('use')?.setAttribute('href', win.max ? '/icons.svg#i-minimize' : '/icons.svg#i-maximize');
   }
 }
-function osFocus(id) {
+function osFocus(id, moveFocus=false) {
   if (!id) { OSK.active = null; document.querySelectorAll('.os-window.active').forEach(el => el.classList.remove('active')); $('#os-current-app').textContent = '桌面'; osRenderDock(); return; }
   const win = OSK.windows.find(w => w.id === id); if (!win) return;
   OSK.active = id;
@@ -678,6 +699,12 @@ function osFocus(id) {
   win.el?.setAttribute('aria-hidden','false');
   const other = OSK.windows.find(w => w.id !== id && !w.minimized); if (other) other.el?.setAttribute('aria-hidden','true');
   const ca = $('#os-current-app'); if (ca) ca.textContent = win.app.name;
+  if (moveFocus && win.el) requestAnimationFrame(() => {
+    if (OSK.active !== id) return;
+    if (win.el.contains(document.activeElement)) return;
+    const target = win.el.querySelector('iframe') || win.el.querySelector('.os-win-native button, .os-win-native input, .os-win-native select, .os-win-native a[href]') || win.el;
+    try { target.focus({preventScroll:true}); } catch (_) { target.focus(); }
+  });
   osRenderDock(); osSaveSession(); osLoadWidgets();
 }
 window.osFocus = osFocus;
@@ -847,7 +874,7 @@ function osMenuAt(anchor, items) {
 function osAppMenu(anchor) {
   const w = OSK.windows.find(x => x.id === OSK.active);
   const items = w ? [
-    {label:'刷新当前应用', icon:'i-refresh', action:()=>{ const ifr = w.el.querySelector('iframe'); if (ifr) ifr.contentWindow.location.reload(); else { const nat = $(`#os-native-${w.id}`); if (nat) nat.innerHTML = osRenderNative(w.id); } }},
+    {label:'刷新当前应用', icon:'i-refresh', action:()=>{ const ifr = w.el.querySelector('iframe'); if (ifr) { try { ifr.contentWindow.location.reload(); } catch(_) { ifr.src = ifr.src; } } else { const nat = $(`#os-native-${w.id}`); if (nat) nat.innerHTML = osRenderNative(w.id); } }},
     {label:'隐藏到 Dock', icon:'i-minimize', action:()=>osMinimizeWindow(w.id)},
     {label:'最大化 / 还原', icon:'i-maximize', shortcut:'双击标题栏', action:()=>osToggleMax(w.id)},
     {label:'左半屏', icon:'i-arrow-left', action:()=>osSnapWindow(w,'left')},
@@ -876,15 +903,21 @@ function osDesktopContext(e) {
 }
 function osModal(title, html) {
   const b = $('#os-modal'), c = $('#os-modal-card'); if (!b || !c) return;
+  if (b.classList.contains('hidden')) OSK._modalPrev = document.activeElement;
   c.innerHTML = `<h3>${esc(title)}</h3>${html}`; b.classList.remove('hidden');
   const first = c.querySelector('input,select,textarea,button'); setTimeout(() => first?.focus(), 30);
 }
-function osCloseModal() { $('#os-modal')?.classList.add('hidden'); const c = $('#os-modal-card'); if (c) c.innerHTML=''; }
+function osCloseModal() {
+  const b = $('#os-modal'); if (!b || b.classList.contains('hidden')) return;
+  b.classList.add('hidden'); const c = $('#os-modal-card'); if (c) c.innerHTML='';
+  const prev = OSK._modalPrev; OSK._modalPrev = null;
+  if (prev && document.contains(prev)) { try { prev.focus(); } catch (_) {} }
+}
 window.osCloseModal = osCloseModal;
 
 /* ---------- Launcher + global search ---------- */
-function osOpenLauncher() { closeMenus(); closePanels(); const l = $('#os-launcher'); if (!l) return; l.classList.remove('hidden'); const inp = $('#os-launcher-search'); if (inp) { inp.value = ''; setTimeout(() => inp.focus(), 30); } osRenderLauncher(); }
-function osCloseLauncher() { $('#os-launcher')?.classList.add('hidden'); }
+function osOpenLauncher() { closeMenus(); closePanels(); const l = $('#os-launcher'); if (!l) return; if (l.classList.contains('hidden')) OSK._launcherPrev = document.activeElement; l.classList.remove('hidden'); const inp = $('#os-launcher-search'); if (inp) { inp.value = ''; setTimeout(() => inp.focus(), 30); } osRenderLauncher(); }
+function osCloseLauncher() { const l = $('#os-launcher'); if (!l || l.classList.contains('hidden')) return; l.classList.add('hidden'); const prev = OSK._launcherPrev; OSK._launcherPrev = null; if (prev && document.contains(prev)) { try { prev.focus(); } catch (_) {} } }
 window.osOpenLauncher = osOpenLauncher; window.osCloseLauncher = osCloseLauncher;
 window.desktopToggleLauncher = open => open === false ? osCloseLauncher() : osOpenLauncher();
 let _fileSearchSeq = 0;
@@ -899,7 +932,7 @@ function osRenderLauncher() {
   if (!q) {
     const recent = (OSK.settings.recent || []).map(id => osApp(id)).filter(a => a && osAllowed(a));
     if (recent.length) html += `<div class="os-launcher-section"><div class="os-launcher-title"><span>最近使用</span></div><div class="os-launcher-grid">${recent.slice(0,6).map(a => osLauncherTile(a)).join('')}</div></div>`;
-    ['文件与协作','媒体','数据保护','应用与虚拟化','网络与安全','系统管理','帮助'].forEach(group => {
+    ['文件与协作','影音','数据保护','应用与虚拟化','网络与安全','系统管理','帮助'].forEach(group => {
       const list = apps.filter(a => a.group === group);
       if (list.length) html += `<div class="os-launcher-section"><div class="os-launcher-title"><span>${esc(group)}</span><span>${list.length} 个应用</span></div><div class="os-launcher-grid">${list.map(a => osLauncherTile(a)).join('')}</div></div>`;
     });
@@ -994,7 +1027,7 @@ window.osRenderControl = () => {
       <button class="os-control-tile${OSK.settings.dnd ? ' active' : ''}" onclick="osSetDnd(${!OSK.settings.dnd})"><span class="tile-icon">${osIcon('i-bell-off')}</span><span><b>勿扰模式</b><span>${OSK.settings.dnd ? '已开启 · 普通通知静音' : '关闭'}</span></span></button>
       <button class="os-control-tile${OSK.settings.widgets ? ' active' : ''}" onclick="osSetWidgets(${!OSK.settings.widgets})"><span class="tile-icon">${osIcon('i-layout')}</span><span><b>桌面小组件</b><span>${OSK.settings.widgets ? '显示中' : '已隐藏'}</span></span></button>
       <button class="os-control-tile" onclick="osOpenSettingsPane('desktop')"><span class="tile-icon">${osIcon('i-grid')}</span><span><b>桌面快捷方式</b><span>${osActiveShortcuts().length} 个项目</span></span></button>
-      <button class="os-control-tile" onclick="osOpenSettingsPane('appearance')"><span class="tile-icon">${osIcon('i-palette')}</span><span><b>玻璃与外观</b><span>${OSK.settings.glass === 'clear' ? '清透' : OSK.settings.glass === 'dense' ? '浓郁' : '磨砂'} · 更多</span></span></button>
+      <button class="os-control-tile" onclick="osOpenSettingsPane('appearance')"><span class="tile-icon">${osIcon('i-palette')}</span><span><b>玻璃与外观</b><span>${OSK.settings.glass === 'clear' ? '清透' : OSK.settings.glass === 'dense' ? '浓郁' : '液态玻璃'} · 更多</span></span></button>
     </div></div>
     <div class="os-panel-section"><div class="os-panel-label">网络</div>
       <div class="os-widget-row"><span>${net ? esc(net.hostname || 'LINAS') : '管理连接'}</span><b>${net ? `${upIfaces.length} 个接口在线` : '正常'}</b></div>
@@ -1015,7 +1048,7 @@ window.osRenderControl = () => {
         <button class="os-btn" onclick="osPower('reboot')">${osIcon('i-refresh')}重启</button>
         <button class="os-btn danger" onclick="osPower('poweroff')">${osIcon('i-power')}关机</button>
       </div>` : '<div class="os-widget-sub" style="margin-top:8px">仅所有者可以执行电源操作。</div>'}
-      <div class="os-widget-sub" style="margin-top:8px">浏览器桌面不提供本地应急面板；物理显示器应急功能仅在设备本机可用。</div>
+      <div class="os-power-grid" style="margin-top:8px"><button class="os-btn" onclick="osTogglePanel();openEmergencyPanel()">${osIcon('i-shield')}本地应急面板</button></div>
     </div>`;
 };
 async function osLoadControlData() {
@@ -1188,8 +1221,8 @@ function osSettingsAppearancePane() {
     {id:'system', name:'跟随系统', desc:'随设备切换'}
   ];
   const glass = [
+    {id:'liquid', name:'液态玻璃', desc:'柔和折射与高光边缘'},
     {id:'clear', name:'清透', desc:'更薄、更通透'},
-    {id:'frosted', name:'磨砂', desc:'均衡模糊与可读性'},
     {id:'dense', name:'浓郁', desc:'更高不透明度'}
   ];
   return `<div class="os-settings-head"><div><h2>外观</h2><p>主题、强调色、壁纸与玻璃材质。</p></div><span class="os-settings-badge">${osIcon('i-sparkles')}实时预览</span></div>
@@ -1201,14 +1234,14 @@ function osSettingsAppearancePane() {
         <section class="os-set-card"><div class="os-set-card-head"><div><h3>强调色</h3><p>界面强调与选中状态。</p></div></div>
           <div class="os-accent-row os-accent-row--settings">${Object.entries(OS_ACCENTS).map(([key,a]) => `<button class="os-accent-swatch${OSK.settings.accent === key ? ' active' : ''}" data-accent-choice="${key}" style="--swatch:${a.a};--swatch-soft:${a.soft}" title="${a.name}" aria-label="强调色：${a.name}" onclick="osSetAccent('${key}')"><i></i><span>${a.name}</span></button>`).join('')}</div>
         </section>
-        <section class="os-set-card"><div class="os-set-card-head"><div><h3>玻璃材质</h3><p>表面透光与模糊程度。</p></div></div>
+        <section class="os-set-card"><div class="os-set-card-head"><div><h3>表面材质</h3><p>液态玻璃的透光、折射与高光层次。</p></div></div>
           <div class="os-glass-row">${glass.map(g => `<button class="os-glass-card${OSK.settings.glass === g.id ? ' active' : ''}" data-glass-choice="${g.id}" onclick="osSetGlass('${g.id}')"><span class="os-glass-chip chip-${g.id}"></span><b>${g.name}</b><small>${g.desc}</small></button>`).join('')}</div>
         </section>
       </div>
       <section class="os-set-card"><div class="os-set-card-head"><div><h3>桌面壁纸</h3><p>当前：${esc(wall.name)}</p></div></div>
         <div class="os-settings-wallpapers">${OS_WALLPAPERS.map(w => `<button class="os-settings-wall${OSK.settings.wallpaper === w.id ? ' active' : ''}" data-wallpaper="${w.id}" onclick="osSetWallpaper('${w.id}')"><span style="background-image:url('${w.url}')"></span><b>${esc(w.name)}</b>${OSK.settings.wallpaper === w.id ? `<i>${osIcon('i-check')}</i>` : ''}</button>`).join('')}</div>
       </section>
-      <section class="os-settings-preview" aria-label="桌面外观实时预览"><div class="os-preview-meta"><b>实时预览</b><span>${esc(wall.name)} · ${OS_ACCENTS[OSK.settings.accent]?.name || '青瓷'} · ${glass.find(g => g.id === OSK.settings.glass)?.name || '磨砂'}</span></div><div class="os-preview-stage" style="background-image:linear-gradient(160deg,rgba(7,28,42,.10),rgba(4,20,32,.32)),url('${wall.url}')"><div class="os-preview-bar"><i></i><i></i><i></i><span></span></div><div class="os-preview-window"><span class="pv-controls"><i></i><i></i><i></i></span><span class="pv-side"><i></i><i></i><i></i></span><span class="pv-body"><i></i><i></i><i></i></span></div><div class="os-preview-dock"><i></i><i></i><i></i><i></i></div></div></section>
+      <section class="os-settings-preview" aria-label="桌面外观实时预览"><div class="os-preview-meta"><b>实时预览</b><span>${esc(wall.name)} · ${OS_ACCENTS[OSK.settings.accent]?.name || '青瓷'} · ${glass.find(g => g.id === OSK.settings.glass)?.name || '液态玻璃'}</span></div><div class="os-preview-stage" style="background-image:linear-gradient(160deg,rgba(7,28,42,.10),rgba(4,20,32,.32)),url('${wall.url}')"><div class="os-preview-bar"><i></i><i></i><i></i><span></span></div><div class="os-preview-window"><span class="pv-controls"><i></i><i></i><i></i></span><span class="pv-side"><i></i><i></i><i></i></span><span class="pv-body"><i></i><i></i><i></i></span></div><div class="os-preview-dock"><i></i><i></i><i></i><i></i></div></div></section>
     </div>`;
 }
 function osSettingsDesktopPane() {
@@ -1417,7 +1450,7 @@ function osSettingsAboutPane() {
       <section class="os-about-hero"><span class="os-brand-mark">${osIcon('i-layers')}</span><div><h2>LINAS</h2><p>私有云桌面 · 浏览器端</p></div><span class="os-about-ver">v${esc(version)}</span></section>
       <div class="os-set-grid">
         <section class="os-set-card"><h3>本机信息</h3><div class="os-about-kv"><span>主机名</span><b>${esc(hostName)}</b><span>访问地址</span><b>${esc(location.origin)}</b><span>当前账户</span><b>${esc(ME?.user?.username || '')} · ${esc(osRoleText())}</b><span>桌面引擎</span><b>DOM / CSS / SVG + 同源业务窗口</b></div></section>
-        <section class="os-set-card"><h3>桌面能力</h3><div class="os-about-tags"><span>桌面快捷方式</span><span>系统设置</span><span>透明毛玻璃</span><span>Dock 放大</span><span>四类小组件</span><span>窗口吸附</span><span>启动器搜索</span><span>通知中心</span></div></section>
+        <section class="os-set-card"><h3>桌面能力</h3><div class="os-about-tags"><span>桌面快捷方式</span><span>系统设置</span><span>液态玻璃</span><span>Dock 放大</span><span>四类小组件</span><span>窗口吸附</span><span>启动器搜索</span><span>通知中心</span></div></section>
       </div>
       <section class="os-set-card"><div class="os-set-card-head"><div><h3>帮助与诊断</h3><p>快捷键、问题编号与脱敏诊断包。</p></div><div class="os-settings-actions"><button class="os-btn sm" onclick="osOpen('help')">${osIcon('i-help-circle')}帮助与诊断</button><button class="os-btn sm" onclick="osSetSettingsPane('system')">系统与电源</button></div></div></section>
     </div>`;
@@ -1454,6 +1487,8 @@ function osHelpListHtml(items) {
 window.osRenderHelpList = () => { const list = $('#os-help-list'); if (!list) return; const q = OSK.helpQuery.trim().toLowerCase(); list.innerHTML = osHelpListHtml(OS_HELP.filter(h => !q || [h.title,h.body,h.cat,h.kw].join(' ').toLowerCase().includes(q))); };
 window.osRefreshNative = id => {
   const host = $(`#os-native-${id}`); if (!host) return;
+  const active = document.activeElement, inside = active && host.contains(active);
+  const focusId = inside ? active.id : '', focusPane = inside ? (active.dataset?.pane || '') : '', focusOnclick = inside ? (active.getAttribute('onclick') || '') : '';
   if (id === 'settings') {
     const sc = host.querySelector('.os-settings-scroll'); const top = sc ? sc.scrollTop : 0;
     const main = host.querySelector('.os-settings-main'); const paneTop = main ? main.scrollTop : 0;
@@ -1461,6 +1496,13 @@ window.osRefreshNative = id => {
     const ns = host.querySelector('.os-settings-scroll'); if (ns) ns.scrollTop = top;
     const nm = host.querySelector('.os-settings-main'); if (nm) nm.scrollTop = paneTop;
   } else host.innerHTML = osRenderNative(id);
+  if (inside) {
+    let target = focusId ? host.querySelector('#' + CSS.escape(focusId)) : null;
+    if (!target && focusPane) target = host.querySelector(`[data-pane="${CSS.escape(focusPane)}"]`);
+    if (!target && focusOnclick) target = [...host.querySelectorAll('button,input,select,a')].find(el => el.getAttribute('onclick') === focusOnclick);
+    if (!target) target = host.querySelector('.os-settings-nav-btn.active');
+    try { target?.focus({preventScroll:true}); } catch (_) { target?.focus(); }
+  }
 };
 window.osCopyDiag = async () => { const id = osDiagId(); try { await navigator.clipboard.writeText(id); osToast('诊断编号已复制', 'ok'); } catch (_) { const el = $('#os-diag-id'); el?.focus(); el?.select(); osToast('剪贴板不可用，已选中编号可手动复制', 'err'); } };
 window.osExportDiag = async () => {
@@ -1575,12 +1617,15 @@ function osResync() {
 }
 
 function osKeyboard(e) {
+  const lock = $('#os-lock'); if (lock && !lock.classList.contains('hidden')) { if (e.key === 'Tab') osTrapTab(e, lock); return; }
+  const launcher = $('#os-launcher'); if (launcher && !launcher.classList.contains('hidden')) { if (e.key === 'Tab') { osTrapTab(e, launcher); return; } }
+  const modal = $('#os-modal'); if (modal && !modal.classList.contains('hidden')) { if (e.key === 'Tab') { osTrapTab(e, modal); return; } }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); osOpenLauncher(); return; }
   if (e.key === 'F1') { e.preventDefault(); if (!OSK.locked) osOpen('help'); return; }
   if (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'l') { e.preventDefault(); osLock(); return; }
   if (e.key === 'Escape') { closeMenus(); closePanels(); osCloseLauncher(); osCloseModal(); OSK.switcher = null; $('#os-switcher')?.classList.add('hidden'); return; }
   if (e.altKey && e.key === 'Tab') { e.preventDefault(); osCycleSwitcher(e.shiftKey ? -1 : 1); return; }
-  if (e.type === 'keyup' && e.key === 'Alt' && OSK.switcher) { const id = OSK.switcher.ids[OSK.switcher.i]; OSK.switcher = null; $('#os-switcher')?.classList.add('hidden'); if (id) { osRestoreWindow(id); osFocus(id); } }
+  if (e.type === 'keyup' && e.key === 'Alt' && OSK.switcher) { const id = OSK.switcher.ids[OSK.switcher.i]; OSK.switcher = null; $('#os-switcher')?.classList.add('hidden'); if (id) { osRestoreWindow(id); osFocus(id, true); } }
 }
 function osCycleSwitcher(delta) {
   const visible = OSK.windows.filter(w => !w.minimized); if (!visible.length) return;
@@ -1590,7 +1635,7 @@ function osCycleSwitcher(delta) {
   sw.innerHTML = OSK.switcher.ids.map((id, i) => { const a = osApp(id); return `<button class="os-switcher-item${i === OSK.switcher.i ? ' active' : ''}" onclick="osPickSwitcher(${i})">${osTile(a)}<span>${esc(a.name)}</span></button>`; }).join('');
   sw.classList.remove('hidden');
 }
-window.osPickSwitcher = i => { if (!OSK.switcher) return; const id = OSK.switcher.ids[i]; OSK.switcher = null; $('#os-switcher')?.classList.add('hidden'); osRestoreWindow(id); osFocus(id); };
+window.osPickSwitcher = i => { if (!OSK.switcher) return; const id = OSK.switcher.ids[i]; OSK.switcher = null; $('#os-switcher')?.classList.add('hidden'); osRestoreWindow(id); osFocus(id, true); };
 function osMessages(e) {
   if (e.origin !== location.origin) return;
   const m = e.data || {};

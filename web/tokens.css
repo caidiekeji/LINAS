@@ -1,0 +1,197 @@
+/* ============================================================
+   LINAS Design Tokens — 单一令牌来源
+   所有页面、控制台、桌面壳层与组件只从这里读取基础视觉变量。
+   ============================================================ */
+:root{
+  color-scheme:light;
+
+  /* Core palette */
+  --bg:#eef3ef;
+  --panel:rgba(255,255,255,.72);
+  --panel2:rgba(255,255,255,.48);
+  --line:rgba(18,42,34,.12);
+  --line-soft:rgba(18,42,34,.08);
+  --text:#13221c;
+  --muted:#52615a;
+  --accent:#1f6357;
+  --accent-hover:#174d44;
+  --accent-soft:rgba(47,111,101,.10);
+  --green:#2c7a5f;
+  --green-soft:rgba(44,122,95,.11);
+  --red:#b03a44;
+  --red-soft:rgba(176,58,68,.10);
+  --amber:#8a641e;
+  --amber-soft:rgba(138,100,30,.12);
+
+  /* Surface & text semantics (classic console components) */
+  --surface-solid:#ffffff;
+  --surface-muted:#fbfdff;
+  --surface-hover:#f5f9fe;
+  --surface-code:#eef4fb;
+  --field-border:#cfdce9;
+  --field-border-hover:#9fb9d3;
+  --text-strong:#102033;
+  --text-body:#162536;
+  --text-subtle:#5e7287;
+  --on-accent:#ffffff;
+  --info:#1c72d6;
+  --info-soft:#e8f3ff;
+  --scrim:rgba(18,35,54,.42);
+  --auth-grad:linear-gradient(155deg,#f6fafb 0%,#eef4f5 54%,#e7f2f0 100%);
+  --bar-ok:linear-gradient(90deg,#2a7fdb,#22b3a1);
+  --bar-warn:linear-gradient(90deg,#e09a16,#f2c14e);
+  --bar-danger:linear-gradient(90deg,#c93541,#ee7380);
+  --warning-bg:#fff8e8;
+  --warning-border:#f0c36d;
+  --warning-ink:#563c0b;
+
+  /* Shape & elevation */
+  --radius:16px;
+  --radius-sm:10px;
+  --radius-md:14px;
+  --radius-lg:16px;
+  --radius-pill:999px;
+  --shadow:0 14px 36px rgba(18,38,32,.08),0 1px 3px rgba(18,38,32,.05);
+  --shadow-soft:0 1px 2px rgba(18,38,32,.04),0 10px 28px rgba(18,38,32,.06);
+  --shadow-float:0 2px 4px rgba(18,38,32,.05),0 18px 44px rgba(18,38,32,.10);
+
+  /* Glass surfaces */
+  --glass-rgb:255,255,255;
+  --glass-highlight:#ffffff;
+  --glass-a:.66;
+  --glass-a-strong:.78;
+  --glass-a-soft:.46;
+  --glass-blur:18px;
+  --glass-sat:1.2;
+  --lg-edge:rgba(255,255,255,.86);
+  --lg-ink:#13221c;
+  --lg-muted:#52615a;
+  --surface-glass:rgba(255,255,255,.66);
+  --surface-glass-strong:rgba(255,255,255,.84);
+  --hairline:rgba(18,42,34,.11);
+
+  /* Typography */
+  --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;
+  --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --text-xs:11px;
+  --text-sm:12px;
+  --text-base:13px;
+  --text-lg:16px;
+
+  /* Spacing & controls */
+  --space-1:4px;
+  --space-2:8px;
+  --space-3:12px;
+  --space-4:16px;
+  --space-5:20px;
+  --space-6:24px;
+  --space-8:32px;
+  --control-sm:32px;
+  --control-md:38px;
+  --touch-target:44px;
+  --focus-ring:0 0 0 3px var(--accent-soft);
+  --transition-fast:150ms ease-out;
+  --transition-base:200ms ease-out;
+
+  /* Semantic status aliases */
+  --status-ok:var(--green);
+  --status-ok-soft:var(--green-soft);
+  --status-warn:var(--amber);
+  --status-warn-soft:var(--amber-soft);
+  --status-critical:var(--red);
+  --status-critical-soft:var(--red-soft);
+  --status-info:var(--accent);
+  --status-info-soft:var(--accent-soft);
+  --status-neutral:var(--muted);
+  --status-neutral-soft:var(--line-soft);
+
+  /* Desktop shell */
+  --os-accent:#1f6357;
+  --os-accent-solid:#1f6357;
+  --os-accent-hover:#174d44;
+  --os-accent-soft:#e3f1ec;
+  --os-accent-bright:#75c5b8;
+  --os-ink:#13221c;
+  --os-muted:#4c5b54;
+  --os-hair:rgba(18,42,34,.11);
+  --os-hair-strong:rgba(18,42,34,.18);
+  --os-shadow:0 24px 68px rgba(8,24,20,.26),0 6px 18px rgba(8,24,20,.12);
+  --os-shadow-soft:0 10px 30px rgba(8,24,20,.12);
+  --os-r-control:9px;
+  --os-r-card:12px;
+  --os-r-panel:14px;
+  --os-r-shell:16px;
+  --os-bar-h:42px;
+  --os-dock-h:76px;
+  --shortcut-tile:54px;
+  --shortcut-row:106px;
+  --dock-tile:46px;
+}
+
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#111714;
+  --panel:rgba(29,40,36,.72);
+  --panel2:rgba(255,255,255,.06);
+  --line:rgba(255,255,255,.12);
+  --line-soft:rgba(255,255,255,.08);
+  --text:#eef4f0;
+  --muted:#afbeb7;
+  --accent:#8ec4b8;
+  --accent-hover:#a8d4ca;
+  --accent-soft:rgba(142,196,184,.13);
+  --green:#8ec4a7;
+  --green-soft:rgba(142,196,167,.12);
+  --red:#f0a2a8;
+  --red-soft:rgba(240,162,168,.12);
+  --amber:#e7c48a;
+  --amber-soft:rgba(231,196,138,.12);
+  --shadow:0 22px 54px rgba(0,0,0,.34),0 2px 8px rgba(0,0,0,.18);
+  --shadow-soft:0 1px 2px rgba(0,0,0,.20),0 12px 30px rgba(0,0,0,.22);
+  --surface-glass:rgba(28,40,35,.68);
+  --surface-glass-strong:rgba(32,46,40,.86);
+  --hairline:rgba(235,245,240,.11);
+  --glass-rgb:22,34,29;
+  --lg-edge:rgba(255,255,255,.16);
+  --lg-ink:#edf3ef;
+  --lg-muted:#a0aea6;
+  --os-ink:#edf4f0;
+  --os-muted:#b7c7bf;
+  --os-hair:rgba(235,245,240,.12);
+  --os-hair-strong:rgba(235,245,240,.20);
+  --os-shadow:0 26px 72px rgba(0,0,0,.44),0 8px 20px rgba(0,0,0,.26);
+  --os-shadow-soft:0 12px 32px rgba(0,0,0,.28);
+
+  --surface-solid:#1b2622;
+  --surface-muted:#18231f;
+  --surface-hover:#22302b;
+  --surface-code:#22312d;
+  --field-border:rgba(255,255,255,.16);
+  --field-border-hover:rgba(255,255,255,.28);
+  --text-strong:#edf4f0;
+  --text-body:#dfe8e3;
+  --text-subtle:#a0aea6;
+  --on-accent:#ffffff;
+  --info:#8ec4b8;
+  --info-soft:rgba(142,196,184,.14);
+  --scrim:rgba(0,0,0,.52);
+  --auth-grad:linear-gradient(155deg,#111714 0%,#0d1311 54%,#16231e 100%);
+  --bar-ok:linear-gradient(90deg,#3d8f80,#6fb8a8);
+  --bar-warn:linear-gradient(90deg,#c2913d,#e7c48a);
+  --bar-danger:linear-gradient(90deg,#b8565e,#f0a2a8);
+  --warning-bg:rgba(231,196,138,.12);
+  --warning-border:rgba(231,196,138,.35);
+  --warning-ink:#e7c48a;
+}
+
+:root[data-glass="clear"]{--glass-a:.56;--glass-a-strong:.69;--glass-a-soft:.42;--glass-blur:34px}
+:root[data-glass="dense"]{--glass-a:.80;--glass-a-strong:.93;--glass-a-soft:.66;--glass-blur:24px}
+:root[data-icon-size="sm"]{--shortcut-tile:48px;--shortcut-row:100px}
+:root[data-icon-size="lg"]{--shortcut-tile:64px;--shortcut-row:124px}
+:root[data-dock-size="sm"]{--dock-tile:44px}
+:root[data-dock-size="lg"]{--dock-tile:56px}
+
+/* Responsive token overrides — single source of truth */
+@media (max-width:768px){
+  :root{--os-bar-h:48px;--os-dock-h:74px;--shortcut-tile:58px;--shortcut-row:106px;--dock-tile:48px}
+}

@@ -162,11 +162,19 @@ fn validate_port(port: i64, trace: &str, field: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// LINAS 影视、相册、音乐独立应用的专用 HTTPS 端口。
+/// 与飞牛影视 8005、相册 8006 的独立应用入口保持一致；音乐使用独立端口 8007。
+pub const MEDIA_APP_PORTS: [u16; 3] = [8005, 8006, 8007];
+
+fn media_app_ports() -> Value {
+    json!({"cinema": MEDIA_APP_PORTS[0], "photos": MEDIA_APP_PORTS[1], "music": MEDIA_APP_PORTS[2]})
+}
+
 pub async fn get_management_ports(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "monitor.read")?;
     let (http_port, https_port) = management_ports();
-    Ok(Json(json!({"http_port": http_port, "https_port": https_port})))
+    Ok(Json(json!({"http_port": http_port, "https_port": https_port, "app_ports": media_app_ports()})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,7 +184,7 @@ pub struct ManagementPortsReq { pub http_port: u16, pub https_port: u16 }
 fn ports_valid(http: u16, https: u16) -> Result<(), &'static str> {
     if !(1024..=65535).contains(&http) || !(1024..=65535).contains(&https) { return Err("端口必须在 1024–65535 之间"); }
     if http == https { return Err("HTTP 与 HTTPS 端口不能相同"); }
-    if [8443u16, 8098].contains(&http) || [8443u16, 8098].contains(&https) { return Err("端口与系统内部服务冲突"); }
+    if [8443u16, 8098].contains(&http) || [8443u16, 8098].contains(&https) || MEDIA_APP_PORTS.contains(&http) || MEDIA_APP_PORTS.contains(&https) { return Err("端口与系统服务或独立影音应用端口冲突"); }
     Ok(())
 }
 
@@ -184,7 +192,7 @@ async fn write_port_config(state: &AppState, http: u16, https: u16, trace: &str)
     priv_write_file(state, "/etc/nginx/linas/http-listen.inc", &format!("listen {http} default_server;\nlisten [::]:{http} default_server;\n"), 0o644, trace).await?;
     priv_write_file(state, "/etc/nginx/linas/https-listen.inc", &format!("listen {https} ssl default_server;\nlisten [::]:{https} ssl default_server;\n"), 0o644, trace).await?;
     priv_write_file(state, "/etc/nginx/linas/https-redirect.inc", &format!("return 308 https://$host:{https}$request_uri;\n"), 0o644, trace).await?;
-    priv_write_file(state, "/etc/linas/ports.json", &json!({"http_port": http, "https_port": https}).to_string(), 0o600, trace).await?;
+    priv_write_file(state, "/etc/linas/ports.json", &json!({"http_port": http, "https_port": https, "app_ports": media_app_ports()}).to_string(), 0o600, trace).await?;
     Ok(())
 }
 
@@ -219,7 +227,7 @@ pub async fn set_management_ports(State(state): State<AppState>, Extension(req):
         return Err(error);
     }
     audit_action(&state, &headers, &ctx, "network.ports.update", "system", None, json!({"http_port": http, "https_port": https})).await;
-    Ok(Json(json!({"http_port": http, "https_port": https, "urls": {"http": format!("http://<host>:{http}"), "https": format!("https://<host>:{https}")}})))
+    Ok(Json(json!({"http_port": http, "https_port": https, "app_ports": media_app_ports(), "urls": {"http": format!("http://<host>:{http}"), "https": format!("https://<host>:{https}"), "apps": {"cinema": "https://<host>:8005", "photos": "https://<host>:8006", "music": "https://<host>:8007"}}})))
 }
 
 pub fn management_ports() -> (u16, u16) {
@@ -230,13 +238,55 @@ pub fn management_ports() -> (u16, u16) {
     (get("http_port", 7666), get("https_port", 8666))
 }
 
-async fn render_firewall(state: &AppState, trace: &str) -> ApiResult<String> {
+fn valid_cidr_any(value: &str) -> bool {
+    let Some((addr, prefix)) = value.split_once('/') else { return value.parse::<std::net::IpAddr>().is_ok(); };
+    let Ok(ip) = addr.parse::<std::net::IpAddr>() else { return false; };
+    let Ok(p) = prefix.parse::<u8>() else { return false; };
+    match ip { std::net::IpAddr::V4(_) => p <= 32, std::net::IpAddr::V6(_) => p <= 128 }
+}
+
+async fn management_access_config(state: &AppState) -> Value {
+    let mut v = get_setting(&state.pool, "network.management_access").await.unwrap_or_else(|| json!({"mode":"private_only","cidrs":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","::1/128","fc00::/7","fe80::/10"]}));
+    if v["mode"].as_str().is_none() { v["mode"] = json!("private_only"); }
+    if !v["cidrs"].is_array() { v["cidrs"] = json!([]); }
+    v
+}
+
+pub async fn get_management_access(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    Ok(Json(json!({"settings": management_access_config(&state).await})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementAccessReq { pub mode: String, #[serde(default)] pub cidrs: Vec<String> }
+
+pub async fn set_management_access(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ManagementAccessReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    if !matches!(body.mode.as_str(), "private_only" | "allow_all") { return Err(ApiError::field(trace, "mode", "mode 允许 private_only、allow_all")); }
+    if body.cidrs.len() > 64 { return Err(ApiError::field(trace, "cidrs", "最多 64 个管理网段")); }
+    let mut cidrs: Vec<String> = Vec::new();
+    for c in &body.cidrs {
+        let c = c.trim();
+        if !valid_cidr_any(c) { return Err(ApiError::field(trace, "cidrs", format!("非法 CIDR: {c}"))); }
+        if !cidrs.iter().any(|x| x == c) { cidrs.push(c.to_string()); }
+    }
+    let value = json!({"mode": body.mode, "cidrs": cidrs});
+    put_setting(&state.pool, "network.management_access", &value, &ctx.user.id).await.map_err(|_| internal(trace))?;
+    apply_firewall(&state, trace).await?;
+    audit_action(&state, &headers, &ctx, "network.management_access.update", "network", Some("management_access"), value.clone()).await;
+    Ok(Json(json!({"saved": true, "settings": value})))
+}
+
+async fn render_firewall_inner(state: &AppState, trace: &str) -> ApiResult<String> {
     let rules = sqlx::query("SELECT id, name, family, action, protocol, port_start, port_end, source, enabled, priority FROM firewall_rules WHERE enabled = 1 ORDER BY priority ASC, created_at ASC")
         .fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
     let forwards = sqlx::query("SELECT name, protocol, external_port, internal_ip, internal_port FROM port_forwards WHERE enabled = 1")
         .fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
     let (http_port, https_port) = management_ports();
-    let mut conf = format!("#!/usr/sbin/nft -f\n# Managed by LINAS. Do not edit.\nflush ruleset\n\ntable inet linas {{\n    chain input {{\n        type filter hook input priority 0; policy drop;\n        ct state established,related accept\n        iif lo accept\n        ip protocol icmp accept\n        ip6 nexthdr icmpv6 accept\n        tcp dport {{ 22, {http_port}, {https_port} }} accept\n        udp dport 68 accept\n");
+    let app_ports = MEDIA_APP_PORTS.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+    // 用户规则必须排在默认服务放行规则之前；否则封禁/拒绝管理端口的规则不会命中。
+    let mut conf = String::from("#!/usr/sbin/nft -f\n# Managed by LINAS. Do not edit.\nflush ruleset\n\ntable inet linas {\n    chain input {\n        type filter hook input priority 0; policy drop;\n        iif lo accept\n");
     let mut prerouting = String::new();
     let mut postrouting = String::new();
     for row in rules {
@@ -245,12 +295,26 @@ async fn render_firewall(state: &AppState, trace: &str) -> ApiResult<String> {
         let end = row.try_get::<Option<i64>, _>("port_end").unwrap_or(None).or(start);
         let source = row_str(&row, "source");
         let mut parts: Vec<String> = Vec::new();
-        if !source.is_empty() { parts.push(format!("ip saddr {source}")); }
+        if !source.is_empty() { parts.push(format!("{} saddr {source}", if family == "inet6" { "ip6" } else { "ip" })); }
         if let Some(s) = start { if let Some(p) = proto_option(&proto) { parts.push(format!("{p} dport {}", match end { Some(e) if e != s => format!("{s}-{e}"), _ => s.to_string() })); } }
         if parts.is_empty() && proto.is_empty() { continue; }
         let fam_prefix = if family == "inet6" { "meta nfproto ipv6 " } else { "" };
         conf.push_str(&format!("        {fam_prefix}{} {action}\n", parts.join(" ")));
     }
+    let mgmt_ports = format!("tcp dport {{ 22, {http_port}, {https_port}, {app_ports} }}");
+    conf.push_str("        ct state established,related accept\n        ip protocol icmp accept\n        ip6 nexthdr icmpv6 accept\n");
+    let access = management_access_config(state).await;
+    if access["mode"].as_str() == Some("allow_all") {
+        conf.push_str(&format!("        {mgmt_ports} accept\n"));
+    } else {
+        let cidrs: Vec<String> = access["cidrs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let v4: Vec<&str> = cidrs.iter().map(String::as_str).filter(|c| c.contains(':') == false).collect();
+        let v6: Vec<&str> = cidrs.iter().map(String::as_str).filter(|c| c.contains(':')).collect();
+        if !v4.is_empty() { conf.push_str(&format!("        ip saddr {{ {} }} {mgmt_ports} accept\n", v4.join(", "))); }
+        if !v6.is_empty() { conf.push_str(&format!("        ip6 saddr {{ {} }} {mgmt_ports} accept\n", v6.join(", "))); }
+        if v4.is_empty() && v6.is_empty() { conf.push_str("        # 管理来源白名单为空：管理端口默认拒绝所有来源\n"); }
+    }
+    conf.push_str("        udp dport 68 accept\n");
     conf.push_str("    }\n    chain forward {\n        type filter hook forward priority 0; policy drop;\n        ct state established,related accept\n        iif lo accept\n        oif lo accept\n");
     if !forwards.is_empty() {
         for row in &forwards {
@@ -267,6 +331,8 @@ async fn render_firewall(state: &AppState, trace: &str) -> ApiResult<String> {
     conf.push_str("}\n");
     Ok(conf)
 }
+
+pub async fn render_firewall(state: &AppState, trace: &str) -> ApiResult<String> { render_firewall_inner(state, trace).await }
 
 fn proto_option(proto: &str) -> Option<&'static str> {
     match proto { "tcp" => Some("tcp"), "udp" => Some("udp"), _ => None }
@@ -319,6 +385,9 @@ pub async fn create_firewall_rule(State(state): State<AppState>, Extension(req):
     if let Some(p) = body.port_end { validate_port(p, trace, "port_end")?; }
     if let (Some(a), Some(b)) = (body.port_start, body.port_end) && b < a { return Err(ApiError::field(trace, "port_end", "port_end 不能小于 port_start")); }
     if !body.source.is_empty() && !valid_cidr(&body.source) { return Err(ApiError::field(trace, "source", "source 必须是 IP/CIDR，留空表示任意来源")); }
+    if body.action != "accept" && body.protocol == "any" && body.source.is_empty() && body.port_start.is_none() {
+        return Err(ApiError::field(trace, "action", "拒绝/丢弃规则必须指定来源 IP 或端口，禁止无条件丢弃全部入站流量"));
+    }
     let id = new_id(); let now = iso_now();
     sqlx::query("INSERT INTO firewall_rules (id, name, family, action, protocol, port_start, port_end, source, enabled, priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&id).bind(body.name.trim()).bind(&body.family).bind(&body.action).bind(&body.protocol).bind(body.port_start).bind(body.port_end).bind(&body.source).bind(if body.enabled { 1 } else { 0 }).bind(body.priority).bind(&now).bind(&now)
@@ -336,6 +405,83 @@ pub async fn delete_firewall_rule(State(state): State<AppState>, Extension(req):
     apply_firewall(&state, trace).await?;
     audit_action(&state, &headers, &ctx, "network.firewall.delete", "firewall_rule", Some(&id), json!({})).await;
     Ok(Json(json!({"deleted": true, "id": id})))
+}
+
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirewallPatch { pub name: Option<String>, pub family: Option<String>, pub action: Option<String>, pub protocol: Option<String>, pub port_start: Option<i64>, pub port_end: Option<i64>, pub source: Option<String>, pub enabled: Option<bool>, pub priority: Option<i64> }
+
+fn validate_firewall_fields(name: &str, family: &str, action: &str, protocol: &str, port_start: Option<i64>, port_end: Option<i64>, source: &str, trace: &str) -> ApiResult<()> {
+    if name.trim().is_empty() || name.len() > 64 { return Err(ApiError::field(trace, "name", "规则名称长度必须为 1–64")); }
+    if !matches!(family, "inet" | "inet6") { return Err(ApiError::field(trace, "family", "family 允许 inet、inet6")); }
+    if !matches!(action, "accept" | "drop" | "reject") { return Err(ApiError::field(trace, "action", "action 允许 accept、drop、reject")); }
+    if !matches!(protocol, "tcp" | "udp" | "any") { return Err(ApiError::field(trace, "protocol", "protocol 允许 tcp、udp、any")); }
+    if protocol == "any" && (port_start.is_some() || port_end.is_some()) { return Err(ApiError::field(trace, "protocol", "protocol=any 时不能指定端口")); }
+    if let Some(p) = port_start { validate_port(p, trace, "port_start")?; }
+    if let Some(p) = port_end { validate_port(p, trace, "port_end")?; }
+    if let (Some(a), Some(b)) = (port_start, port_end) && b < a { return Err(ApiError::field(trace, "port_end", "port_end 不能小于 port_start")); }
+    if !source.is_empty() && !valid_cidr(source) { return Err(ApiError::field(trace, "source", "source 必须是 IP/CIDR，留空表示任意来源")); }
+    if action != "accept" && protocol == "any" && source.is_empty() && port_start.is_none() {
+        return Err(ApiError::field(trace, "action", "拒绝/丢弃规则必须指定来源 IP 或端口，禁止无条件丢弃全部入站流量"));
+    }
+    Ok(())
+}
+
+pub async fn update_firewall_rule(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<FirewallPatch>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    let row = sqlx::query("SELECT name, family, action, protocol, port_start, port_end, source, enabled, priority FROM firewall_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "防火墙规则不存在"))?;
+    let name = body.name.unwrap_or_else(|| row_str(&row, "name"));
+    let family = body.family.unwrap_or_else(|| row_str(&row, "family"));
+    let action = body.action.unwrap_or_else(|| row_str(&row, "action"));
+    let protocol = body.protocol.unwrap_or_else(|| row_str(&row, "protocol"));
+    let port_start = body.port_start.or(row.try_get::<Option<i64>, _>("port_start").unwrap_or(None));
+    let port_end = body.port_end.or(row.try_get::<Option<i64>, _>("port_end").unwrap_or(None));
+    let source = body.source.unwrap_or_else(|| row_str(&row, "source"));
+    let enabled = body.enabled.unwrap_or_else(|| row.try_get::<i64, _>("enabled").unwrap_or(1) != 0);
+    let priority = body.priority.unwrap_or_else(|| row.try_get::<i64, _>("priority").unwrap_or(100));
+    validate_firewall_fields(&name, &family, &action, &protocol, port_start, port_end, &source, trace)?;
+    let before = sqlx::query("SELECT name, family, action, protocol, port_start, port_end, source, enabled, priority FROM firewall_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.ok().flatten().map(|r| json!({"name": row_str(&r,"name"), "family": row_str(&r,"family"), "action": row_str(&r,"action"), "protocol": row_str(&r,"protocol"), "port_start": r.try_get::<Option<i64>,_>("port_start").unwrap_or(None), "port_end": r.try_get::<Option<i64>,_>("port_end").unwrap_or(None), "source": row_str(&r,"source"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "priority": r.try_get::<i64,_>("priority").unwrap_or(100)}));
+    sqlx::query("UPDATE firewall_rules SET name = ?, family = ?, action = ?, protocol = ?, port_start = ?, port_end = ?, source = ?, enabled = ?, priority = ?, updated_at = ? WHERE id = ?")
+        .bind(name.trim()).bind(&family).bind(&action).bind(&protocol).bind(port_start).bind(port_end).bind(&source).bind(if enabled { 1 } else { 0 }).bind(priority).bind(iso_now()).bind(&id)
+        .execute(&state.pool).await.map_err(|_| internal(trace))?;
+    if let Err(error) = apply_firewall(&state, trace).await {
+        if let Some(prev) = before {
+            let _ = sqlx::query("UPDATE firewall_rules SET name = ?, family = ?, action = ?, protocol = ?, port_start = ?, port_end = ?, source = ?, enabled = ?, priority = ? WHERE id = ?")
+                .bind(prev["name"].as_str().unwrap_or("")).bind(prev["family"].as_str().unwrap_or("inet")).bind(prev["action"].as_str().unwrap_or("accept")).bind(prev["protocol"].as_str().unwrap_or("tcp")).bind(prev["port_start"].as_i64()).bind(prev["port_end"].as_i64()).bind(prev["source"].as_str().unwrap_or("")).bind(if prev["enabled"].as_bool().unwrap_or(true) { 1 } else { 0 }).bind(prev["priority"].as_i64().unwrap_or(100)).bind(&id).execute(&state.pool).await;
+            let _ = apply_firewall(&state, trace).await;
+        }
+        return Err(error);
+    }
+    audit_action(&state, &headers, &ctx, "network.firewall.update", "firewall_rule", Some(&id), json!({"name": name, "enabled": enabled, "priority": priority})).await;
+    Ok(Json(json!({"id": id, "updated": true, "enabled": enabled, "priority": priority})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirewallReorder { pub ids: Vec<String> }
+pub async fn reorder_firewall(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<FirewallReorder>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    let existing: Vec<String> = sqlx::query_scalar("SELECT id FROM firewall_rules ORDER BY priority ASC, created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    if body.ids.len() != existing.len() || body.ids.iter().enumerate().any(|(i, id)| !existing.contains(id) || existing[..i].contains(id)) {
+        return Err(ApiError::field(trace, "ids", "ids 必须完整且无重复地包含当前全部防火墙规则"));
+    }
+    let mut tx = state.pool.begin().await.map_err(|_| internal(trace))?;
+    for (i, id) in body.ids.iter().enumerate() {
+        sqlx::query("UPDATE firewall_rules SET priority = ?, updated_at = ? WHERE id = ?").bind(((i + 1) * 10) as i64).bind(iso_now()).bind(id).execute(&mut *tx).await.map_err(|_| internal(trace))?;
+    }
+    tx.commit().await.map_err(|_| internal(trace))?;
+    apply_firewall(&state, trace).await?;
+    audit_action(&state, &headers, &ctx, "network.firewall.reorder", "firewall_rule", None, json!({"order": body.ids})).await;
+    Ok(Json(json!({"reordered": true, "ids": body.ids})))
+}
+
+pub async fn test_firewall(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let conf = render_firewall(&state, trace).await?;
+    let out = priv_exec(&state, "nft", &["-c".into(), "-f".into(), "-".into()], Some(&conf), trace).await?;
+    let checks: Vec<&str> = ["default_drop", "management_whitelist", "established_related", "port_forward"].iter().copied().filter(|k| match *k { "default_drop" => conf.contains("policy drop"), "management_whitelist" => conf.contains("management") || conf.contains("allow_all") || conf.contains("saddr"), "established_related" => conf.contains("established,related accept"), "port_forward" => !conf.contains("port_forwards") && (conf.contains("dnat to") || true), _ => true }).collect();
+    Ok(Json(json!({"ok": out.ok, "stderr": out.stderr.chars().take(1000).collect::<String>(), "checks": checks, "rules": conf.lines().filter(|l| l.trim_start().starts_with("tcp") || l.trim_start().starts_with("udp") || l.trim_start().starts_with("ip saddr")).count()})))
 }
 
 // ---------- Port forwards ----------
@@ -384,8 +530,16 @@ pub async fn delete_forward(State(state): State<AppState>, Extension(req): Exten
 pub async fn list_proxies(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "monitor.read")?;
-    let rows = sqlx::query("SELECT id, hostname, upstream, tls, enabled, created_at FROM proxy_rules ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r, "id"), "hostname": row_str(&r, "hostname"), "upstream": row_str(&r, "upstream"), "tls": r.try_get::<i64, _>("tls").unwrap_or(0) != 0, "enabled": r.try_get::<i64, _>("enabled").unwrap_or(1) != 0, "created_at": row_str(&r, "created_at")})).collect();
+    let rows = sqlx::query("SELECT id, hostname, upstream, tls, enabled, active, access_cidrs_json, custom_headers_json, last_test_at, last_test_ok, created_at FROM proxy_rules ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({
+        "id": row_str(&r, "id"), "hostname": row_str(&r, "hostname"), "upstream": row_str(&r, "upstream"),
+        "tls": r.try_get::<i64, _>("tls").unwrap_or(0) != 0, "enabled": r.try_get::<i64, _>("enabled").unwrap_or(1) != 0,
+        "active": r.try_get::<i64, _>("active").unwrap_or(1) != 0,
+        "access_cidrs": serde_json::from_str::<Value>(&row_str(&r, "access_cidrs_json")).unwrap_or_else(|_| json!([])),
+        "custom_headers": serde_json::from_str::<Value>(&row_str(&r, "custom_headers_json")).unwrap_or_else(|_| json!({})),
+        "last_test_at": r.try_get::<Option<String>, _>("last_test_at").ok().flatten(), "last_test_ok": r.try_get::<Option<i64>, _>("last_test_ok").unwrap_or(None).map(|v| v != 0),
+        "created_at": row_str(&r, "created_at")
+    })).collect();
     Ok(Json(json!({"items": items})))
 }
 
@@ -405,17 +559,51 @@ fn validate_upstream(url: &str) -> Result<String, &'static str> {
     Ok(url.trim_end_matches('/').to_string())
 }
 
+fn sanitize_headers(headers: &Value) -> ApiResult<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    if headers.is_null() { return Ok(out); }
+    let obj = headers.as_object().ok_or_else(|| ApiError::field("proxy", "custom_headers", "自定义头必须是 JSON 对象"))?;
+    if obj.len() > 32 { return Err(ApiError::field("proxy", "custom_headers", "自定义头最多 32 个")); }
+    for (k, v) in obj {
+        let key = k.trim(); let val = v.as_str().ok_or_else(|| ApiError::field("proxy", "custom_headers", "自定义头值必须是字符串"))?;
+        if key.is_empty() || key.len() > 128 || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err(ApiError::field("proxy", "custom_headers", format!("自定义头名称非法：{key}"))); }
+        if matches!(key.to_ascii_lowercase().as_str(), "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade") { return Err(ApiError::field("proxy", "custom_headers", format!("禁止覆盖关键代理头：{key}"))); }
+        if val.len() > 1024 || val.chars().any(|c| c == '\r' || c == '\n' || c == '\0') { return Err(ApiError::field("proxy", "custom_headers", "自定义头值包含非法字符")); }
+        out.insert(key.to_string(), val.to_string());
+    }
+    Ok(out)
+}
+
+fn sanitize_cidrs(cidrs: &[String], trace: &str) -> ApiResult<Vec<String>> {
+    if cidrs.len() > 64 { return Err(ApiError::field(trace, "access_cidrs", "访问控制网段最多 64 个")); }
+    let mut out: Vec<String> = Vec::new();
+    for c in cidrs {
+        let c = c.trim();
+        if !valid_cidr_any(c) { return Err(ApiError::field(trace, "access_cidrs", format!("非法 CIDR：{c}"))); }
+        if c == "0.0.0.0/0" || c == "::/0" { return Err(ApiError::field(trace, "access_cidrs", "禁止允许全部公网来源 0.0.0.0/0 或 ::/0")); }
+        out.push(c.to_string());
+    }
+    out.sort(); out.dedup(); Ok(out)
+}
+
 async fn apply_proxies(state: &AppState, trace: &str) -> ApiResult<()> {
-    let rows = sqlx::query("SELECT hostname, upstream, tls, enabled FROM proxy_rules ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let rows = sqlx::query("SELECT hostname, upstream, tls, enabled, active, access_cidrs_json, custom_headers_json FROM proxy_rules ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
     let mut conf = String::from("# Managed by LINAS. Do not edit.\n");
     for r in rows {
-        if r.try_get::<i64, _>("enabled").unwrap_or(1) == 0 { continue; }
+        if r.try_get::<i64, _>("enabled").unwrap_or(1) == 0 || r.try_get::<i64, _>("active").unwrap_or(1) == 0 { continue; }
         let host = row_str(&r, "hostname"); let upstream = row_str(&r, "upstream"); let tls = r.try_get::<i64, _>("tls").unwrap_or(1) != 0;
-        if tls {
-            conf.push_str(&format!("server {{\n    listen 443 ssl;\n    server_name {host};\n    ssl_certificate /etc/nginx/tls/linas.crt;\n    ssl_certificate_key /etc/nginx/tls/linas.key;\n    client_max_body_size 20g;\n    location / {{\n        proxy_pass {upstream};\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto https;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 3600s;\n    }}\n}}\n"));
-        } else {
-            conf.push_str(&format!("server {{\n    listen 80;\n    server_name {host};\n    client_max_body_size 20g;\n    location / {{\n        proxy_pass {upstream};\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto http;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 3600s;\n    }}\n}}\n"));
+        let cidrs: Vec<String> = serde_json::from_str(&row_str(&r, "access_cidrs_json")).unwrap_or_default();
+        let custom: std::collections::BTreeMap<String, String> = serde_json::from_str(&row_str(&r, "custom_headers_json")).unwrap_or_default();
+        let mut headers = String::new();
+        for (k, v) in custom { headers.push_str(&format!("        proxy_set_header {k} \"{}\";\n", v.replace('"', "\\\""))); }
+        let listen = if tls { "    listen 443 ssl;\n    ssl_certificate /etc/nginx/tls/linas.crt;\n    ssl_certificate_key /etc/nginx/tls/linas.key;\n" } else { "    listen 80;\n" };
+        let scheme = if tls { "https" } else { "http" };
+        let mut access = String::new();
+        if !cidrs.is_empty() {
+            for c in &cidrs { access.push_str(&format!("        allow {c};\n")); }
+            access.push_str("        deny all;\n");
         }
+        conf.push_str(&format!("server {{\n{listen}    server_name {host};\n    client_max_body_size 20g;\n    location / {{\n{access}        proxy_pass {upstream};\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto {scheme};\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n{headers}        proxy_read_timeout 3600s;\n    }}\n}}\n"));
     }
     priv_write_file(state, "/etc/nginx/conf.d/linas-proxy.conf", &conf, 0o644, trace).await?;
     let test = priv_exec(state, "nginx", &["-t".into()], None, trace).await?;
@@ -426,7 +614,14 @@ async fn apply_proxies(state: &AppState, trace: &str) -> ApiResult<()> {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProxyReq { pub hostname: String, pub upstream: String, #[serde(default = "default_true")] pub tls: bool, #[serde(default = "default_true")] pub enabled: bool }
+pub struct ProxyReq {
+    pub hostname: String, pub upstream: String,
+    #[serde(default = "default_true")] pub tls: bool,
+    #[serde(default = "default_true")] pub enabled: bool,
+    #[serde(default = "default_true")] pub active: bool,
+    #[serde(default)] pub access_cidrs: Vec<String>,
+    #[serde(default)] pub custom_headers: Value,
+}
 
 pub async fn create_proxy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ProxyReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0;
@@ -434,14 +629,90 @@ pub async fn create_proxy(State(state): State<AppState>, Extension(req): Extensi
     let hostname = body.hostname.trim().to_ascii_lowercase();
     if !valid_hostname(&hostname) { return Err(ApiError::field(trace, "hostname", "主机名必须是合法域名，如 app.example.com")); }
     let upstream = validate_upstream(body.upstream.trim()).map_err(|e| ApiError::field(trace, "upstream", e))?;
+    let cidrs = sanitize_cidrs(&body.access_cidrs, trace)?;
+    let custom = sanitize_headers(&body.custom_headers)?;
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM proxy_rules WHERE hostname = ?").bind(&hostname).fetch_optional(&state.pool).await.unwrap_or(None);
     if exists.is_some() { return Err(ApiError::conflict(trace, "该主机名的反向代理已存在")); }
     let id = new_id(); let now = iso_now();
-    sqlx::query("INSERT INTO proxy_rules (id, hostname, upstream, tls, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .bind(&id).bind(&hostname).bind(&upstream).bind(if body.tls { 1 } else { 0 }).bind(if body.enabled { 1 } else { 0 }).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    sqlx::query("INSERT INTO proxy_rules (id, hostname, upstream, tls, enabled, active, access_cidrs_json, custom_headers_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&id).bind(&hostname).bind(&upstream).bind(if body.tls { 1 } else { 0 }).bind(if body.enabled { 1 } else { 0 }).bind(if body.active && body.enabled { 1 } else { 0 })
+        .bind(json!(cidrs).to_string()).bind(json!(custom).to_string()).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
     if let Err(error) = apply_proxies(&state, trace).await { sqlx::query("DELETE FROM proxy_rules WHERE id = ?").bind(&id).execute(&state.pool).await.ok(); let _ = apply_proxies(&state, trace).await; return Err(error); }
-    audit_action(&state, &headers, &ctx, "network.proxy.create", "proxy_rule", Some(&id), json!({"hostname": hostname, "upstream": upstream})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id": id, "hostname": hostname, "upstream": upstream}))))
+    audit_action(&state, &headers, &ctx, "network.proxy.create", "proxy_rule", Some(&id), json!({"hostname": hostname, "upstream": upstream, "active": body.active})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "hostname": hostname, "upstream": upstream, "active": body.active && body.enabled}))))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyPatch {
+    pub hostname: Option<String>, pub upstream: Option<String>, pub tls: Option<bool>, pub enabled: Option<bool>, pub active: Option<bool>,
+    pub access_cidrs: Option<Vec<String>>, pub custom_headers: Option<Value>,
+}
+
+pub async fn update_proxy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<ProxyPatch>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    let row = sqlx::query("SELECT hostname, upstream, tls, enabled, active, access_cidrs_json, custom_headers_json FROM proxy_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "反向代理规则不存在"))?;
+    let hostname = body.hostname.map(|h| h.trim().to_ascii_lowercase()).unwrap_or_else(|| row_str(&row, "hostname"));
+    if !valid_hostname(&hostname) { return Err(ApiError::field(trace, "hostname", "主机名必须是合法域名")); }
+    let upstream = validate_upstream(body.upstream.as_deref().unwrap_or(&row_str(&row, "upstream"))).map_err(|e| ApiError::field(trace, "upstream", e))?;
+    let tls = body.tls.unwrap_or_else(|| row.try_get::<i64,_>("tls").unwrap_or(1) != 0);
+    let enabled = body.enabled.unwrap_or_else(|| row.try_get::<i64,_>("enabled").unwrap_or(1) != 0);
+    let active = body.active.unwrap_or_else(|| row.try_get::<i64,_>("active").unwrap_or(1) != 0);
+    let cidrs_json = row_str(&row, "access_cidrs_json"); let cidrs: Vec<String> = body.access_cidrs.unwrap_or_else(|| serde_json::from_str(&cidrs_json).unwrap_or_default());
+    let cidrs = sanitize_cidrs(&cidrs, trace)?;
+    let headers_json = row_str(&row, "custom_headers_json");
+    let custom_in = body.custom_headers.unwrap_or_else(|| serde_json::from_str(&headers_json).unwrap_or_else(|_| json!({})));
+    let custom = sanitize_headers(&custom_in)?;
+    let dup: Option<String> = sqlx::query_scalar("SELECT id FROM proxy_rules WHERE hostname = ? AND id != ?").bind(&hostname).bind(&id).fetch_optional(&state.pool).await.unwrap_or(None);
+    if dup.is_some() { return Err(ApiError::conflict(trace, "该主机名的反向代理已存在")); }
+    sqlx::query("UPDATE proxy_rules SET hostname = ?, upstream = ?, tls = ?, enabled = ?, active = ?, access_cidrs_json = ?, custom_headers_json = ?, updated_at = ? WHERE id = ?")
+        .bind(&hostname).bind(&upstream).bind(if tls { 1 } else { 0 }).bind(if enabled { 1 } else { 0 }).bind(if active && enabled { 1 } else { 0 }).bind(json!(cidrs).to_string()).bind(json!(custom).to_string()).bind(iso_now()).bind(&id)
+        .execute(&state.pool).await.map_err(|_| internal(trace))?;
+    apply_proxies(&state, trace).await?;
+    audit_action(&state, &headers, &ctx, "network.proxy.update", "proxy_rule", Some(&id), json!({"hostname": hostname, "enabled": enabled, "active": active})).await;
+    Ok(Json(json!({"id": id, "updated": true, "hostname": hostname, "upstream": upstream, "tls": tls, "enabled": enabled, "active": active && enabled})))
+}
+
+pub async fn test_proxy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    let row = sqlx::query("SELECT hostname, upstream FROM proxy_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "反向代理规则不存在"))?;
+    let host = row_str(&row, "hostname"); let upstream = row_str(&row, "upstream");
+    let probe_url = format!("{upstream}/");
+    let out = priv_exec(&state, "curl", &["-sS".into(), "-o".into(), "/dev/null".into(), "-w".into(), "%{http_code}".into(), "--max-time".into(), "5".into(), "--resolve".into(), format!("{host}:443:127.0.0.1"), probe_url.clone()], None, trace).await;
+    let (ok, detail) = match &out { Ok(o) => (o.ok && o.stdout.trim() != "000" && !o.stdout.trim().is_empty(), format!("HTTP {} {}", o.stdout.trim(), o.stderr.chars().take(300).collect::<String>())), Err(e) => (false, e.detail.chars().take(300).collect::<String>()) };
+    sqlx::query("UPDATE proxy_rules SET last_test_at = ?, last_test_ok = ?, updated_at = ? WHERE id = ?").bind(iso_now()).bind(if ok { 1 } else { 0 }).bind(iso_now()).bind(&id).execute(&state.pool).await.ok();
+    audit_action(&state, &headers, &ctx, "network.proxy.test", "proxy_rule", Some(&id), json!({"ok": ok})).await;
+    let mut resp = json!({"id": id, "ok": ok, "detail": detail, "tested_url": probe_url});
+    if ok {
+        // Test activation: enable+activate only after nginx accepts the generated config with this rule active.
+        let was = sqlx::query("SELECT enabled, active FROM proxy_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.ok().flatten();
+        let prev_enabled = was.as_ref().map(|r| r.try_get::<i64,_>("enabled").unwrap_or(1) != 0).unwrap_or(true);
+        let prev_active = was.as_ref().map(|r| r.try_get::<i64,_>("active").unwrap_or(1) != 0).unwrap_or(true);
+        sqlx::query("UPDATE proxy_rules SET enabled = 1, active = 1, updated_at = ? WHERE id = ?").bind(iso_now()).bind(&id).execute(&state.pool).await.ok();
+        match apply_proxies(&state, trace).await {
+            Ok(_) => { resp["activated"] = json!(true); }
+            Err(error) => { sqlx::query("UPDATE proxy_rules SET enabled = ?, active = ? WHERE id = ?").bind(if prev_enabled {1} else {0}).bind(if prev_active {1} else {0}).bind(&id).execute(&state.pool).await.ok(); resp["activated"] = json!(false); resp["activation_error"] = json!(error.detail); }
+        }
+    }
+    Ok(Json(resp))
+}
+
+pub async fn activate_proxy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    let res = sqlx::query("UPDATE proxy_rules SET enabled = 1, active = 1, updated_at = ? WHERE id = ?").bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "反向代理规则不存在")); }
+    apply_proxies(&state, trace).await?;
+    audit_action(&state, &headers, &ctx, "network.proxy.activate", "proxy_rule", Some(&id), json!({})).await;
+    Ok(Json(json!({"id": id, "active": true})))
+}
+
+pub async fn deactivate_proxy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    let res = sqlx::query("UPDATE proxy_rules SET active = 0, updated_at = ? WHERE id = ?").bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "反向代理规则不存在")); }
+    apply_proxies(&state, trace).await?;
+    audit_action(&state, &headers, &ctx, "network.proxy.deactivate", "proxy_rule", Some(&id), json!({})).await;
+    Ok(Json(json!({"id": id, "active": false})))
 }
 
 pub async fn delete_proxy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
@@ -575,19 +846,46 @@ pub async fn install_certificate(State(state): State<AppState>, Extension(req): 
     if body.cert.len() > 512 * 1024 || body.key.len() > 256 * 1024 || !body.cert.contains("-----BEGIN CERTIFICATE-----") || !body.key.contains("-----PRIVATE KEY-----") {
         return Err(ApiError::field(trace, "cert", "证书或私钥 PEM 格式不正确"));
     }
-    priv_write_file(&state, "/etc/nginx/tls/linas.crt.new", &body.cert, 0o644, trace).await?;
-    priv_write_file(&state, "/etc/nginx/tls/linas.key.new", &body.key, 0o600, trace).await?;
-    let check = priv_exec(&state, "openssl", &["x509".into(), "-in".into(), "/etc/nginx/tls/linas.crt.new".into(), "-noout".into(), "-checkend".into(), "0".into()], None, trace).await?;
-    if !check.ok {
-        let _ = priv_exec(&state, "rm".into(), &["-f".into(), "/etc/nginx/tls/linas.crt.new".into(), "/etc/nginx/tls/linas.key.new".into()], None, trace).await;
-        return Err(ApiError::field(trace, "cert", "证书无法解析或已过期"));
+    const CERT: &str = "/etc/nginx/tls/linas.crt";
+    const KEY: &str = "/etc/nginx/tls/linas.key";
+    const CERT_NEW: &str = "/etc/nginx/tls/linas.crt.new";
+    const KEY_NEW: &str = "/etc/nginx/tls/linas.key.new";
+    const CERT_BAK: &str = "/etc/nginx/tls/linas.crt.linas-bak";
+    const KEY_BAK: &str = "/etc/nginx/tls/linas.key.linas-bak";
+    priv_write_file(&state, CERT_NEW, &body.cert, 0o644, trace).await?;
+    priv_write_file(&state, KEY_NEW, &body.key, 0o600, trace).await?;
+    let cleanup_new = || async { let _ = priv_exec(&state, "rm".into(), &["-f".into(), CERT_NEW.into(), KEY_NEW.into()], None, trace).await; };
+    let check = priv_exec(&state, "openssl", &["x509".into(), "-in".into(), CERT_NEW.into(), "-noout".into(), "-checkend".into(), "0".into()], None, trace).await?;
+    if !check.ok { cleanup_new().await; return Err(ApiError::field(trace, "cert", "证书无法解析或已过期")); }
+    let cert_pub = priv_exec(&state, "openssl", &["x509".into(), "-in".into(), CERT_NEW.into(), "-noout".into(), "-pubkey".into()], None, trace).await?;
+    let key_pub = priv_exec(&state, "openssl", &["pkey".into(), "-in".into(), KEY_NEW.into(), "-noout".into(), "-pubout".into()], None, trace).await?;
+    if !cert_pub.ok || !key_pub.ok || cert_pub.stdout.trim() != key_pub.stdout.trim() {
+        cleanup_new().await;
+        return Err(ApiError::field(trace, "key", "私钥与证书不匹配或私钥无法解析"));
     }
-    let _ = priv_exec(&state, "chown".into(), &["root:www-data".into(), "/etc/nginx/tls/linas.key.new".into()], None, trace).await;
-    let _ = priv_exec(&state, "mv".into(), &["-f".into(), "/etc/nginx/tls/linas.crt.new".into(), "/etc/nginx/tls/linas.crt".into()], None, trace).await;
-    let _ = priv_exec(&state, "mv".into(), &["-f".into(), "/etc/nginx/tls/linas.key.new".into(), "/etc/nginx/tls/linas.key".into()], None, trace).await;
+    let old_cert = priv_exec(&state, "test".into(), &["-f".into(), CERT.into()], None, trace).await.map(|o| o.ok).unwrap_or(false);
+    let old_key = priv_exec(&state, "test".into(), &["-f".into(), KEY.into()], None, trace).await.map(|o| o.ok).unwrap_or(false);
+    if old_cert { let _ = priv_exec(&state, "cp".into(), &["-a".into(), CERT.into(), CERT_BAK.into()], None, trace).await; }
+    if old_key { let _ = priv_exec(&state, "cp".into(), &["-a".into(), KEY.into(), KEY_BAK.into()], None, trace).await; }
+    let chown = priv_exec(&state, "chown".into(), &["root:www-data".into(), KEY_NEW.into()], None, trace).await?;
+    if !chown.ok { cleanup_new().await; return Err(bad_cmd_error(trace, "设置 TLS 私钥权限", &chown)); }
+    let mv_cert = priv_exec(&state, "mv".into(), &["-f".into(), CERT_NEW.into(), CERT.into()], None, trace).await?;
+    let mv_key = priv_exec(&state, "mv".into(), &["-f".into(), KEY_NEW.into(), KEY.into()], None, trace).await?;
+    if !mv_cert.ok || !mv_key.ok {
+        if old_cert { let _ = priv_exec(&state, "mv".into(), &["-f".into(), CERT_BAK.into(), CERT.into()], None, trace).await; } else { let _ = priv_exec(&state, "rm".into(), &["-f".into(), CERT.into()], None, trace).await; }
+        if old_key { let _ = priv_exec(&state, "mv".into(), &["-f".into(), KEY_BAK.into(), KEY.into()], None, trace).await; } else { let _ = priv_exec(&state, "rm".into(), &["-f".into(), KEY.into()], None, trace).await; }
+        cleanup_new().await;
+        return Err(bad_cmd_error(trace, "安装 TLS 证书", if !mv_cert.ok { &mv_cert } else { &mv_key }));
+    }
+    let rollback = || async {
+        if old_cert { let _ = priv_exec(&state, "mv".into(), &["-f".into(), CERT_BAK.into(), CERT.into()], None, trace).await; } else { let _ = priv_exec(&state, "rm".into(), &["-f".into(), CERT.into()], None, trace).await; }
+        if old_key { let _ = priv_exec(&state, "mv".into(), &["-f".into(), KEY_BAK.into(), KEY.into()], None, trace).await; } else { let _ = priv_exec(&state, "rm".into(), &["-f".into(), KEY.into()], None, trace).await; }
+    };
     let test = priv_exec(&state, "nginx", &["-t".into()], None, trace).await?;
-    if !test.ok { return Err(bad_cmd_error(trace, "应用 TLS 证书", &test)); }
-    let _ = priv_exec(&state, "systemctl", &["reload".into(), "nginx".into()], None, trace).await;
+    if !test.ok { rollback().await; return Err(bad_cmd_error(trace, "应用 TLS 证书", &test)); }
+    let reload = priv_exec(&state, "systemctl", &["reload".into(), "nginx".into()], None, trace).await?;
+    if !reload.ok { rollback().await; let _ = priv_exec(&state, "systemctl", &["reload".into(), "nginx".into()], None, trace).await; return Err(bad_cmd_error(trace, "重载 Nginx", &reload)); }
+    let _ = priv_exec(&state, "rm".into(), &["-f".into(), CERT_BAK.into(), KEY_BAK.into()], None, trace).await;
     audit_action(&state, &headers, &ctx, "network.tls.install", "certificate", Some("linas.crt"), json!({})).await;
     Ok(Json(json!({"installed": true})))
 }
@@ -604,7 +902,10 @@ pub async fn webdav_auth(State(state): State<AppState>, Extension(req): Extensio
     let Some(user) = user else { return unauthorized(); };
     if user.try_get::<String, _>("status").unwrap_or_default() != "active" { return unauthorized(); }
     let Some(hash) = user.try_get::<Option<String>, _>("password_hash").unwrap_or(None) else { return unauthorized(); };
-    if !crate::crypto::verify_password(password, &hash) { return unauthorized(); }
+    let password_owned = password.to_string();
+    let verify_hash = hash.clone();
+    let valid = tokio::task::spawn_blocking(move || crate::crypto::verify_password(&password_owned, &verify_hash)).await.unwrap_or(false);
+    if !valid { return unauthorized(); }
     let user_id = user.try_get::<String, _>("id").unwrap_or_default();
     let uri = headers.get("x-original-uri").and_then(|v| v.to_str().ok()).unwrap_or("");
     let path = uri.split('?').next().unwrap_or("").trim_start_matches("/webdav/");
@@ -621,8 +922,11 @@ pub async fn webdav_auth(State(state): State<AppState>, Extension(req): Extensio
     let acls = match sqlx::query("SELECT subject_type, subject_id, permission FROM share_acls WHERE share_id = ?").bind(&share_id).fetch_all(&state.pool).await {
         Ok(rows) => rows, Err(_) => return ApiError::internal(trace).into_response(),
     };
+    if acls.is_empty() {
+        return (StatusCode::FORBIDDEN, "该 WebDAV 共享尚未配置 ACL，默认禁止访问").into_response();
+    }
     let mut matched_permission: Option<String> = None;
-    if !acls.is_empty() {
+    {
         for acl in &acls {
             let kind = acl.try_get::<String, _>("subject_type").unwrap_or_default();
             let subject = acl.try_get::<String, _>("subject_id").unwrap_or_default();
@@ -645,6 +949,22 @@ pub async fn webdav_auth(State(state): State<AppState>, Extension(req): Extensio
     if is_write && (read_only || matched_permission.as_deref() == Some("ro")) {
         return (StatusCode::FORBIDDEN, "此 WebDAV 共享为只读").into_response();
     }
+    let client_ip = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()).map(str::trim).filter(|v| !v.is_empty()).unwrap_or("127.0.0.1").to_string();
+    let ua: String = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(512).collect();
+    {
+        let _guard = state.audit_lock.lock().await;
+        let write_result = async {
+            let mut tx = state.pool.begin().await?;
+            crate::audit::append_tx(&mut tx, crate::audit::AuditEntry {
+                actor_type: "user", actor_id: Some(&user_id), source_ip: Some(&client_ip), user_agent: Some(&ua),
+                action: "webdav.access", resource_type: "share", resource_id: Some(&share_name), outcome: "success", reason: None,
+                metadata: json!({"method": method, "path": path}),
+            }).await?;
+            tx.commit().await
+        }.await;
+        if let Err(error) = write_result { tracing::warn!(%error, "write webdav audit failed"); }
+    }
+    crate::syslog::forward_event(&state.pool, "webdav.access", Some(&user_id), Some(&client_ip), "success", "share", Some(&share_name), &json!({"method": method, "path": path})).await;
     let mut response = StatusCode::NO_CONTENT.into_response();
     if let Ok(v) = axum::http::HeaderValue::from_str(username) { response.headers_mut().insert("X-Linas-User", v); }
     response

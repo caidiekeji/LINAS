@@ -9,7 +9,7 @@ use sqlx::Row;
 use crate::{
     AppState,
     error::{ApiError, ApiResult},
-    nas_common::{NasJson, audit_action, iso_now, new_id, require_cap, row_opt_str, row_str},
+    nas_common::{NasJson, audit_action, iso_now, new_id, priv_write_file, require_cap, row_opt_str, row_str},
     request_id::RequestId,
 };
 
@@ -143,8 +143,11 @@ pub async fn refresh_repository(State(state): State<AppState>, Extension(req): E
 
 pub async fn list_catalog(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
-    let rows = sqlx::query("SELECT c.id, c.repo_id, c.app_key, c.name, c.version, c.description, c.image, c.breaking, c.quarantined, c.quarantine_reason, c.updated_at, r.name AS repo_name, r.kind AS repo_kind FROM app_catalog c JOIN app_repositories r ON r.id = c.repo_id WHERE r.enabled = 1 ORDER BY c.name ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "repo_id": row_str(&r,"repo_id"), "repo_name": row_str(&r,"repo_name"), "repo_kind": row_str(&r,"repo_kind"), "app_key": row_str(&r,"app_key"), "name": row_str(&r,"name"), "version": row_str(&r,"version"), "description": row_str(&r,"description"), "image": row_str(&r,"image"), "breaking": r.try_get::<i64,_>("breaking").unwrap_or(0) != 0, "quarantined": r.try_get::<i64,_>("quarantined").unwrap_or(0) != 0, "quarantine_reason": row_opt_str(&r,"quarantine_reason"), "updated_at": row_str(&r,"updated_at")})).collect();
+    let rows = sqlx::query("SELECT c.id, c.repo_id, c.app_key, c.name, c.version, c.description, c.image, c.breaking, c.quarantined, c.quarantine_reason, c.updated_at, r.name AS repo_name, r.kind AS repo_kind, p.id AS project_id, p.status AS project_status, p.catalog_version AS installed_version FROM app_catalog c JOIN app_repositories r ON r.id = c.repo_id LEFT JOIN compose_projects p ON p.name = c.app_key WHERE r.enabled = 1 ORDER BY c.name ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| {
+        let version = row_str(&r,"version"); let installed = row_opt_str(&r,"installed_version");
+        json!({"id": row_str(&r,"id"), "repo_id": row_str(&r,"repo_id"), "repo_name": row_str(&r,"repo_name"), "repo_kind": row_str(&r,"repo_kind"), "app_key": row_str(&r,"app_key"), "name": row_str(&r,"name"), "version": version, "installed_version": installed, "installed": r.try_get::<Option<String>,_>("project_id").unwrap_or(None).is_some(), "project_status": row_opt_str(&r,"project_status"), "update_available": installed.as_deref().is_some_and(|v| v != version), "description": row_str(&r,"description"), "image": row_str(&r,"image"), "breaking": r.try_get::<i64,_>("breaking").unwrap_or(0) != 0, "quarantined": r.try_get::<i64,_>("quarantined").unwrap_or(0) != 0, "quarantine_reason": row_opt_str(&r,"quarantine_reason"), "updated_at": row_str(&r,"updated_at")})
+    }).collect();
     Ok(Json(json!({"items": items})))
 }
 
@@ -159,9 +162,29 @@ pub async fn install_catalog_app(State(state): State<AppState>, Extension(req): 
     if row.try_get::<i64,_>("breaking").unwrap_or(0) != 0 && body.confirm != "BREAKING" { return Err(ApiError::field(trace, "confirm", "破坏性升级需输入 BREAKING 确认")); }
     let yaml = row_str(&row, "compose_yaml");
     let name = row_str(&row, "app_key");
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM compose_projects WHERE name = ?").bind(&name).fetch_optional(&state.pool).await.unwrap_or(None);
-    if exists.is_some() { return Err(ApiError::conflict(trace, "同名应用项目已存在")); }
+    let catalog_version = row_str(&row, "version");
+    let exists: Option<(String, String)> = sqlx::query("SELECT id, status FROM compose_projects WHERE name = ?").bind(&name).fetch_optional(&state.pool).await.ok().flatten().map(|r| (row_str(&r, "id"), row_str(&r, "status")));
     if yaml.trim().is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-REPO-APP", "仓库条目缺少 Compose 定义", "不能安装没有 compose 定义的应用")); }
-    let res = super::apps_ext::create_compose(State(state), Extension(req), headers, ctx, NasJson(super::apps_ext::ComposeReq { name, yaml })).await?;
+    if let Some(reason) = crate::apps_ext::compose_policy_violation(&yaml) { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-REPO-APP", "仓库应用定义不符合安全策略", reason)); }
+    if let Some((project_id, project_status)) = exists {
+        let installed_version: Option<String> = sqlx::query_scalar("SELECT catalog_version FROM compose_projects WHERE id = ?").bind(&project_id).fetch_optional(&state.pool).await.unwrap_or(None).flatten();
+        if installed_version.as_deref() == Some(catalog_version.as_str()) { return Err(ApiError::conflict(trace, "该版本应用已安装")); }
+        let dir = format!("/system-data/compose/{project_id}");
+        priv_write_file(&state, &format!("{dir}/docker-compose.yml"), &yaml, 0o600, trace).await?;
+        let now = iso_now();
+        sqlx::query("UPDATE compose_projects SET yaml = ?, catalog_key = ?, catalog_version = ?, updated_at = ? WHERE id = ?")
+            .bind(&yaml).bind(&name).bind(&catalog_version).bind(&now).bind(&project_id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+        if project_status == "running" {
+            let _ = crate::apps_ext::compose_action(State(state.clone()), Extension(req), headers.clone(), ctx.clone(), AxPath((project_id.clone(), "up".into()))).await;
+        }
+        audit_action(&state, &headers, &ctx, "apps.catalog.upgrade", "compose_project", Some(&project_id), json!({"app_key": name, "from_version": installed_version, "to_version": catalog_version})).await;
+        return Ok((StatusCode::OK, Json(json!({"id": project_id, "name": name, "upgraded": true, "version": catalog_version, "previous_version": installed_version}))));
+    }
+    let res = super::apps_ext::create_compose(State(state.clone()), Extension(req), headers.clone(), ctx.clone(), NasJson(super::apps_ext::ComposeReq { name: name.clone(), yaml })).await?;
+    let project_id = res.1.0.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    if !project_id.is_empty() {
+        let _ = sqlx::query("UPDATE compose_projects SET catalog_key = ?, catalog_version = ? WHERE id = ?").bind(&name).bind(&catalog_version).bind(&project_id).execute(&state.pool).await;
+    }
+    audit_action(&state, &headers, &ctx, "apps.catalog.install", "compose_project", Some(&project_id), json!({"app_key": name, "version": catalog_version})).await;
     Ok((res.0, res.1))
 }

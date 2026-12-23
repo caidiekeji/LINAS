@@ -111,6 +111,10 @@ pub async fn restore_version(State(state): State<AppState>, Extension(req): Exte
     let dataset_id = row_str(&row, "dataset_id"); let path = row_str(&row, "path"); let storage = PathBuf::from(row_str(&row, "storage_path"));
     if !storage.is_file() { return Err(nf(trace, "版本文件")); }
     let root = dataset_root(&state, &dataset_id, trace).await?;
+    // WORM 共享范围内禁止恢复旧版本覆盖不可变文件。
+    if crate::files::worm_protected(&state, &dataset_id, &path, trace).await? {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "文件位于 WORM 不可变范围内，不能恢复历史版本覆盖"));
+    }
     let target = safe_target(&root, &path, trace)?;
     if target.is_file() { let _ = snapshot_existing(&state, &dataset_id, &path, &target, &ctx.user.id, trace).await; }
     if let Some(parent) = target.parent() { tokio::fs::create_dir_all(parent).await.map_err(|_| internal(trace))?; }
@@ -523,65 +527,229 @@ pub async fn hardware_sensors(State(state): State<AppState>, Extension(req): Ext
 #[serde(deny_unknown_fields)]
 pub struct UpsReq {
     #[serde(default = "ups_name")] pub name: String,
+    #[serde(default = "ups_source")] pub source: String,
+    #[serde(default)] pub nut_name: Option<String>,
+    #[serde(default)] pub nut_driver: Option<String>,
     #[serde(default = "yes")] pub shutdown_on_battery: bool,
     #[serde(default = "ups_minutes")] pub shutdown_after_minutes: i64,
     #[serde(default = "ups_percent")] pub shutdown_at_percent: i64,
 }
 fn ups_name() -> String { "UPS".into() }
+fn ups_source() -> String { "sysfs".into() }
 fn ups_minutes() -> i64 { 5 }
 fn ups_percent() -> i64 { 30 }
 
+#[derive(Debug, Clone, Default)]
+struct UpsReading {
+    online: Option<bool>,
+    percent: Option<i64>,
+    runtime: Option<i64>,
+    status: String,
+    error: Option<String>,
+}
+
+fn parse_nut_status(status: &str) -> Option<bool> {
+    let tokens: Vec<&str> = status.split_whitespace().collect();
+    if tokens.iter().any(|t| *t == "OB" || *t == "LB" || *t == "FSD") { return Some(false); }
+    if tokens.iter().any(|t| *t == "OL" || *t == "HB") { return Some(true); }
+    None
+}
+
+fn parse_nut_output(text: &str) -> UpsReading {
+    let mut r = UpsReading::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue; };
+        let k = k.trim(); let v = v.trim();
+        match k {
+            "ups.status" => { r.status = v.to_string(); r.online = parse_nut_status(v); }
+            "battery.charge" => r.percent = v.parse::<f64>().ok().map(|n| n.round() as i64),
+            "battery.runtime" => r.runtime = v.parse::<f64>().ok().map(|n| n.round() as i64),
+            _ => {}
+        }
+    }
+    r
+}
+
+async fn read_ups(state: &AppState, source: &str, sysfs: &str, nut_name: &str, trace: &str) -> UpsReading {
+    if source == "nut" {
+        let target = format!("{nut_name}@127.0.0.1");
+        let args = [target];
+        let call = priv_exec(state, "upsc", &args, None, trace);
+        return match tokio::time::timeout(std::time::Duration::from_secs(5), call).await {
+            Ok(Ok(out)) if out.ok => parse_nut_output(&out.stdout),
+            Ok(Ok(out)) => UpsReading { error: Some(out.stderr.trim().chars().take(200).collect()), ..Default::default() },
+            Ok(Err(e)) => UpsReading { error: Some(format!("upsc 不可用: {}", e.detail.chars().take(160).collect::<String>())), ..Default::default() },
+            Err(_) => UpsReading { error: Some("upsc 执行超时".into()), ..Default::default() },
+        };
+    }
+    let base = Path::new(sysfs);
+    let online_raw = read_trim(&base.join("online")).map(|v| v == "1");
+    let status = read_trim(&base.join("status")).unwrap_or_default();
+    let online = match online_raw {
+        Some(v) => Some(v),
+        None if status == "Discharging" => Some(false),
+        None if status == "Charging" || status == "Full" => Some(true),
+        None => None,
+    };
+    let status_empty = status.is_empty();
+    UpsReading {
+        online,
+        percent: read_trim(&base.join("battery/capacity")).and_then(|v| v.parse::<i64>().ok()),
+        runtime: read_trim(&base.join("battery/time_to_empty_now")).and_then(|v| v.parse::<i64>().ok()),
+        status,
+        error: if online_raw.is_none() && status_empty { Some("无法读取 UPS 状态字段".into()) } else { None },
+    }
+}
+
+/// 纯函数决策，便于单元测试断电阈值、字段缺失和超时场景。
+fn evaluate_ups(online: Option<bool>, percent: Option<i64>, runtime: Option<i64>, abnormal_secs: i64, after_secs: i64, percent_threshold: i64) -> (&'static str, bool, &'static str) {
+    match online {
+        Some(true) => ("online", false, "市电正常"),
+        Some(false) => {
+            if percent.is_some_and(|p| p <= percent_threshold) { ("on_battery", true, "电池电量低于阈值") }
+            else if runtime.is_some_and(|r| r <= after_secs) { ("on_battery", true, "剩余续航低于安全关机时间") }
+            else if abnormal_secs >= after_secs { ("on_battery", true, "断电持续时间达到安全关机上界") }
+            else { ("on_battery", false, "电池供电中，等待阈值") }
+        }
+        None => {
+            // 驱动/字段缺失不能当在线；持续 unknown 超过安全窗口后同样安全关机。
+            if abnormal_secs >= after_secs { ("unknown", true, "UPS 状态未知超时，按最坏情况安全关机") }
+            else { ("unknown", false, "UPS 状态未知，等待恢复") }
+        }
+    }
+}
+
+async fn write_nut_config(state: &AppState, ups_name: &str, driver: &str, trace: &str) -> ApiResult<()> {
+        let conf = format!("# Managed by LINAS. Do not edit.\n[{}]\n    driver = {}\n    port = auto\n    desc = \"LINAS UPS managed\"\n", ups_name, driver);
+        priv_write_file(state, "/etc/nut/ups.conf", &conf, 0o644, trace).await?;
+        let nut_conf = "# Managed by LINAS. Do not edit.\nMODE=standalone\n";
+        priv_write_file(state, "/etc/nut/nut.conf", nut_conf, 0o644, trace).await?;
+        let _ = priv_exec(state, "systemctl", &["enable".into(), "--now".into(), "nut-server.service".into()], None, trace).await;
+        let _ = priv_exec(state, "systemctl", &["restart".into(), "nut-server.service".into()], None, trace).await;
+        Ok(())
+}
+
 pub async fn list_ups(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
-    let rows = sqlx::query("SELECT id, name, sysfs_path, shutdown_on_battery, shutdown_after_minutes, shutdown_at_percent, last_event_at, updated_at FROM ups_devices ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.iter().map(|r| {
+    let rows = sqlx::query("SELECT id, name, source, sysfs_path, nut_name, nut_driver, shutdown_on_battery, shutdown_after_minutes, shutdown_at_percent, last_event_at, on_battery_since, last_action, updated_at FROM ups_devices ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let mut items: Vec<Value> = Vec::new();
+    for r in &rows {
+        let source = row_str(r, "source");
         let sysfs = row_str(r, "sysfs_path");
-        let online = read_trim(&Path::new(&sysfs).join("online")).map(|v| v == "1");
-        let percent = read_trim(&Path::new(&sysfs).join("capacity")).and_then(|v| v.parse::<i64>().ok());
-        let runtime = read_trim(&Path::new(&sysfs).join("battery/time_to_empty_now")).and_then(|v| v.parse::<i64>().ok());
-        json!({"id": row_str(r,"id"), "name": row_str(r,"name"), "sysfs_path": sysfs, "online": online, "state": match online { Some(false) => "on_battery", Some(true) => "online", _ => "unknown" }, "battery_percent": percent, "runtime_seconds": runtime, "shutdown_on_battery": r.try_get::<i64,_>("shutdown_on_battery").unwrap_or(1) != 0, "shutdown_after_minutes": r.try_get::<i64,_>("shutdown_after_minutes").unwrap_or(5), "shutdown_at_percent": r.try_get::<i64,_>("shutdown_at_percent").unwrap_or(30), "last_event_at": row_opt_str(r,"last_event_at"), "updated_at": row_str(r,"updated_at")})
-    }).collect();
+        let nut_name = row_opt_str(r, "nut_name").unwrap_or_default();
+        let reading = read_ups(&state, &source, &sysfs, &nut_name, trace).await;
+        let since = row_opt_str(r, "on_battery_since");
+        let abnormal_secs = since.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| (chrono::Utc::now() - d.with_timezone(&chrono::Utc)).num_seconds()).unwrap_or(0).max(0);
+        let after_secs = r.try_get::<i64,_>("shutdown_after_minutes").unwrap_or(5) * 60;
+        let threshold = r.try_get::<i64,_>("shutdown_at_percent").unwrap_or(30);
+        let (state_label, would_shutdown, reason) = evaluate_ups(reading.online, reading.percent, reading.runtime, abnormal_secs, after_secs, threshold);
+        items.push(json!({"id": row_str(r,"id"), "name": row_str(r,"name"), "source": source, "sysfs_path": sysfs, "nut_name": row_opt_str(r,"nut_name"), "nut_driver": row_opt_str(r,"nut_driver"), "online": reading.online, "state": state_label, "battery_percent": reading.percent, "runtime_seconds": reading.runtime, "status": reading.status, "error": reading.error, "shutdown_on_battery": r.try_get::<i64,_>("shutdown_on_battery").unwrap_or(1) != 0, "shutdown_after_minutes": r.try_get::<i64,_>("shutdown_after_minutes").unwrap_or(5), "shutdown_at_percent": r.try_get::<i64,_>("shutdown_at_percent").unwrap_or(30), "on_battery_since": since, "last_event_at": row_opt_str(r,"last_event_at"), "last_action": row_opt_str(r,"last_action"), "would_shutdown": would_shutdown, "decision_reason": reason, "updated_at": row_str(r,"updated_at")}));
+    }
     Ok(Json(json!({"items": items})))
 }
 
 pub async fn configure_ups(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<UpsReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
     if !valid_name(&id, 64) || id.contains('/') { return Err(ApiError::field(trace, "id", "UPS 设备名不合法")); }
-    let sysfs = format!("/sys/class/power_supply/{id}");
-    let kind = read_trim(&Path::new(&sysfs).join("type")).unwrap_or_default();
-    if kind != "UPS" && kind != "Mains" { return Err(ApiError::field(trace, "id", "未检测到该 UPS 设备")); }
+    if !matches!(body.source.as_str(), "sysfs" | "nut") { return Err(ApiError::field(trace, "source", "source 允许 sysfs 或 nut")); }
     if !valid_name(&body.name, 64) { return Err(ApiError::field(trace, "name", "名称不合法")); }
     if !(1..=1440).contains(&body.shutdown_after_minutes) || !(5..=95).contains(&body.shutdown_at_percent) { return Err(ApiError::field(trace, "shutdown_after_minutes", "关机阈值超出范围")); }
+    let sysfs = format!("/sys/class/power_supply/{id}");
+    let (nut_name, nut_driver) = if body.source == "nut" {
+        let name = body.nut_name.clone().filter(|v| valid_name(v, 32)).ok_or_else(|| ApiError::field(trace, "nut_name", "NUT 模式必须提供合法 UPS 名称（字母数字、_、-，最长 32）"))?;
+        let driver = body.nut_driver.clone().unwrap_or_else(|| "usbhid-ups".into());
+        if !matches!(driver.as_str(), "usbhid-ups" | "nutdrv_qx" | "blazer_usb" | "blazer_ser" | "apcupsd-ups") { return Err(ApiError::field(trace, "nut_driver", "不支持的 NUT 驱动")); }
+        write_nut_config(&state, &name, &driver, trace).await?;
+        (Some(name), Some(driver))
+    } else {
+        let kind = read_trim(&Path::new(&sysfs).join("type")).unwrap_or_default();
+        if kind != "UPS" && kind != "Mains" { return Err(ApiError::field(trace, "id", "未检测到该 UPS 设备")); }
+        (None, None)
+    };
     let now = iso_now();
-    sqlx::query("INSERT INTO ups_devices (id, name, sysfs_path, shutdown_on_battery, shutdown_after_minutes, shutdown_at_percent, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, sysfs_path = excluded.sysfs_path, shutdown_on_battery = excluded.shutdown_on_battery, shutdown_after_minutes = excluded.shutdown_after_minutes, shutdown_at_percent = excluded.shutdown_at_percent, updated_by = excluded.updated_by, updated_at = excluded.updated_at")
-        .bind(&id).bind(&body.name).bind(&sysfs).bind(if body.shutdown_on_battery {1} else {0}).bind(body.shutdown_after_minutes).bind(body.shutdown_at_percent).bind(&ctx.user.id).bind(&now).bind(&now)
+    sqlx::query("INSERT INTO ups_devices (id, name, source, sysfs_path, nut_name, nut_driver, shutdown_on_battery, shutdown_after_minutes, shutdown_at_percent, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, source = excluded.source, sysfs_path = excluded.sysfs_path, nut_name = excluded.nut_name, nut_driver = excluded.nut_driver, shutdown_on_battery = excluded.shutdown_on_battery, shutdown_after_minutes = excluded.shutdown_after_minutes, shutdown_at_percent = excluded.shutdown_at_percent, updated_by = excluded.updated_by, updated_at = excluded.updated_at")
+        .bind(&id).bind(&body.name).bind(&body.source).bind(&sysfs).bind(&nut_name).bind(&nut_driver).bind(if body.shutdown_on_battery {1} else {0}).bind(body.shutdown_after_minutes).bind(body.shutdown_at_percent).bind(&ctx.user.id).bind(&now).bind(&now)
         .execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "system.ups.configure", "ups", Some(&id), json!({"name": body.name, "shutdown_after_minutes": body.shutdown_after_minutes, "shutdown_at_percent": body.shutdown_at_percent})).await;
+    audit_action(&state, &headers, &ctx, "system.ups.configure", "ups", Some(&id), json!({"name": body.name, "source": body.source, "shutdown_after_minutes": body.shutdown_after_minutes, "shutdown_at_percent": body.shutdown_at_percent})).await;
     Ok(Json(json!({"saved": true, "id": id})))
 }
 
 pub async fn ups_tick(state: &AppState) {
-    let rows = sqlx::query("SELECT id, sysfs_path, shutdown_on_battery, shutdown_after_minutes, shutdown_at_percent FROM ups_devices").fetch_all(&state.pool).await.unwrap_or_default();
+    let rows = sqlx::query("SELECT id, source, sysfs_path, nut_name, shutdown_on_battery, shutdown_after_minutes, shutdown_at_percent, on_battery_since FROM ups_devices").fetch_all(&state.pool).await.unwrap_or_default();
+    let now = chrono::Utc::now();
     for row in rows {
         if row.try_get::<i64,_>("shutdown_on_battery").unwrap_or(0) == 0 { continue; }
-        let sysfs = PathBuf::from(row_str(&row, "sysfs_path"));
-        let online = read_trim(&sysfs.join("online")).map(|v| v == "1");
-        let battery = read_trim(&sysfs.join("battery/capacity")).and_then(|v| v.parse::<i64>().ok());
-        let runtime = read_trim(&sysfs.join("battery/time_to_empty_now")).and_then(|v| v.parse::<i64>().ok());
-        let on_battery = online == Some(false);
-        if !on_battery { continue; }
+        let id = row_str(&row, "id");
+        let source = row_str(&row, "source");
+        let nut_name = row_opt_str(&row, "nut_name").unwrap_or_default();
+        let reading = read_ups(state, &source, &row_str(&row, "sysfs_path"), &nut_name, "ups-tick").await;
+        let prev_since = row_opt_str(&row, "on_battery_since");
+        if reading.online == Some(true) {
+            if prev_since.is_some() {
+                let now_s = iso_now();
+                let _ = sqlx::query("UPDATE ups_devices SET on_battery_since = NULL, last_action = 'online_recovered', updated_at = ? WHERE id = ?").bind(&now_s).bind(&id).execute(&state.pool).await;
+            }
+            continue;
+        }
+        let since = match prev_since {
+            Some(s) => s,
+            None => {
+                let n = iso_now();
+                let _ = sqlx::query("UPDATE ups_devices SET on_battery_since = ?, updated_at = ? WHERE id = ?").bind(&n).bind(&n).bind(&id).execute(&state.pool).await;
+                n
+            }
+        };
+        let abnormal_secs = chrono::DateTime::parse_from_rfc3339(&since).ok().map(|d| (now - d.with_timezone(&chrono::Utc)).num_seconds()).unwrap_or(0).max(0);
         let after_secs = row.try_get::<i64,_>("shutdown_after_minutes").unwrap_or(5) * 60;
-        let percent_threshold = row.try_get::<i64,_>("shutdown_at_percent").unwrap_or(30);
-        let low_percent = battery.is_some_and(|b| b <= percent_threshold);
-        let low_runtime = runtime.is_some_and(|r| r <= after_secs);
-        if low_percent || low_runtime {
-            let id = row_str(&row, "id");
-            let now = iso_now();
-            let _ = sqlx::query("UPDATE ups_devices SET last_event_at = ?, updated_at = ? WHERE id = ?").bind(&now).bind(&now).bind(&id).execute(&state.pool).await;
-            tracing::warn!(ups = %id, battery = ?battery, runtime = ?runtime, "UPS low battery, initiating graceful shutdown");
-            let _ = priv_exec(state, "systemctl", &["poweroff".into()], None, "ups-tick").await;
+        let threshold = row.try_get::<i64,_>("shutdown_at_percent").unwrap_or(30);
+        let (state_label, should_shutdown, reason) = evaluate_ups(reading.online, reading.percent, reading.runtime, abnormal_secs, after_secs, threshold);
+        if should_shutdown {
+            let now_s = iso_now();
+            crate::incidents::record_security_event(state, "system.ups.shutdown", "critical", &format!("UPS {id} 触发安全关机：{reason}"), &format!("ups:{id}"), json!({"state": state_label, "battery_percent": reading.percent, "runtime_seconds": reading.runtime, "source": source, "reason": reason})).await;
+            let _ = sqlx::query("UPDATE ups_devices SET last_event_at = ?, last_action = 'poweroff', updated_at = ? WHERE id = ?").bind(&now_s).bind(&now_s).bind(&id).execute(&state.pool).await;
+            tracing::warn!(ups = %id, battery = ?reading.percent, runtime = ?reading.runtime, reason, "UPS safety shutdown triggered");
+            // sync 落盘，避免电源彻底耗尽时文件缓存丢失。
+            let _ = priv_exec(state, "sync", &[], None, "ups-tick").await;
+            let _ = priv_exec(state, "systemctl", &["poweroff".into(), "--no-block".into()], None, "ups-tick").await;
             break;
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsTestReq { #[serde(default = "yes")] pub simulate_on_battery: bool }
+
+/// 断电模拟测试只执行决策逻辑并返回结果，不真正关机，避免误触发生产关机。
+pub async fn test_ups(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<UpsTestReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    let row = sqlx::query("SELECT id, source, sysfs_path, nut_name, shutdown_after_minutes, shutdown_at_percent FROM ups_devices WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "UPS"))?;
+    let source = row_str(&row, "source");
+    let nut_name = row_opt_str(&row, "nut_name").unwrap_or_default();
+    let reading = read_ups(&state, &source, &row_str(&row, "sysfs_path"), &nut_name, trace).await;
+    let after_secs = row.try_get::<i64,_>("shutdown_after_minutes").unwrap_or(5) * 60;
+    let threshold = row.try_get::<i64,_>("shutdown_at_percent").unwrap_or(30);
+    let online = if body.simulate_on_battery { Some(false) } else { reading.online };
+    // 模拟“断电后已到达安全关机窗口”，验证阈值/时间逻辑，不等待真实时长。
+    let (state_label, would_shutdown, reason) = evaluate_ups(online, reading.percent, reading.runtime, after_secs, after_secs, threshold);
+    audit_action(&state, &headers, &ctx, "system.ups.test", "ups", Some(&id), json!({"simulate_on_battery": body.simulate_on_battery, "would_shutdown": would_shutdown, "reason": reason})).await;
+    Ok(Json(json!({"simulated": true, "actual_shutdown": false, "state": state_label, "would_shutdown": would_shutdown, "reason": reason, "battery_percent": reading.percent, "runtime_seconds": reading.runtime, "current_error": reading.error})))
+}
+
+#[cfg(test)]
+mod ups_tests {
+    use super::evaluate_ups;
+
+    #[test]
+    fn battery_thresholds_and_unknown_fail_safe() {
+        assert_eq!(evaluate_ups(Some(true), Some(100), Some(3600), 0, 300, 30).1, false);
+        assert_eq!(evaluate_ups(Some(false), Some(25), Some(3600), 0, 300, 30).1, true);
+        assert_eq!(evaluate_ups(Some(false), Some(80), Some(120), 0, 300, 30).1, true);
+        assert_eq!(evaluate_ups(Some(false), Some(80), Some(3600), 299, 300, 30).1, false);
+        assert_eq!(evaluate_ups(Some(false), Some(80), Some(3600), 300, 300, 30).1, true);
+        // 字段缺失不能按在线处理，持续超过窗口后必须关机。
+        assert_eq!(evaluate_ups(None, None, None, 299, 300, 30).1, false);
+        assert_eq!(evaluate_ups(None, None, None, 300, 300, 30).1, true);
     }
 }
 #[derive(Debug, Deserialize)]

@@ -1,0 +1,18 @@
+#!/bin/sh
+# 首次启动时把活动根槽位复制到备用根槽位，使 A/B 双系统盘具备真实可启动冗余。
+# 更新流程会覆盖非活动槽位，因此只在尚未完成首次同步时执行。
+set -eu
+STATE=/system-data/slot-sync.done
+[ -f "$STATE" ] && exit 0
+ACTIVE=$(findmnt -n -o SOURCE / | sed 's/\[.*//')
+case "$ACTIVE" in
+  /dev/disk/by-partlabel/LINAS_ROOT_A) SRC=/dev/disk/by-partlabel/LINAS_ROOT_A; DST=/dev/disk/by-partlabel/LINAS_ROOT_B ;;
+  /dev/disk/by-partlabel/LINAS_ROOT_B) SRC=/dev/disk/by-partlabel/LINAS_ROOT_B; DST=/dev/disk/by-partlabel/LINAS_ROOT_A ;;
+  *) echo "unknown root source: $ACTIVE" >&2; exit 1 ;;
+esac
+[ -b "$SRC" ] && [ -b "$DST" ] || exit 0
+# 备份槽位若是空文件系统也直接覆盖为活动槽位的完整镜像。
+dd if="$SRC" of="$DST" bs=4M conv=fsync status=none
+/usr/sbin/tune2fs -L "LINAS_ROOT_${DST##*_}" "$DST" >/dev/null 2>&1 || true
+sync
+date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE"

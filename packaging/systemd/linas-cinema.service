@@ -1,0 +1,30 @@
+[Unit]
+Description=LINAS 影视 Independent Application Backend
+Documentation=file:/usr/share/doc/linas/README.md
+After=network-online.target dbus.service linasd-priv.service linasd.service
+Wants=network-online.target linasd-priv.service
+Requires=dbus.service
+
+[Service]
+Type=simple
+User=linas
+Group=linas
+Environment=LINAS_APP_KIND=cinema
+Environment=LINAS_APP_ADDR=127.0.0.1:8455
+Environment=LINAS_APP_DATA_DIR=/system-data/apps/cinema
+Environment=LINAS_HOST_DB_PATH=/system-data/linas.db
+Environment=LINAS_COOKIE_SECURE=true
+Environment=LINAS_TRUST_PROXY=true
+Environment=LINAS_HOSTNAME=linas
+Environment=HOME=/system-data
+Environment=RUST_LOG=info
+ExecStart=/usr/lib/linas/linas-appsd
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

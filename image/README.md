@@ -146,8 +146,14 @@ curl -k -i -c cookies.txt -X POST https://linas.local/api/v1/auth/login \
 
 ## 重新构建
 
+项目默认在 **GitHub Actions** 构建镜像（`.github/workflows/image.yml`）：每次推送到 `main` 自动构建精简 8 GiB 镜像，
+产物上传到对应 Actions 运行的 Artifacts；也可在 Actions 页面手动触发 `Build LINAS Image`。
+CI 通过 `image/prepare-ci-cache.sh` 准备 Debian 13 包缓存并编译匹配当前基础镜像内核的 ZFS 模块。
+
+本地调试时再执行：
+
 ```bash
-# 默认精简 8 GiB（首次需要 Debian 13 基础镜像与工具包缓存）
+# 默认精简 8 GiB（首次需要 Debian 13 基础镜像、工具包缓存与 ZFS 模块）
 python3 image/build.py
 
 # 完整工厂测试 32 GiB

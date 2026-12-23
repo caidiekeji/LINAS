@@ -226,6 +226,7 @@ pub async fn audit_action(state: &AppState, headers: &HeaderMap, ctx: &AuthConte
     let ip = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(',').next()).map(str::trim).filter(|v| !v.is_empty()).unwrap_or("127.0.0.1").to_string();
     let ua: String = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(512).collect();
+    let meta_clone = metadata.clone();
     let _guard = state.audit_lock.lock().await;
     let result = async {
         let mut tx = state.pool.begin().await?;
@@ -238,6 +239,8 @@ pub async fn audit_action(state: &AppState, headers: &HeaderMap, ctx: &AuthConte
     if let Err(error) = result {
         tracing::error!(%error, action, "write audit event failed");
     } else {
+        drop(_guard);
+        crate::syslog::forward_event(&state.pool, action, Some(&ctx.user.id), Some(&ip), "success", resource_type, resource_id, &meta_clone).await;
         let _ = state.event_tx.send(json!({
             "type": "audit", "ts": iso_now(), "actor_id": &ctx.user.id, "action": action,
             "resource_type": resource_type, "resource_id": resource_id, "outcome": "success"

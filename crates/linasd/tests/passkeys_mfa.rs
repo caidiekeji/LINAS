@@ -227,6 +227,8 @@ async fn register_passkey(t: &TestApp, cookie: &str, token: &mut SoftPasskey, na
 #[tokio::test]
 async fn passkey_registration_login_and_totp_disable_flow() {
     let t = boot().await;
+    // 默认策略已改为 MFA 可选；该用例验证强制 MFA 下最后一个因子不可移除，需显式开启管理员强制 MFA。
+    set_policy(&t, "admin_mfa_required", json!(true)).await;
     let owner = setup_owner(&t).await;
     assert_eq!(owner.status, StatusCode::CREATED);
     let owner_login = login(&t, OWNER_USER, OWNER_PASS).await;

@@ -1,0 +1,19 @@
+[Unit]
+Description=LINAS first-boot partition growth and data directory migration
+Documentation=file:/usr/share/doc/linas/README.md
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service linas-zfs-load.service
+RequiresMountsFor=/system-data
+Before=linasd.service nginx.service smbd.service nfs-server.service chrony.service
+ConditionPathExists=/system-data
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/lib/linas/linas-firstboot
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

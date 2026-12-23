@@ -8,13 +8,17 @@ in pure Python. Output: image/out/linas-<version>-amd64-<size>g.img.gz
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
+import lzma
 import os
 import re
 import shutil
 import struct
 import subprocess
+import time
 import uuid
 import zlib
 from pathlib import Path
@@ -79,6 +83,8 @@ DEBS = [
      "https://deb.debian.org/debian/pool/main/c/chrony/chrony_4.6.1-3+deb13u2_amd64.deb"),
     ("libedit2_3.1-20260512-1_amd64.deb",
      "https://deb.debian.org/debian/pool/main/libe/libedit/libedit2_3.1-20260512-1_amd64.deb"),
+    ("busybox-static_1.37.0-6+b9_amd64.deb",
+     "https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb"),
 ]
 
 ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
@@ -165,14 +171,16 @@ def ensure_tools() -> None:
     debs.mkdir(parents=True, exist_ok=True)
     for filename, url in DEBS:
         ensure_download(url, debs / filename)
-    if not (PKG / "usr/bin/ukify").exists() or not (PKG / "sbin/mkfs.vfat").exists():
+    if (not (PKG / "usr/bin/ukify").exists() or not (PKG / "sbin/mkfs.vfat").exists()
+            or not (PKG / "usr/bin/busybox").exists()):
         if PKG.exists():
             shutil.rmtree(PKG)
         PKG.mkdir(parents=True)
         for filename, _ in DEBS:
             run(["dpkg-deb", "-x", debs / filename, PKG])
     for required in ["usr/bin/ukify", "usr/lib/systemd/boot/efi/linuxx64.efi.stub",
-                     "sbin/mkfs.vfat", "usr/bin/mcopy", "usr/bin/mdir", "sbin/fsck.fat"]:
+                     "sbin/mkfs.vfat", "usr/bin/mcopy", "usr/bin/mdir", "sbin/fsck.fat",
+                     "usr/bin/busybox"]:
         if not (PKG / required).exists():
             raise RuntimeError(f"missing build tool after extraction: {required}")
 
@@ -311,7 +319,7 @@ def build_release() -> None:
         "PATH": "/home/user/.cargo/bin:" + os.environ.get("PATH", ""),
     }
     run(["cargo", "build", "--release", "-p", "linasd", "-p", "linasd-priv"], env=env)
-    for binary in ["linasd", "linasd-priv"]:
+    for binary in ["linasd", "linas-appsd", "linasd-priv"]:
         if not (ROOT / "target/release" / binary).exists():
             raise RuntimeError(f"release binary missing: {binary}")
 
@@ -524,20 +532,29 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict) -> tu
     # Binaries and systemd/dbus integration.
     for name, src, mode in [
         ("linasd", ROOT / "target/release/linasd", 0o755),
+        ("linas-appsd", ROOT / "target/release/linas-appsd", 0o755),
         ("linasd-priv", ROOT / "target/release/linasd-priv", 0o755),
         ("linas-tls-init", ROOT / "packaging/linas-tls-init", 0o755),
         ("linas-webdav", ROOT / "packaging/linas-webdav", 0o755),
         ("linas-iscsi-init", ROOT / "packaging/linas-iscsi-init", 0o755),
+        ("linas-firstboot", ROOT / "packaging/linas-firstboot", 0o755),
+        ("linas-slot-sync", ROOT / "packaging/linas-slot-sync", 0o755),
+        ("linas-package-install", ROOT / "packaging/linas-package-install", 0o755),
     ]:
         copy_file(src, overlay / "usr/lib/linas" / name, mode)
     for unit, src in [
         ("linasd.service", ROOT / "packaging/systemd/linasd.service"),
+        ("linas-cinema.service", ROOT / "packaging/systemd/linas-cinema.service"),
+        ("linas-photos.service", ROOT / "packaging/systemd/linas-photos.service"),
+        ("linas-music.service", ROOT / "packaging/systemd/linas-music.service"),
         ("linasd-priv.service", ROOT / "packaging/systemd/linasd-priv.service"),
         ("linas-tls-init.service", ROOT / "packaging/systemd/linas-tls-init.service"),
         ("linas-zfs-load.service", ROOT / "packaging/systemd/linas-zfs-load.service"),
         ("linas-webdav.service", ROOT / "packaging/systemd/linas-webdav.service"),
         ("aria2-linas.service", ROOT / "packaging/systemd/aria2-linas.service"),
         ("linas-iscsi-load.service", ROOT / "packaging/systemd/linas-iscsi-load.service"),
+        ("linas-firstboot.service", ROOT / "packaging/systemd/linas-firstboot.service"),
+        ("linas-slot-sync.service", ROOT / "packaging/systemd/linas-slot-sync.service"),
     ]:
         copy_file(src, overlay / "usr/lib/systemd/system" / unit, 0o644)
     copy_file(ROOT / "packaging/dbus/org.linas.Priv1.conf",
@@ -624,10 +641,12 @@ WantedBy=multi-user.target
         "    scgi_temp_path /var/lib/nginx/scgi;\n"
         "    include /etc/nginx/conf.d/linas.conf;\n"
         "    include /etc/nginx/conf.d/linas-proxy.conf;\n"
+        "    include /etc/nginx/conf.d/linas-apps.conf;\n"
         "}\n"
     )
     (overlay / "etc/nginx/nginx.conf").chmod(0o644)
     copy_file(ROOT / "packaging/nginx/linas.conf", overlay / "etc/nginx/conf.d/linas.conf", 0o644)
+    copy_file(ROOT / "packaging/nginx/linas-apps.conf", overlay / "etc/nginx/conf.d/linas-apps.conf", 0o644)
     (overlay / "etc/nginx/linas").mkdir(parents=True, exist_ok=True)
     (overlay / "etc/nginx/linas/http-listen.inc").write_text("listen 7666 default_server;\nlisten [::]:7666 default_server;\n")
     (overlay / "etc/nginx/linas/https-listen.inc").write_text("listen 8666 ssl default_server;\nlisten [::]:8666 ssl default_server;\n")
@@ -635,7 +654,7 @@ WantedBy=multi-user.target
     for inc in ["http-listen.inc", "https-listen.inc", "https-redirect.inc"]:
         (overlay / "etc/nginx/linas" / inc).chmod(0o644)
     (overlay / "etc/linas").mkdir(parents=True, exist_ok=True)
-    (overlay / "etc/linas/ports.json").write_text('{"http_port":7666,"https_port":8666}')
+    (overlay / "etc/linas/ports.json").write_text('{"http_port":7666,"https_port":8666,"app_ports":{"cinema":8005,"photos":8006,"music":8007}}')
     (overlay / "etc/linas/ports.json").chmod(0o600)
     copy_file(ROOT / "packaging/nginx/linas-proxy.conf",
               overlay / "etc/nginx/conf.d/linas-proxy.conf", 0o644)
@@ -713,7 +732,7 @@ WantedBy=multi-user.target
     sshd_default = overlay / "usr/share/openssh/sshd_config"
     copy_file(sshd_default, overlay / "etc/ssh/sshd_config", 0o644)
     (overlay / "etc/ssh/sshd_config.d/linas.conf").write_text(
-        "# Managed by LINAS. Do not edit.\n")
+        "# Managed by LINAS. Do not edit.\nPermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\nX11Forwarding no\nMaxAuthTries 5\n")
     (overlay / "etc/ssh/sshd_config.d/linas.conf").chmod(0o644)
     if features.get("libvirt", True):
         libvirt_net = overlay / "etc/libvirt/qemu/networks/default.xml"
@@ -740,7 +759,7 @@ WantedBy=multi-user.target
     (overlay / "etc/timezone").write_text("Etc/UTC\n")
     (overlay / "etc/fstab").write_text(
         f"PARTUUID={layout.by_role['root_a']['unique']} / ext4 rw,noatime,errors=remount-ro 0 1\n"
-        f"PARTUUID={layout.by_role['data']['unique']} /system-data ext4 rw,noatime 0 2\n"
+        f"PARTUUID={layout.by_role['data']['unique']} /system-data ext4 rw,noatime,errors=remount-ro 0 2\n"
         f"PARTUUID={layout.by_role['swap']['unique']} none swap sw 0 0\n"
         f"PARTUUID={layout.by_role['esp_a']['unique']} /boot/efi vfat rw,umask=077 0 2\n"
     )
@@ -752,10 +771,10 @@ WantedBy=multi-user.target
 
     # Runtime directories and enablement symlinks.
     for d in [
-        "system-data", "etc/nginx/tls", "var/log/nginx", "var/lib/nginx/body",
+        "system-data", "system-data/apps", "system-data/apps/cinema", "system-data/apps/photos", "system-data/apps/music", "etc/nginx/tls", "var/log/nginx", "var/lib/nginx/body",
         "var/lib/nginx/proxy", "var/lib/nginx/fastcgi", "var/lib/nginx/uwsgi",
         "var/lib/nginx/scgi", "var/lib/chrony", "var/log/chrony",
-        "etc/wireguard", "etc/samba/linas", "var/lib/linas-samba/private",
+        "etc/wireguard", "etc/systemd/network", "etc/samba/linas", "var/lib/linas-samba/private",
         "var/lib/linas-samba/state", "var/lib/linas-samba/cache",
         "var/lib/linas-samba/lock", "var/log/samba", "etc/exports.d",
         "etc/docker", "etc/avahi/services", "etc/ssh/sshd_config.d",
@@ -766,6 +785,9 @@ WantedBy=multi-user.target
         "run/linas",
     ]:
         (overlay / d).mkdir(parents=True, exist_ok=True)
+    (overlay / "etc/systemd/network/10-linas-dhcp.network").write_text(
+        "[Match]\nName=en* eth*\n\n[Network]\nDHCP=yes\nIPv6AcceptRA=yes\n")
+    (overlay / "etc/systemd/network/10-linas-dhcp.network").chmod(0o644)
     wants = overlay / "etc/systemd/system/multi-user.target.wants"
     optional_units = {
         "docker.service": "docker", "docker.socket": "docker",
@@ -773,11 +795,10 @@ WantedBy=multi-user.target
         "clamav-daemon.service": "clamav",
     }
     base_units = [
-        "linasd.service", "linasd-priv.service", "linas-tls-init.service",
-        "linas-zfs-load.service", "linas-webdav.service", "nginx.service",
-        "chrony.service", "smbd.service", "nmbd.service", "nfs-server.service",
-        "avahi-daemon.service", "ssh.service", "nftables.service",
-        "linas-iscsi-load.service",
+        "linasd.service", "linas-cinema.service", "linas-photos.service", "linas-music.service", "linasd-priv.service", "linas-tls-init.service",
+        "linas-zfs-load.service", "nginx.service",
+        "chrony.service", "nftables.service",
+        "linas-iscsi-load.service", "linas-firstboot.service", "linas-slot-sync.service",
     ]
     for unit in base_units:
         if not (overlay / "usr/lib/systemd/system" / unit).exists():
@@ -809,6 +830,8 @@ WantedBy=multi-user.target
     symlinks = {
         "/etc/localtime": "/usr/share/zoneinfo/Etc/UTC",
         "/etc/systemd/system/systemd-firstboot.service": "/dev/null",
+        "/etc/systemd/system/multi-user.target.wants/systemd-networkd.service":
+            "/usr/lib/systemd/system/systemd-networkd.service",
     }
     if features.get("libvirt", True):
         symlinks["/var/lib/libvirt/images"] = "/system-data/libvirt/images"
@@ -871,9 +894,15 @@ WantedBy=multi-user.target
         "/var/lib/chrony": (CHRONY_UID, CHRONY_GID, 0o750),
         "/var/log/chrony": (CHRONY_UID, CHRONY_GID, 0o750),
         "/system-data": (0, 0, 0o755),
+        "/system-data/apps": (LINAS_UID, LINAS_GID, 0o750),
+        "/system-data/apps/cinema": (LINAS_UID, LINAS_GID, 0o750),
+        "/system-data/apps/photos": (LINAS_UID, LINAS_GID, 0o750),
+        "/system-data/apps/music": (LINAS_UID, LINAS_GID, 0o750),
         "/etc/clamav": (0, 0, 0o755),
         "/etc/clamav/clamd.conf": (0, 0, 0o644),
         "/etc/clamav/freshclam.conf": (0, 0, 0o644),
+        "/etc/systemd/network": (0, 0, 0o755),
+        "/etc/systemd/network/10-linas-dhcp.network": (0, 0, 0o644),
         "/etc/linas": (0, 0, 0o755),
         "/etc/linas/update.pub": (0, 0, 0o644),
         "/etc/linas/ports.json": (0, 0, 0o600),
@@ -1044,24 +1073,35 @@ def build_data_fs(layout: Layout, data_uuid: str) -> Path:
     run(["mke2fs", "-q", "-t", "ext4", "-F", "-L", "LINAS_DATA", "-U", data_uuid, data_img])
     # Root directory is owned by linas so the unprivileged daemon can create
     # linas.db, keys/master.key and avatars. 0750 blocks world access.
+    lines: list[str] = [
+        f"sif / mode 040750\nsif / uid {LINAS_UID}\nsif / gid {LINAS_GID}\n",
+    ]
+    def add_dir(name: str, mode: int, uid: int, gid: int) -> None:
+        lines.append(f"mkdir {name}\nsif {name} mode 0{mode:o}\nsif {name} uid {uid}\nsif {name} gid {gid}\n")
+    add_dir("/keys", 0o40700, LINAS_UID, LINAS_GID)
+    for name in ["avatars", "backups", "cache", "downloads", "updates", "compose", "isos",
+                 "quarantine", "iscsi"]:
+        add_dir("/" + name, 0o40750, LINAS_UID, LINAS_GID)
+    add_dir("/docker", 0o40711, 0, 0)
+    add_dir("/libvirt", 0o40755, 0, 0)
+    add_dir("/libvirt/images", 0o40755, 0, 0)
+    add_dir("/libvirt/images/isos", 0o40755, 0, 0)
+    pkg_dir = OUT / "packages"
+    if (pkg_dir / "index.json").is_file():
+        add_dir("/packages", 0o40750, LINAS_UID, LINAS_GID)
+        add_dir("/packages/repo", 0o40750, LINAS_UID, LINAS_GID)
+        add_dir("/packages/cache", 0o40750, LINAS_UID, LINAS_GID)
+        add_dir("/packages/installed", 0o40750, LINAS_UID, LINAS_GID)
+        for item in ["index.json", "index.json.sig"] + [q.name for q in sorted(pkg_dir.glob("*.tar.gz"))]:
+            src = pkg_dir / item
+            if " " in str(src):
+                raise RuntimeError(f"package path with whitespace unsupported by debugfs: {src}")
+            lines.append(f"write {src} /packages/repo/{item}\n")
+            lines.append(f"sif /packages/repo/{item} mode 0100644\n")
+            lines.append(f"sif /packages/repo/{item} uid {LINAS_UID}\n")
+            lines.append(f"sif /packages/repo/{item} gid {LINAS_GID}\n")
     cmds = BUILD / "debugfs-data.cmds"
-    cmds.write_text(
-        f"sif / mode 040750\nsif / uid {LINAS_UID}\nsif / gid {LINAS_GID}\n"
-        f"mkdir /keys\nsif /keys mode 040700\nsif /keys uid {LINAS_UID}\nsif /keys gid {LINAS_GID}\n"
-        f"mkdir /avatars\nsif /avatars mode 040750\nsif /avatars uid {LINAS_UID}\nsif /avatars gid {LINAS_GID}\n"
-        f"mkdir /backups\nsif /backups mode 040750\nsif /backups uid {LINAS_UID}\nsif /backups gid {LINAS_GID}\n"
-        "mkdir /docker\nsif /docker mode 040711\nsif /docker uid 0\nsif /docker gid 0\n"
-        "mkdir /libvirt\nsif /libvirt mode 040755\nsif /libvirt uid 0\nsif /libvirt gid 0\n"
-        "mkdir /libvirt/images\nsif /libvirt/images mode 040755\nsif /libvirt/images uid 0\nsif /libvirt/images gid 0\n"
-        f"mkdir /cache\nsif /cache mode 040750\nsif /cache uid {LINAS_UID}\nsif /cache gid {LINAS_GID}\n"
-        f"mkdir /downloads\nsif /downloads mode 040750\nsif /downloads uid {LINAS_UID}\nsif /downloads gid {LINAS_GID}\n"
-        f"mkdir /updates\nsif /updates mode 040750\nsif /updates uid {LINAS_UID}\nsif /updates gid {LINAS_GID}\n"
-        f"mkdir /compose\nsif /compose mode 040750\nsif /compose uid {LINAS_UID}\nsif /compose gid {LINAS_GID}\n"
-        f"mkdir /isos\nsif /isos mode 040750\nsif /isos uid {LINAS_UID}\nsif /isos gid {LINAS_GID}\n"
-        f"mkdir /quarantine\nsif /quarantine mode 040750\nsif /quarantine uid {LINAS_UID}\nsif /quarantine gid {LINAS_GID}\n"
-        f"mkdir /iscsi\nsif /iscsi mode 040750\nsif /iscsi uid {LINAS_UID}\nsif /iscsi gid {LINAS_GID}\n"
-        "mkdir /libvirt/images/isos\nsif /libvirt/images/isos mode 040755\nsif /libvirt/images/isos uid 0\nsif /libvirt/images/isos gid 0\n"
-    )
+    cmds.write_text("".join(lines))
     run(["debugfs", "-w", "-f", cmds, data_img])
     run(["e2fsck", "-f", "-n", data_img])
     return data_img
@@ -1095,20 +1135,31 @@ def build_other_fs(layout: Layout, fs_uuids: dict[str, str]) -> dict[str, Path]:
     return {"root_b": root_b, "swap": swap, "esp_a": esp_a, "esp_b": esp_b}
 
 
-def build_esp_tree(layout: Layout, efi: Path) -> Path:
+def build_esp_tree(layout: Layout, efi_a: Path, efi_b: Path) -> Path:
     tree = BUILD / "esp-tree"
     if tree.exists():
         shutil.rmtree(tree)
     (tree / "EFI/BOOT").mkdir(parents=True)
     (tree / "EFI/LINUX").mkdir(parents=True)
-    copy_file(efi, tree / "EFI/BOOT/BOOTX64.EFI", 0o644)
-    copy_file(efi, tree / "EFI/LINUX/linas-a.efi", 0o644)
+    (tree / "loader").mkdir(parents=True)
+    # systemd-boot provides a real boot menu and lets A/B slots be switched by
+    # loader.conf; each UKI embeds its own root PARTUUID.
+    boot_efi = PKG / "usr/lib/systemd/boot/efi/systemd-bootx64.efi"
+    if not boot_efi.exists():
+        raise RuntimeError(f"systemd-boot binary missing: {boot_efi}")
+    copy_file(boot_efi, tree / "EFI/BOOT/BOOTX64.EFI", 0o644)
+    copy_file(efi_a, tree / "EFI/LINUX/linas-a.efi", 0o644)
+    copy_file(efi_b, tree / "EFI/LINUX/linas-b.efi", 0o644)
+    (tree / "loader/loader.conf").write_text(
+        "default linas-a.efi\ntimeout 3\nconsole-mode auto\n")
+    (tree / "loader/loader.conf").chmod(0o644)
     return tree
 
 
-def build_uki(layout: Layout) -> Path:
-    efi = BUILD / "linas.efi"
-    cmdline = (f"root=PARTUUID={layout.by_role['root_a']['unique']} rootfstype=ext4 "
+def build_uki(layout: Layout, slot: str = "a") -> Path:
+    role = "root_a" if slot == "a" else "root_b"
+    efi = BUILD / f"linas-{slot}.efi"
+    cmdline = (f"root=PARTUUID={layout.by_role[role]['unique']} rootfstype=ext4 "
                "rootwait rw console=tty0 console=ttyS0,115200n8")
     vmlinuz = EXTRACT / f"_boot_vmlinuz-{KERNEL_VERSION}"
     initrd = EXTRACT / f"_boot_initrd.img-{KERNEL_VERSION}"
@@ -1181,14 +1232,21 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
         raise RuntimeError(f"whole-disk PTTYPE expected gpt, got {whole!r}")
     required = [
         "/usr/lib/linas/linasd", "/usr/lib/linas/linasd-priv", "/usr/lib/linas/linas-tls-init",
+        "/usr/lib/linas/linas-firstboot", "/usr/lib/linas/linas-slot-sync",
+        "/usr/lib/linas/linas-package-install",
         "/usr/lib/systemd/system/linasd.service", "/usr/lib/systemd/system/linasd-priv.service",
         "/usr/lib/systemd/system/linas-tls-init.service",
+        "/usr/lib/systemd/system/linas-firstboot.service",
+        "/usr/lib/systemd/system/linas-slot-sync.service",
+        "/etc/systemd/system/multi-user.target.wants/linas-firstboot.service",
+        "/etc/systemd/system/multi-user.target.wants/linas-slot-sync.service",
         "/etc/systemd/system/multi-user.target.wants/linasd.service",
         "/etc/systemd/system/multi-user.target.wants/linasd-priv.service",
         "/etc/systemd/system/multi-user.target.wants/linas-tls-init.service",
         "/etc/systemd/system/multi-user.target.wants/nginx.service",
         "/etc/systemd/system/multi-user.target.wants/chrony.service",
         "/etc/nginx/nginx.conf", "/etc/nginx/conf.d/linas.conf",
+        "/etc/nginx/conf.d/linas-apps.conf",
         "/etc/chrony/chrony.conf", "/etc/chrony/chrony.keys",
         "/usr/sbin/chronyd", "/usr/bin/chronyc", "/usr/sbin/nginx",
         "/etc/fstab",
@@ -1197,6 +1255,11 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
         "/usr/share/linas/web/index.html", "/usr/share/linas/web/app.js",
         "/usr/share/linas/web/style.css", "/usr/share/linas/web/desktop.js",
         "/usr/share/linas/web/desktop.css",
+        "/usr/share/linas/web/media-apps.js", "/usr/share/linas/web/music-app.js",
+        "/usr/share/linas/web/media-apps.css",
+        "/usr/share/linas/web/apps/cinema/index.html",
+        "/usr/share/linas/web/apps/photos/index.html",
+        "/usr/share/linas/web/apps/music/index.html",
         "/usr/sbin/smbd", "/usr/sbin/exportfs", "/usr/sbin/rpc.nfsd",
         "/usr/sbin/nft", "/usr/sbin/sshd", "/usr/sbin/avahi-daemon",
         "/usr/bin/setfacl", "/usr/bin/rsync", "/usr/bin/targetcli",
@@ -1245,6 +1308,211 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
     return report
 
 
+def _cpio_entry(name: str, data: bytes = b"", mode: int = 0o100644,
+                ino: int = 0, nlink: int = 1, rdevmajor: int = 0, rdevminor: int = 0,
+                mtime: int = 0) -> bytes:
+    raw = name.encode() + b"\x00"
+    header = (b"070701" + b"".join(f"{v:08x}".encode() for v in [
+        ino, mode, 0, 0, nlink, mtime, len(data), 0, 0, rdevmajor, rdevminor, len(raw), 0]))
+    out = bytearray(header)
+    out += raw
+    out += b"\x00" * ((-len(out)) % 4)
+    out += data
+    out += b"\x00" * ((-len(out)) % 4)
+    return bytes(out)
+
+
+def build_installer_initrd(dest: Path) -> tuple[Path, list[str]]:
+    """Build a tiny busybox initrd that mounts the ISO and switches to the live rootfs."""
+    modules_dep = subprocess.check_output(
+        ["debugfs", "-R", f"cat /lib/modules/{KERNEL_VERSION}/modules.dep",
+         str(CACHE / "debian-rootfs.ext4")], text=True, stderr=subprocess.DEVNULL)
+    dep_map: dict[str, list[str]] = {}
+    for line in modules_dep.splitlines():
+        if ":" not in line:
+            continue
+        mod, deps = line.split(":", 1)
+        dep_map[mod.strip()] = [d.strip() for d in deps.split() if d.strip()]
+    wanted = ["kernel/drivers/block/loop.ko.xz", "kernel/drivers/cdrom/cdrom.ko.xz",
+              "kernel/fs/isofs/isofs.ko.xz", "kernel/fs/overlayfs/overlay.ko.xz",
+              "kernel/drivers/scsi/sr_mod.ko.xz", "kernel/drivers/scsi/sd_mod.ko.xz",
+              "kernel/drivers/ata/libata.ko.xz", "kernel/drivers/ata/ata_piix.ko.xz",
+              "kernel/drivers/ata/ahci.ko.xz", "kernel/drivers/ata/libahci.ko.xz",
+              "kernel/drivers/scsi/virtio_scsi.ko.xz", "kernel/drivers/block/virtio_blk.ko.xz"]
+    ordered: list[str] = []
+    seen: set[str] = set()
+    def add(mod: str) -> None:
+        if mod in seen or mod not in dep_map:
+            return
+        seen.add(mod)
+        for dep in dep_map[mod]:
+            add(dep)
+        ordered.append(mod)
+    for mod in wanted:
+        add(mod)
+    mod_dir = BUILD / "installer-modules"
+    if mod_dir.exists():
+        shutil.rmtree(mod_dir)
+    mod_dir.mkdir(parents=True)
+    module_files: list[tuple[str, bytes]] = []
+    for mod in ordered:
+        cpath = f"/lib/modules/{KERNEL_VERSION}/{mod}"
+        dump = mod_dir / (Path(mod).name + ".xz")
+        subprocess.run(["debugfs", "-R", f"dump {cpath} {dump}",
+                        str(CACHE / "debian-rootfs.ext4")], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True)
+        if not dump.exists() or dump.stat().st_size == 0:
+            continue
+        try:
+            content = lzma.decompress(dump.read_bytes())
+        except lzma.LZMAError:
+            content = dump.read_bytes()
+        module_files.append((Path(mod).name[:-3], content))
+    insmod_lines = "\n".join(f"/bin/busybox insmod /modules/{name} 2>/dev/null || true"
+                             for name, _ in module_files)
+    init = f"""#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+{insmod_lines}
+i=0
+while [ ! -b /dev/sr0 ] && [ $i -lt 25 ]; do /bin/busybox sleep 1; i=$((i+1)); done
+if [ ! -b /dev/sr0 ]; then
+  /bin/busybox echo "LINAS installer: /dev/sr0 not found" > /dev/console
+  /bin/busybox sh
+fi
+/bin/busybox mkdir -p /cdrom /newroot /lower /overlay /overlay/upper /overlay/work
+/bin/busybox mount -t iso9660 -o ro /dev/sr0 /cdrom
+/bin/busybox losetup /dev/loop0 /cdrom/INSTALL/LIVE.IMG
+/bin/busybox mount -t ext4 -o ro /dev/loop0 /lower
+/bin/busybox mount -t tmpfs -o mode=0755,size=1024m tmpfs /overlay
+/bin/busybox mkdir -p /overlay/upper /overlay/work
+if ! /bin/busybox mount -t overlay overlay -o lowerdir=/lower,upperdir=/overlay/upper,workdir=/overlay/work /newroot; then
+  /bin/busybox echo "LINAS installer: overlay mount failed" > /dev/console
+  /bin/busybox mount -t ext4 -o ro /dev/loop0 /newroot
+fi
+/bin/busybox mkdir -p /newroot/dev /newroot/proc /newroot/sys
+/bin/busybox mount --move /dev /newroot/dev
+/bin/busybox mount --move /proc /newroot/proc
+/bin/busybox mount --move /sys /newroot/sys
+exec /bin/busybox switch_root /newroot /lib/systemd/systemd
+"""
+    entries: list[bytes] = []
+    ino = 1
+    for d in ["", "bin", "modules", "dev", "proc", "sys", "cdrom", "newroot", "lower", "overlay"]:
+        entries.append(_cpio_entry("." if d == "" else d, mode=0o040755, ino=ino, nlink=2, mtime=0))
+        ino += 1
+    for n in ["console", "null"]:
+        entries.append(_cpio_entry(f"dev/{n}", mode=0o020600, ino=ino, nlink=1,
+                                   rdevmajor=5 if n == "console" else 1,
+                                   rdevminor=1 if n == "console" else 3, mtime=0))
+        ino += 1
+    entries.append(_cpio_entry("bin/busybox", (PKG / "usr/bin/busybox").read_bytes(),
+                               mode=0o100755, ino=ino, mtime=0)); ino += 1
+    entries.append(_cpio_entry("init", init.encode(), mode=0o100755, ino=ino, mtime=0)); ino += 1
+    for name, content in module_files:
+        entries.append(_cpio_entry(f"modules/{name}", content, mode=0o100644, ino=ino, mtime=0)); ino += 1
+    entries.append(_cpio_entry("TRAILER!!!", mode=0, ino=0, nlink=1, mtime=0))
+    blob = gzip.compress(b"".join(entries), compresslevel=9, mtime=0)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(blob)
+    print(f"installer initrd: {dest.stat().st_size} bytes, {len(module_files)} modules", flush=True)
+    return dest, [name for name, _ in module_files]
+
+
+def build_installer_uki(layout: Layout, initrd: Path) -> Path:
+    efi = BUILD / "linas-installer.efi"
+    cmdline = "linas.installer=1 console=tty0 console=ttyS0,115200n8"
+    run(["python3", PKG / "usr/bin/ukify", "build",
+         "--stub", PKG / "usr/lib/systemd/boot/efi/linuxx64.efi.stub",
+         "--linux", EXTRACT / f"_boot_vmlinuz-{KERNEL_VERSION}", "--initrd", initrd,
+         "--cmdline", cmdline, "--os-release", f"@{EXTRACT / 'os-release'}",
+         "--uname", KERNEL_VERSION, "--output", efi])
+    verify_uki(efi)
+    return efi
+
+
+def build_live_rootfs(rootfs: Path) -> Path:
+    live = BUILD / "live-rootfs.ext4"
+    if live.exists():
+        live.unlink()
+    run(["cp", "--sparse=always", rootfs, live])
+    lines: list[str] = []
+    for d in ["/opt", "/opt/linas-installer", "/opt/linas-installer/repo"]:
+        lines.append(f"mkdir {d}")
+    for unit in ["linasd.service", "linas-cinema.service", "linas-photos.service", "linas-music.service", "linasd-priv.service", "linas-tls-init.service",
+                 "linas-firstboot.service", "linas-slot-sync.service", "linas-zfs-load.service",
+                 "linas-webdav.service", "linas-iscsi-load.service", "nginx.service",
+                 "chrony.service", "smbd.service", "nmbd.service", "nfs-server.service",
+                 "avahi-daemon.service", "ssh.service", "nftables.service"]:
+        lines.append(f"rm /etc/systemd/system/multi-user.target.wants/{unit}")
+    live_fstab = BUILD / "live-fstab"
+    live_fstab.write_text("# LINAS live installer root; target fstab is written by the installer.\n")
+    lines += ["rm /etc/fstab", f"write {live_fstab} /etc/fstab",
+              "sif /etc/fstab mode 0100644", "sif /etc/fstab uid 0", "sif /etc/fstab gid 0"]
+    def add_file(src: Path, dst: str, mode: int) -> None:
+        lines.extend([f"write {src} {dst}", f"sif {dst} mode 0{mode:o}", f"sif {dst} uid 0", f"sif {dst} gid 0"])
+    add_file(IMAGE_DIR / "installer/installer.py", "/opt/linas-installer/installer.py", 0o100755)
+    add_file(IMAGE_DIR / "installer/ui.html", "/opt/linas-installer/ui.html", 0o100644)
+    add_file(IMAGE_DIR / "installer/linas-installer.service",
+             "/usr/lib/systemd/system/linas-installer.service", 0o100644)
+    lines += ["symlink /etc/systemd/system/multi-user.target.wants/linas-installer.service /usr/lib/systemd/system/linas-installer.service"]
+    pkg_dir = OUT / "packages"
+    if not (pkg_dir / "index.json").is_file():
+        raise RuntimeError("signed runtime package repo missing; run image/build_runtime_packages.py first")
+    for item in pkg_dir.iterdir():
+        if item.is_file():
+            dst = f"/opt/linas-installer/repo/{item.name}"
+            add_file(item, dst, 0o100644)
+    cmds = BUILD / "debugfs-live.cmds"
+    cmds.write_text("\n".join(lines) + "\n")
+    proc = subprocess.run(["debugfs", "-w", "-f", str(cmds), str(live)], text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (BUILD / "debugfs-live.log").write_text(proc.stdout)
+    if proc.returncode != 0:
+        raise RuntimeError("live rootfs injection failed:\n" + proc.stdout[-2000:])
+    e2fsck_fix(live)
+    # 1.5 GiB is enough for the minimal rootfs and the signed K3s package payload.
+    target = 1536 * MIB
+    run(["resize2fs", str(live), "1536M"])
+    run(["truncate", "-s", "1536M", live])
+    e2fsck_fix(live)
+    print(f"live rootfs ready: {live.stat().st_size // MIB} MiB", flush=True)
+    return live
+
+
+def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Path) -> Path:
+    import sys
+    sys.path.insert(0, str(IMAGE_DIR))
+    from iso9660 import build_iso
+    initrd, modules = build_installer_initrd(BUILD / "installer-initrd.img.gz")
+    installer_uki = build_installer_uki(layout, initrd)
+    print("installer UKI bytes:", installer_uki.stat().st_size, "modules:", ",".join(modules), flush=True)
+    if installer_uki.stat().st_size > 0xFFFF * 512:
+        raise RuntimeError("installer UKI exceeds El Torito 16-bit sector count limit")
+    live = build_live_rootfs(rootfs)
+    layout_doc = {
+        "version": 1, "disk_guid": layout.disk_guid, "total_bytes": layout.total_bytes,
+        "parts": [{"name": p["name"], "role": p["role"], "start": p["start"],
+                   "end": p["end"], "unique": p["unique"], "type": p["type"]} for p in layout.parts],
+        "fs_uuids": fs_uuids, "min_bytes": 8 * GIB,
+    }
+    iso = OUT / "linas-0.1.0-amd64-installer.iso"
+    if iso.exists():
+        iso.unlink()
+    build_iso(iso, {
+        "/EFI/BOOT/BOOTX64.EFI": installer_uki,
+        "/INSTALL/LIVE.IMG": live,
+        "/INSTALL/ESP.FAT": esp_a,
+        "/INSTALL/LAYOUT.DAT": json.dumps(layout_doc, indent=2).encode(),
+    })
+    sha = sha256_file(iso)
+    (OUT / "linas-0.1.0-amd64-installer.iso.sha256").write_text(f"{sha}  {iso.name}\n")
+    print("INSTALLER ISO:", iso, iso.stat().st_size, "bytes")
+    print("INSTALLER ISO SHA256:", sha)
+    return iso
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", choices=["minimal", "full"], default="minimal",
@@ -1254,6 +1522,8 @@ def main() -> None:
     parser.add_argument("--size-gib", type=int, default=None)
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--no-compress", action="store_true")
+    parser.add_argument("--iso", action="store_true",
+                        help="also build the UEFI ISO installer image (live environment + disk selection UI)")
     args = parser.parse_args()
     profile = load_profile(args.profile)
     layout_mode = args.layout or ("factory" if args.profile == "full" else "compact")
@@ -1283,13 +1553,15 @@ def main() -> None:
                 for p in layout.parts) +
         "".join(f"fs_{k}={v}\n" for k, v in fs_uuids.items())
     )
-    efi = build_uki(layout)
-    verify_uki(efi)
+    efi_a = build_uki(layout, "a")
+    efi_b = build_uki(layout, "b")
+    verify_uki(efi_a)
+    verify_uki(efi_b)
     overlay, attrs, extra = stage_overlay(layout, fs_uuids, profile)
     rootfs = build_rootfs(layout, overlay, attrs, extra, fs_uuids["root_a"])
     data_fs = build_data_fs(layout, fs_uuids["data"])
     others = build_other_fs(layout, fs_uuids)
-    esp_tree = build_esp_tree(layout, efi)
+    esp_tree = build_esp_tree(layout, efi_a, efi_b)
     populate_fat(others["esp_a"], esp_tree)
     populate_fat(others["esp_b"], esp_tree)
 
@@ -1335,6 +1607,8 @@ def main() -> None:
         run(["cp", "--sparse=always", disk, raw_out])
         (OUT / (out_base.name + ".img.sha256")).write_text(f"{raw_sha}  {out_base.name}.img\n")
         print("IMAGE:", raw_out, raw_out.stat().st_size, "bytes")
+    if args.iso:
+        build_installer_iso(layout, fs_uuids, rootfs, others["esp_a"])
     print("DONE")
 
 

@@ -14,7 +14,7 @@ use sqlx::Row;
 use crate::{
     AppState,
     error::{ApiError, ApiResult},
-    nas_common::{NasJson, audit_action, bad_cmd_error, iso_now, new_id, priv_exec, priv_write_file, require_cap, row_str},
+    nas_common::{NasJson, audit_action, bad_cmd_error, get_setting, iso_now, new_id, priv_exec, priv_write_file, put_setting, require_cap, row_str},
     request_id::RequestId,
 };
 
@@ -113,7 +113,10 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
     priv_exec(&state, "cp", &[tmp_sig.into(), "/run/linas/update.sig".into()], None, trace).await?;
     let _ = tokio::fs::remove_file(tmp_sig).await;
     if let Err(e) = priv_exec(&state, "chmod", &["0600".into(), "/run/linas/update.sig".into()], None, trace).await { return Err(e); }
-    let verify = priv_exec(&state, "openssl", &["dgst".into(), "-sha256".into(), "-verify".into(), pubkey.into(), "-signature".into(), "/run/linas/update.sig".into(), "/run/linas/update.manifest".into()], None, trace).await?;
+    let verify_ed = priv_exec(&state, "openssl", &["pkeyutl".into(), "-verify".into(), "-pubin".into(), "-inkey".into(), pubkey.into(), "-rawin".into(), "-in".into(), "/run/linas/update.manifest".into(), "-sigfile".into(), "/run/linas/update.sig".into()], None, trace).await?;
+    let verify = if verify_ed.ok { verify_ed } else {
+        priv_exec(&state, "openssl", &["dgst".into(), "-sha256".into(), "-verify".into(), pubkey.into(), "-signature".into(), "/run/linas/update.sig".into(), "/run/linas/update.manifest".into()], None, trace).await?
+    };
     if !verify.ok { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-SIGNATURE", "更新签名校验失败", verify.stderr.trim().chars().take(200).collect::<String>())); }
     // 2) Verify payload SHA-256.
     let root_path2 = root_path.clone();
@@ -194,6 +197,7 @@ pub async fn rollback(State(state): State<AppState>, Extension(req): Extension<R
 }
 
 pub async fn tick(state: &AppState) {
+    auto_update_tick(state).await;
     let pending_path = "/system-data/update-pending.json";
     let Ok(raw) = std::fs::read_to_string(pending_path) else { return; };
     let Ok(mut pending) = serde_json::from_str::<Value>(&raw) else { return; };
@@ -215,6 +219,98 @@ pub async fn tick(state: &AppState) {
         pending["attempts"] = json!(attempts);
         let _ = tokio::fs::write(pending_path, pending.to_string()).await;
         if attempts >= 3 { let _ = rollback_from_background(state).await; }
+    }
+}
+
+fn version_tuple(v: &str) -> Vec<u64> {
+    v.trim_start_matches('v').split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).take(4).filter_map(|s| s.parse().ok()).collect()
+}
+
+fn version_newer(candidate: &str, current: &str) -> bool {
+    if candidate.trim().is_empty() { return false; }
+    let a = version_tuple(candidate); let b = version_tuple(current);
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0); let y = b.get(i).copied().unwrap_or(0);
+        if x != y { return x > y; }
+    }
+    false
+}
+
+fn default_auto_config() -> Value { json!({"enabled": false, "manifest_url": "", "interval_hours": 24, "channel": "stable"}) }
+
+async fn fetch_manifest(state: &AppState, config: &Value, trace: &str) -> ApiResult<Value> {
+    let url = config["manifest_url"].as_str().unwrap_or("").trim();
+    if url.is_empty() || !url.starts_with("https://") || url.len() > 1024 || url.contains(char::is_whitespace) { return Err(ApiError::field(trace, "manifest_url", "更新清单地址必须是 https:// URL")); }
+    let out = priv_exec(state, "curl", &["--fail".into(), "--silent".into(), "--show-error".into(), "--location".into(), "--max-time".into(), "15".into(), "--proto".into(), "=https".into(), "--".into(), url.into()], None, trace).await?;
+    if !out.ok { return Err(ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-UPDATE-MANIFEST", "读取更新清单失败", out.stderr.trim().chars().take(240).collect::<String>())); }
+    if out.stdout.len() > 256 * 1024 { return Err(ApiError::field(trace, "manifest_url", "更新清单超过 256KB 上限")); }
+    let manifest: Value = serde_json::from_str(&out.stdout).map_err(|_| ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-UPDATE-MANIFEST", "更新清单格式错误", "响应不是合法 JSON"))?;
+    let version = manifest["version"].as_str().unwrap_or("");
+    if version.is_empty() || version.len() > 64 || !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')) { return Err(ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-UPDATE-MANIFEST", "更新清单版本号不合法", "manifest.version 缺失或包含非法字符")); }
+    Ok(manifest)
+}
+
+pub async fn get_auto_update(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let config = get_setting(&state.pool, "security.auto_update").await.unwrap_or_else(default_auto_config);
+    let last_state = get_setting(&state.pool, "security.auto_update_state").await.unwrap_or(json!({}));
+    Ok(Json(json!({"config": config, "last_check": last_state, "current_version": current_version(), "signature_required": true})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoUpdateReq { pub enabled: bool, #[serde(default)] pub manifest_url: String, #[serde(default = "auto_interval")] pub interval_hours: i64, #[serde(default = "auto_channel")] pub channel: String }
+fn auto_interval() -> i64 { 24 }
+fn auto_channel() -> String { "stable".into() }
+
+pub async fn put_auto_update(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<AutoUpdateReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    if !(1..=168).contains(&body.interval_hours) { return Err(ApiError::field(trace, "interval_hours", "检查间隔允许 1–168 小时")); }
+    if !matches!(body.channel.as_str(), "stable" | "beta") { return Err(ApiError::field(trace, "channel", "channel 允许 stable、beta")); }
+    let url = body.manifest_url.trim();
+    if body.enabled && (!url.starts_with("https://") || url.len() > 1024 || url.contains(char::is_whitespace)) { return Err(ApiError::field(trace, "manifest_url", "启用自动更新检查必须配置 https:// 清单地址")); }
+    let value = json!({"enabled": body.enabled, "manifest_url": url, "interval_hours": body.interval_hours, "channel": body.channel});
+    put_setting(&state.pool, "security.auto_update", &value, &ctx.user.id).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "updates.auto.update", "update", Some("auto"), value.clone()).await;
+    Ok(Json(json!({"saved": true, "config": value})))
+}
+
+async fn check_and_store(state: &AppState, config: &Value, trace: &str) -> ApiResult<Value> {
+    let manifest = fetch_manifest(state, config, trace).await?;
+    let latest = manifest["version"].as_str().unwrap_or("").to_string();
+    let current = current_version();
+    let result = json!({"checked_at": iso_now(), "latest_version": latest, "update_available": version_newer(&latest, &current), "notes": manifest["notes"], "bundle_url": manifest["bundle_url"]});
+    put_setting(&state.pool, "security.auto_update_state", &result, "system").await.map_err(|_| internal(trace))?;
+    Ok(result)
+}
+
+pub async fn check_update(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    let mut config = get_setting(&state.pool, "security.auto_update").await.unwrap_or_else(default_auto_config);
+    if config["manifest_url"].as_str().unwrap_or("").is_empty() { return Err(ApiError::field(trace, "manifest_url", "尚未配置更新清单地址")); }
+    let result = check_and_store(&state, &config, trace).await?;
+    config["last_checked_at"] = result["checked_at"].clone();
+    let _ = put_setting(&state.pool, "security.auto_update", &config, &ctx.user.id).await;
+    audit_action(&state, &headers, &ctx, "updates.auto.check", "update", Some("auto"), result.clone()).await;
+    Ok(Json(result))
+}
+
+async fn auto_update_tick(state: &AppState) {
+    let config = get_setting(&state.pool, "security.auto_update").await.unwrap_or_else(default_auto_config);
+    if !config["enabled"].as_bool().unwrap_or(false) { return; }
+    let interval = config["interval_hours"].as_i64().unwrap_or(24).max(1);
+    let last = config["last_checked_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+    if last.is_some_and(|t| chrono::Utc::now().signed_duration_since(t).num_seconds() < interval * 3600) { return; }
+    let mut updated = config.clone();
+    match check_and_store(state, &config, "update-tick").await {
+        Ok(result) => {
+            updated["last_checked_at"] = result["checked_at"].clone();
+            let _ = put_setting(&state.pool, "security.auto_update", &updated, "system").await;
+            if result["update_available"].as_bool() == Some(true) {
+                crate::incidents::record_security_event(state, "system.update.available", "info", &format!("发现新系统版本 {}", result["latest_version"].as_str().unwrap_or("")), "update", result.clone()).await;
+            }
+        }
+        Err(e) => tracing::warn!(code = %e.code, "automatic update check failed"),
     }
 }
 

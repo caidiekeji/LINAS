@@ -209,7 +209,7 @@ fn truth() -> bool { true }
 fn fourteen() -> i64 { 14 }
 
 async fn dataset_zfs(state: &AppState, dataset_id: &str, trace: &str) -> ApiResult<(String, bool)> {
-    let row = sqlx::query("SELECT p.name || '/' || d.name AS zfs, d.encrypted FROM storage_datasets d JOIN storage_pools p ON p.id = d.pool_id WHERE d.id = ?")
+    let row = sqlx::query("SELECT p.name || '/' || d.name AS zfs, d.encrypted FROM storage_datasets d JOIN storage_pools p ON p.name = d.pool_id WHERE d.id = ?")
         .bind(dataset_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "源数据集"))?;
     Ok((row_str(&row, "zfs"), row.try_get::<i64,_>("encrypted").unwrap_or(0) != 0))
 }

@@ -1,0 +1,18 @@
+[Unit]
+Description=LINAS NAS live installer web UI
+After=local-fs.target network-online.target systemd-networkd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=LINAS_INSTALL_SOURCE=/run/linas-live/iso/INSTALL
+ExecStartPre=/bin/mkdir -p /run/linas-live/iso
+ExecStartPre=/bin/mount -t iso9660 -o ro /dev/sr0 /run/linas-live/iso
+ExecStart=/usr/bin/python3 /opt/linas-installer/installer.py --web 0.0.0.0:8080
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

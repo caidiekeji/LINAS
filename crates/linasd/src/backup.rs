@@ -115,14 +115,14 @@ async fn build_runtime(state: &AppState, target_row: &sqlx::sqlite::SqliteRow, t
 
 pub async fn list_targets(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
-    let rows = sqlx::query("SELECT id, name, kind, config_json, offsite, last_test_at, last_test_status, last_test_message, created_at, updated_at FROM backup_targets ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.into_iter().map(|r| { let kind = row_str(&r, "kind"); let config: Value = serde_json::from_str(&row_str(&r, "config_json")).unwrap_or(json!({})); json!({"id": row_str(&r, "id"), "name": row_str(&r, "name"), "kind": kind, "config": mask_config(&kind, &config), "offsite": r.try_get::<i64, _>("offsite").unwrap_or(0) != 0, "last_test_at": row_opt_str(&r, "last_test_at"), "last_test_status": row_opt_str(&r, "last_test_status"), "last_test_message": row_str(&r, "last_test_message"), "created_at": row_str(&r, "created_at"), "updated_at": row_str(&r, "updated_at")}) }).collect();
+    let rows = sqlx::query("SELECT id, name, kind, config_json, offsite, immutable, offline, last_test_at, last_test_status, last_test_message, created_at, updated_at FROM backup_targets ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| { let kind = row_str(&r, "kind"); let config: Value = serde_json::from_str(&row_str(&r, "config_json")).unwrap_or(json!({})); json!({"id": row_str(&r, "id"), "name": row_str(&r, "name"), "kind": kind, "config": mask_config(&kind, &config), "offsite": r.try_get::<i64, _>("offsite").unwrap_or(0) != 0, "immutable": r.try_get::<i64, _>("immutable").unwrap_or(0) != 0, "offline": r.try_get::<i64, _>("offline").unwrap_or(0) != 0, "last_test_at": row_opt_str(&r, "last_test_at"), "last_test_status": row_opt_str(&r, "last_test_status"), "last_test_message": row_str(&r, "last_test_message"), "created_at": row_str(&r, "created_at"), "updated_at": row_str(&r, "updated_at")}) }).collect();
     Ok(Json(json!({"items": items})))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TargetReq { pub name: String, pub kind: String, pub config: Value, pub password: String, #[serde(default)] pub offsite: bool }
+pub struct TargetReq { pub name: String, pub kind: String, pub config: Value, pub password: String, #[serde(default)] pub offsite: bool, #[serde(default)] pub immutable: bool, #[serde(default)] pub offline: bool }
 
 fn validate_target_body(body: &TargetReq, trace: &str) -> ApiResult<()> {
     if !valid_name(&body.name, 64) { return Err(ApiError::field(trace, "name", "备份目标名称不合法")); }
@@ -145,10 +145,12 @@ pub async fn create_target(State(state): State<AppState>, Extension(req): Extens
     if exists.is_some() { return Err(ApiError::conflict(trace, "备份目标名称已存在")); }
     let password_enc = state.master_key.seal(body.password.as_bytes()).map_err(|_| internal(trace))?;
     if matches!(body.kind.as_str(), "local" | "usb") { if let Some(path) = body.config["path"].as_str() { let _ = std::fs::create_dir_all(path); } }
+    if body.immutable && !matches!(body.kind.as_str(), "local" | "usb" | "s3") { return Err(ApiError::field(trace, "immutable", "只有本地/USB 或配置了对象锁的 S3 目标支持不可变副本")); }
+    if body.offline && !matches!(body.kind.as_str(), "local" | "usb") { return Err(ApiError::field(trace, "offline", "离线副本仅支持本地/USB 可插拔介质")); }
     let id = new_id(); let now = iso_now();
-    sqlx::query("INSERT INTO backup_targets (id, name, kind, config_json, password_enc, offsite, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(&id).bind(&body.name).bind(&body.kind).bind(body.config.to_string()).bind(&password_enc).bind(if body.offsite {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "backup.target.create", "backup_target", Some(&id), json!({"name": body.name, "kind": body.kind})).await;
+    sqlx::query("INSERT INTO backup_targets (id, name, kind, config_json, password_enc, offsite, immutable, offline, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&id).bind(&body.name).bind(&body.kind).bind(body.config.to_string()).bind(&password_enc).bind(if body.offsite {1} else {0}).bind(if body.immutable {1} else {0}).bind(if body.offline {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "backup.target.create", "backup_target", Some(&id), json!({"name": body.name, "kind": body.kind, "immutable": body.immutable, "offline": body.offline})).await;
     Ok((StatusCode::CREATED, Json(json!({"id": id, "name": body.name, "kind": body.kind, "config": mask_config(&body.kind, &body.config)}))))
 }
 
@@ -156,6 +158,8 @@ pub async fn delete_target(State(state): State<AppState>, Extension(req): Extens
     let trace = &req.0; require_cap(&ctx, trace, "backup.manage")?;
     let jobs: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM backup_jobs WHERE target_id = ?").bind(&id).fetch_one(&state.pool).await.unwrap_or(0);
     if jobs > 0 { return Err(ApiError::conflict(trace, "仍有备份任务引用该目标，请先删除任务")); }
+    let immutable: i64 = sqlx::query_scalar("SELECT immutable FROM backup_targets WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.ok().flatten().unwrap_or(0);
+    if immutable != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-BACKUP-IMMUTABLE", "不可变备份目标", "不可变副本配置不能直接删除；请先关闭不可变标记")); }
     let res = sqlx::query("DELETE FROM backup_targets WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
     if res.rows_affected() == 0 { return Err(nf(trace, "备份目标")); }
     audit_action(&state, &headers, &ctx, "backup.target.delete", "backup_target", Some(&id), json!({})).await;
@@ -241,17 +245,50 @@ async fn finish_run(state: &AppState, run_id: &str, job_id: &str, ok: bool, snap
     let _ = sqlx::query("UPDATE backup_jobs SET last_run_at = ?, last_status = ?, updated_at = ? WHERE id = ?").bind(&now).bind(if ok { "success" } else { "failed" }).bind(&now).bind(job_id).execute(&state.pool).await;
 }
 
+async fn dataset_321_ready(state: &AppState, current_job_id: &str, dataset_ids: &[String]) -> bool {
+    let jobs = sqlx::query("SELECT j.id, j.dataset_ids_json, j.last_status, t.id AS target_id, t.offsite, t.immutable, t.offline, t.last_test_status FROM backup_jobs j JOIN backup_targets t ON t.id = j.target_id").fetch_all(&state.pool).await.unwrap_or_default();
+    let mut targets = std::collections::HashSet::new();
+    let mut has_offsite_or_offline = false;
+    let mut has_immutable = false;
+    for j in jobs {
+        let jid = row_str(&j, "id");
+        let ok_status = row_opt_str(&j, "last_status").as_deref() == Some("success")
+            || jid == current_job_id;
+        if !ok_status { continue; }
+        let ids: Vec<String> = serde_json::from_str(&row_str(&j, "dataset_ids_json")).unwrap_or_default();
+        if !dataset_ids.iter().any(|d| ids.contains(d)) { continue; }
+        targets.insert(row_str(&j, "target_id"));
+        let offsite = j.try_get::<i64,_>("offsite").unwrap_or(0) != 0;
+        let offline = j.try_get::<i64,_>("offline").unwrap_or(0) != 0;
+        let immutable = j.try_get::<i64,_>("immutable").unwrap_or(0) != 0;
+        if offsite || offline { has_offsite_or_offline = true; }
+        if immutable || offline { has_immutable = true; }
+    }
+    targets.len() >= 2 && has_offsite_or_offline && has_immutable
+}
+
 pub async fn execute_backup_run(state: AppState, job_id: &str, run_id: &str) {
     let trace = "backup-worker";
     let job = match sqlx::query("SELECT target_id, dataset_ids_json, excludes_json, retention_keep_last FROM backup_jobs WHERE id = ?").bind(job_id).fetch_optional(&state.pool).await {
         Ok(Some(r)) => r, _ => { tracing::error!(job_id, "backup job not found"); return; }
     };
     let target_id = row_str(&job, "target_id");
-    let target = match sqlx::query("SELECT id, name, kind, config_json, password_enc FROM backup_targets WHERE id = ?").bind(&target_id).fetch_optional(&state.pool).await {
+    let target = match sqlx::query("SELECT id, name, kind, config_json, password_enc, immutable, offline FROM backup_targets WHERE id = ?").bind(&target_id).fetch_optional(&state.pool).await {
         Ok(Some(r)) => r, _ => { finish_run(&state, run_id, job_id, false, None, Some("备份目标不存在".into())).await; return; }
     };
+    let target_immutable = target.try_get::<i64, _>("immutable").unwrap_or(0) != 0;
+    let target_offline = target.try_get::<i64, _>("offline").unwrap_or(0) != 0;
     let mut rt = match build_runtime(&state, &target, trace).await { Ok(rt) => rt, Err(error) => { finish_run(&state, run_id, job_id, false, None, Some(error.detail)).await; return; } };
-    if let Some(dir) = &rt.local_dir { let _ = std::fs::create_dir_all(dir); }
+    if let Some(dir) = &rt.local_dir {
+        if target_offline && dir.exists() && std::fs::read_dir(dir).map(|mut d| d.next().is_none()).unwrap_or(false) {
+            finish_run(&state, run_id, job_id, false, None, Some("离线备份介质未挂载或目录为空，已跳过执行".into())).await; return;
+        }
+        let _ = std::fs::create_dir_all(dir);
+        // 不可变目标在每次写入前解除旧锁，写入结束后递归恢复 chattr +i；S3 依赖桶级 Object Lock。
+        if target_immutable && matches!(row_str(&target, "kind").as_str(), "local" | "usb") {
+            let _ = priv_exec(&state, "chattr", &["-R".into(), "-i".into(), dir.to_string_lossy().to_string()], None, trace).await;
+        }
+    }
     rt.env.push(("RESTIC_REPOSITORY".into(), rt.repository.clone()));
     let global_args: Vec<String> = if let Some(cmd) = rt.env.iter().find(|(k, _)| k == "LINAS_SFTP_COMMAND").map(|(_, v)| v.clone()) {
         vec!["-o".to_string(), format!("sftp.command={cmd}")]
@@ -261,7 +298,7 @@ pub async fn execute_backup_run(state: AppState, job_id: &str, run_id: &str) {
     if !init_ok && !init_err.contains("already initialized") && !init_err.contains("config already") { finish_run(&state, run_id, job_id, false, None, Some(format!("初始化仓库失败: {init_err}"))).await; return; }
     let dataset_ids: Vec<String> = serde_json::from_str(&row_str(&job, "dataset_ids_json")).unwrap_or_default();
     let mut paths = Vec::new();
-    for ds in dataset_ids {
+    for ds in &dataset_ids {
         let p: Option<String> = sqlx::query_scalar("SELECT mount_path FROM storage_datasets WHERE id = ?").bind(&ds).fetch_optional(&state.pool).await.unwrap_or(None);
         if let Some(p) = p { if std::path::Path::new(&p).is_dir() { paths.push(p); } }
     }
@@ -287,9 +324,23 @@ pub async fn execute_backup_run(state: AppState, job_id: &str, run_id: &str) {
     let bytes_processed = summary.as_ref().and_then(|v| v["total_bytes_processed"].as_i64().or_else(|| v["data_added"].as_i64())).unwrap_or(0);
     let _ = sqlx::query("UPDATE backup_runs SET files_scanned = ?, bytes_processed = ? WHERE id = ?").bind(files_scanned).bind(bytes_processed).bind(run_id).execute(&state.pool).await;
     let keep = job.try_get::<i64, _>("retention_keep_last").unwrap_or(7).max(1);
-    let mut forget_args = global_args;
-    forget_args.extend(["forget".to_string(), "--keep-last".into(), keep.to_string(), "--prune".into()]);
-    let _ = restic_exec(&rt.env, &forget_args, Some(&format!("{}\n", rt.password)), 2 * 3600).await;
+    // 3-2-1 强制执行：只有在数据集已拥有至少 2 个不同目标且包含异地/离线/不可变副本时才允许清理旧恢复点。
+    let coverage_ok = dataset_321_ready(&state, &job_id, &dataset_ids).await;
+    if coverage_ok {
+        let mut forget_args = global_args.clone();
+        forget_args.extend(["forget".to_string(), "--keep-last".into(), keep.to_string(), "--prune".into()]);
+        let _ = restic_exec(&rt.env, &forget_args, Some(&format!("{}\n", rt.password)), 2 * 3600).await;
+    } else {
+        crate::incidents::record_security_event(&state, "backup.retention.skipped", "warning", "备份保留策略因未满足 3-2-1 已跳过快照清理", job_id, json!({"job_id": job_id, "reason": "尚未满足 3-2-1 副本要求，已保留全部历史恢复点"})).await;
+    }
+    if target_immutable && matches!(row_str(&target, "kind").as_str(), "local" | "usb") {
+        if let Some(dir) = &rt.local_dir {
+            match priv_exec(&state, "chattr", &["-R".into(), "+i".into(), dir.to_string_lossy().to_string()], None, trace).await {
+                Ok(_) => {}
+                Err(e) => { finish_run(&state, run_id, job_id, false, snapshot, Some(format!("备份成功但不可变标记失败: {}", e.detail))).await; return; }
+            }
+        }
+    }
     finish_run(&state, run_id, job_id, true, snapshot, None).await;
 }
 
@@ -316,7 +367,7 @@ pub async fn restore_job(State(state): State<AppState>, Extension(req): Extensio
     let mut args = if let Some(cmd) = rt.env.iter().find(|(k, _)| k == "LINAS_SFTP_COMMAND").map(|(_, v)| v.clone()) {
         vec!["-o".to_string(), format!("sftp.command={cmd}")]
     } else { vec![] };
-    args.extend(["restore".to_string(), body.snapshot.clone(), "--target".into(), target_dir.to_string_lossy().to_string()]);
+    args.extend(["restore".to_string(), "--no-lock".into(), body.snapshot.clone(), "--target".into(), target_dir.to_string_lossy().to_string()]);
     for pattern in &body.include { args.extend(["--include".into(), pattern.clone()]); }
     let (ok, stdout, stderr) = restic_exec(&rt.env, &args, Some(&format!("{}\n", rt.password)), 6 * 3600).await.map_err(|e| ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-DEP-003", "备份工具不可用", e).retryable())?;
     if !ok { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BACKUP-002", "恢复失败", stderr.trim().chars().take(400).collect::<String>())); }
@@ -439,7 +490,7 @@ async fn execute_vm_restore(state: AppState, vm_id: &str, backup_id: &str, targe
     let mut rt = match build_runtime(&state, &target, trace).await { Ok(rt) => rt, Err(e) => { note(format!("恢复失败：{}", e.detail)).await; return; } };
     rt.env.push(("RESTIC_REPOSITORY".into(), rt.repository.clone()));
     let mut args = if let Some(cmd) = rt.env.iter().find(|(k, _)| k == "LINAS_SFTP_COMMAND").map(|(_, v)| v.clone()) { vec!["-o".to_string(), format!("sftp.command={cmd}")] } else { vec![] };
-    args.extend(["restore".into(), backup, "--target".into(), tmp.clone()]);
+    args.extend(["restore".into(), "--no-lock".into(), backup, "--target".into(), tmp.clone()]);
     let result = restic_exec(&rt.env, &args, Some(&format!("{}\n", rt.password)), 12 * 3600).await;
     if !matches!(&result, Ok((true, _, _))) {
         let msg = match result { Ok((_, _, e)) => format!("恢复失败：{}", e.trim().chars().take(300).collect::<String>()), Err(e) => format!("恢复失败：{e}") };
@@ -663,15 +714,20 @@ pub async fn cancel_run(State(state): State<AppState>, Extension(req): Extension
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TargetPatchReq { #[serde(default)] pub offsite: Option<bool> }
+pub struct TargetPatchReq { #[serde(default)] pub offsite: Option<bool>, #[serde(default)] pub immutable: Option<bool>, #[serde(default)] pub offline: Option<bool> }
 
 pub async fn update_target(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<TargetPatchReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "backup.manage")?;
-    let row = sqlx::query("SELECT offsite FROM backup_targets WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份目标"))?;
+    let row = sqlx::query("SELECT offsite, immutable, offline, kind FROM backup_targets WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份目标"))?;
     let offsite = body.offsite.unwrap_or(row.try_get::<i64, _>("offsite").unwrap_or(0) != 0);
-    sqlx::query("UPDATE backup_targets SET offsite = ?, updated_at = ? WHERE id = ?").bind(if offsite {1} else {0}).bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "backup.target.update", "backup_target", Some(&id), json!({"offsite": offsite})).await;
-    Ok(Json(json!({"id": id, "offsite": offsite})))
+    let immutable = body.immutable.unwrap_or(row.try_get::<i64, _>("immutable").unwrap_or(0) != 0);
+    let offline = body.offline.unwrap_or(row.try_get::<i64, _>("offline").unwrap_or(0) != 0);
+    let kind = row_str(&row, "kind");
+    if immutable && !matches!(kind.as_str(), "local" | "usb" | "s3") { return Err(ApiError::field(trace, "immutable", "只有本地/USB 或对象锁 S3 目标支持不可变副本")); }
+    if offline && !matches!(kind.as_str(), "local" | "usb") { return Err(ApiError::field(trace, "offline", "离线副本仅支持本地/USB 介质")); }
+    sqlx::query("UPDATE backup_targets SET offsite = ?, immutable = ?, offline = ?, updated_at = ? WHERE id = ?").bind(if offsite {1} else {0}).bind(if immutable {1} else {0}).bind(if offline {1} else {0}).bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "backup.target.update", "backup_target", Some(&id), json!({"offsite": offsite, "immutable": immutable, "offline": offline})).await;
+    Ok(Json(json!({"id": id, "offsite": offsite, "immutable": immutable, "offline": offline})))
 }
 
 pub async fn test_target(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
@@ -851,7 +907,7 @@ async fn execute_restore_job(state: AppState, restore_id: &str) {
     let mut rt = match build_runtime(&state, &target, trace).await { Ok(rt) => rt, Err(e) => { note_fail(format!("备份目标不可用：{}", e.detail)).await; return; } };
     rt.env.push(("RESTIC_REPOSITORY".into(), rt.repository.clone()));
     let mut args = global_repo_args(&rt);
-    args.extend(["restore".into(), snapshot.clone(), "--target".into(), tmp.to_string_lossy().to_string()]);
+    args.extend(["restore".into(), "--no-lock".into(), snapshot.clone(), "--target".into(), tmp.to_string_lossy().to_string()]);
     let mount_clean = mount.trim_end_matches('/').to_string();
     let patterns: Vec<String> = if include.is_empty() { vec![mount_clean.clone()] } else { include.iter().map(|p| format!("{mount_clean}/{}", p.trim_matches('/'))).collect() };
     for pat in &patterns { args.extend(["--include".into(), pat.clone()]); }

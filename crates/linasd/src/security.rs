@@ -55,7 +55,18 @@ pub async fn create_token(State(state): State<AppState>, Extension(req): Extensi
     let allowed: Vec<&str> = ctx.capabilities.clone();
     let scopes: Vec<String> = if body.scopes.is_empty() { allowed.iter().map(|s| s.to_string()).collect() } else { body.scopes.clone() };
     for s in &scopes { if !allowed.contains(&s.as_str()) { return Err(ApiError::field(trace, "scopes", format!("作用域 {s} 超出当前账户权限"))); } }
-    if let Some(exp) = &body.expires_at { if DateTime::parse_from_rfc3339(exp).is_err() || DateTime::parse_from_rfc3339(exp).unwrap().with_timezone(&Utc) <= Utc::now() { return Err(ApiError::field(trace, "expires_at", "expires_at 必须是未来的 RFC3339 时间")); } }
+    // 认证策略中的 API 令牌开关、最大有效期与永不过期开关必须真实生效。
+    let policy = crate::policy::load(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "load auth policy failed"); internal(trace) })?;
+    if !policy.api_token_enabled { return Err(ApiError::new(trace, StatusCode::FORBIDDEN, "LINAS-TOKEN-DISABLED", "API 令牌已禁用", "管理员已在认证策略中关闭 API 令牌")); }
+    match &body.expires_at {
+        None => if !policy.api_token_allow_never_expire { return Err(ApiError::field(trace, "expires_at", "当前安全策略要求 API 令牌设置过期时间")); },
+        Some(exp) => {
+            let at = DateTime::parse_from_rfc3339(exp).map_err(|_| ApiError::field(trace, "expires_at", "expires_at 必须是 RFC3339 时间"))?.with_timezone(&Utc);
+            if at <= Utc::now() { return Err(ApiError::field(trace, "expires_at", "expires_at 必须是未来时间")); }
+            let max_days = policy.api_token_max_validity_days.max(1);
+            if at > Utc::now() + ChronoDuration::days(max_days) { return Err(ApiError::field(trace, "expires_at", format!("令牌有效期不能超过 {max_days} 天"))); }
+        }
+    }
     let raw = format!("linas_pat_{}", random_token(32));
     let hash = sha256(raw.as_bytes());
     let id = new_id(); let now = iso_now();
@@ -102,7 +113,7 @@ pub async fn ssh_configure(State(state): State<AppState>, Extension(req): Extens
     let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
     if body.port == 0 { return Err(ApiError::field(trace, "port", "端口必须为 1–65535")); }
     let (http_port, https_port) = crate::network::management_ports();
-    if body.port == 8443 || body.port == http_port || body.port == https_port { return Err(ApiError::field(trace, "port", "端口与系统服务冲突")); }
+    if body.port == 8443 || body.port == http_port || body.port == https_port || crate::network::MEDIA_APP_PORTS.contains(&body.port) { return Err(ApiError::field(trace, "port", "端口与系统服务冲突")); }
     let previous = std::fs::read_to_string("/etc/ssh/sshd_config.d/linas.conf").ok();
     let content = format!("# Managed by LINAS. Do not edit.\nPort {}\nPermitRootLogin no\nPubkeyAuthentication yes\nPasswordAuthentication {}\nKbdInteractiveAuthentication no\nUsePAM yes\nX11Forwarding no\nMaxAuthTries 5\n", body.port, if body.password_authentication { "yes" } else { "no" });
     priv_write_file(&state, "/etc/ssh/sshd_config.d/linas.conf", &content, 0o644, trace).await?;
@@ -139,17 +150,53 @@ pub async fn list_audit(State(state): State<AppState>, Extension(req): Extension
 
 pub async fn verify_audit(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
-    let rows = sqlx::query("SELECT id, ts, actor_type, COALESCE(actor_id, '') AS actor_id, COALESCE(source_ip, '') AS source_ip, COALESCE(user_agent, '') AS user_agent, action, resource_type, COALESCE(resource_id, '') AS resource_id, outcome, COALESCE(reason, '') AS reason, metadata, prev_hash, hash FROM audit_events ORDER BY rowid ASC")
+    let key: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'security.audit_hmac_key'").fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+    let hmac_key = key.and_then(|raw| serde_json::from_str::<String>(&raw).ok()).unwrap_or_default();
+    let rows = sqlx::query("SELECT id, ts, actor_type, COALESCE(actor_id, '') AS actor_id, COALESCE(source_ip, '') AS source_ip, COALESCE(user_agent, '') AS user_agent, action, resource_type, COALESCE(resource_id, '') AS resource_id, outcome, COALESCE(reason, '') AS reason, metadata, prev_hash, hash, hmac FROM audit_events ORDER BY rowid ASC")
         .fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let mut prev = "0".repeat(64); let mut checked = 0usize; let mut first_bad: Option<String> = None;
+    let chain_floor: Option<String> = sqlx::query_scalar::<_, String>("SELECT value FROM system_settings WHERE key = 'security.audit_chain_floor'").fetch_optional(&state.pool).await.ok().flatten().and_then(|raw| serde_json::from_str::<String>(&raw).ok()).filter(|v| !v.is_empty());
+    let mut prev = chain_floor.unwrap_or_else(|| "0".repeat(64)); let mut checked = 0usize; let mut first_bad: Option<String> = None; let mut bad_kind = "none".to_string();
     for r in &rows {
         let id = row_str(r, "id"); let ts = row_str(r, "ts"); let metadata = row_str(r, "metadata");
         let canonical = [prev.clone(), id.clone(), ts.clone(), row_str(r, "actor_type"), row_str(r, "actor_id"), row_str(r, "source_ip"), row_str(r, "user_agent"), row_str(r, "action"), row_str(r, "resource_type"), row_str(r, "resource_id"), row_str(r, "outcome"), row_str(r, "reason"), metadata.clone()].join("\u{1f}");
         let computed = format!("{:x}", Sha256::digest(canonical.as_bytes()));
-        if row_str(r, "prev_hash") != prev || row_str(r, "hash") != computed { first_bad = Some(id); break; }
+        if row_str(r, "prev_hash") != prev || row_str(r, "hash") != computed { first_bad = Some(id); bad_kind = "chain".into(); break; }
+        let stored_hmac = row_str(r, "hmac");
+        // 迁移前的历史事件 hmac 为空，仅做哈希链校验；迁移后事件必须带 HMAC 且密钥存在。
+        if !stored_hmac.is_empty() {
+            if hmac_key.is_empty() { first_bad = Some(id); bad_kind = "missing_key".into(); break; }
+            let mut mac = HmacSha256::new_from_slice(hmac_key.as_bytes()).map_err(|_| internal(trace))?;
+            mac.update(computed.as_bytes());
+            let expect = format!("{:x}", mac.finalize().into_bytes());
+            if stored_hmac != expect { first_bad = Some(id); bad_kind = "hmac".into(); break; }
+        }
         prev = row_str(r, "hash"); checked += 1;
     }
-    Ok(Json(json!({"valid": first_bad.is_none(), "checked": checked, "total": rows.len(), "first_bad_id": first_bad, "head_hash": prev})))
+    let anchor = sqlx::query("SELECT head_hash, row_count, ts, anchor_path FROM audit_anchors ORDER BY rowid DESC LIMIT 1").fetch_optional(&state.pool).await.ok().flatten();
+    let anchor_matches = anchor.as_ref().map(|a| {
+        let n: i64 = a.try_get("row_count").unwrap_or(0);
+        if n as usize > rows.len() { return false; }
+        if n as usize == rows.len() { return row_str(a, "head_hash") == prev; }
+        // 锚点记录的是历史链头；只要当前链更长则视为后续追加，保留历史前缀不可回滚检查由锚点文件另行审计。
+        true
+    });
+    if first_bad.is_none() && anchor_matches == Some(false) {
+        first_bad = anchor.as_ref().map(|a| row_str(a, "head_hash")).filter(|v| !v.is_empty());
+        bad_kind = "anchor".into();
+    }
+    Ok(Json(json!({"valid": first_bad.is_none(), "checked": checked, "total": rows.len(), "first_bad_id": first_bad, "first_bad_kind": bad_kind, "head_hash": prev, "hmac_enabled": !hmac_key.is_empty(), "anchor": anchor.as_ref().map(|a| json!({"head_hash": row_str(a, "head_hash"), "row_count": a.try_get::<i64,_>("row_count").unwrap_or(0), "ts": row_str(a,"ts"), "path": row_str(a,"anchor_path"), "matches": anchor_matches.unwrap_or(false)}))})))
+}
+
+fn parse_cert_not_after(raw: &str) -> Option<DateTime<Utc>> {
+    let raw = raw.trim();
+    if let Ok(v) = DateTime::parse_from_rfc3339(raw) { return Some(v.with_timezone(&Utc)); }
+    // OpenSSL `-enddate` 输出形如 `Dec 23 12:00:00 2026 GMT`，日期为个位数时存在额外空格，先归一化。
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() >= 4 {
+        let normalized = format!("{} {:0>2} {} {}", parts[0], parts[1], parts[2], parts[3]);
+        if let Ok(v) = chrono::NaiveDateTime::parse_from_str(&normalized, "%b %d %H:%M:%S %Y") { return Some(v.and_utc()); }
+    }
+    None
 }
 
 // ---------- Security overview ----------
@@ -166,7 +213,7 @@ pub async fn security_overview(State(state): State<AppState>, Extension(req): Ex
     let nft_active = priv_exec(&state, "systemctl", &["is-active".into(), "nftables.service".into()], None, trace).await.ok().map(|o| o.stdout.trim() == "active").unwrap_or(false);
     let cert = priv_exec(&state, "openssl", &["x509".into(), "-in".into(), "/etc/nginx/tls/linas.crt".into(), "-noout".into(), "-enddate".into(), "-subject".into()], None, trace).await.ok().filter(|o| o.ok);
     let cert_end = cert.as_ref().and_then(|o| o.stdout.lines().find_map(|l| l.strip_prefix("notAfter=").map(str::to_string)));
-    let cert_days = cert_end.as_deref().and_then(|v| DateTime::parse_from_rfc3339(v).ok()).map(|d| (d.with_timezone(&Utc) - Utc::now()).num_days());
+    let cert_days = cert_end.as_deref().and_then(parse_cert_not_after).map(|d| (d - Utc::now()).num_days());
     let mut checks = Vec::new();
     checks.push(json!({"id": "ssh", "title": "SSH 服务配置", "status": if ssh["enabled"].as_bool() == Some(true) && ssh["password_authentication"].as_bool() == Some(false) { "pass" } else if ssh["enabled"].as_bool() == Some(true) { "warn" } else { "info" }, "detail": if ssh["enabled"].as_bool() == Some(true) { format!("SSH 运行在端口 {}", ssh["port"]) } else { "SSH 未启用".to_string() }}));
     checks.push(json!({"id": "firewall", "title": "防火墙", "status": if nft_active { "pass" } else { "warn" }, "detail": if nft_active { "nftables 已启用" } else if firewall_on { "已生成规则但服务未运行" } else { "尚未应用防火墙规则" }}));
@@ -369,6 +416,21 @@ pub async fn scheduler_tick(state: &AppState) {
     }
 }
 
+pub async fn audit_anchor_tick(state: &AppState) {
+    let head: Option<(String, i64)> = sqlx::query_as("SELECT hash, (SELECT COUNT(1) FROM audit_events) FROM audit_events ORDER BY rowid DESC LIMIT 1").fetch_optional(&state.pool).await.ok().flatten();
+    let Some((head_hash, count)) = head else { return; };
+    let last: Option<(String, i64)> = sqlx::query_as("SELECT head_hash, row_count FROM audit_anchors ORDER BY rowid DESC LIMIT 1").fetch_optional(&state.pool).await.ok().flatten();
+    if last.as_ref().is_some_and(|(h, n)| h == &head_hash && *n == count) { return; }
+    let now = iso_now();
+    let path = state.config.data_dir.join("audit-head.anchor");
+    let body = format!("{{\"head_hash\":\"{head_hash}\",\"row_count\":{count},\"ts\":\"{now}\"}}\n");
+    let written = std::fs::create_dir_all(state.config.data_dir.as_path()).and_then(|_| std::fs::write(&path, body)).is_ok();
+    let id = new_id();
+    let _ = sqlx::query("INSERT INTO audit_anchors (id, ts, row_count, head_hash, anchor_path, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(&id).bind(&now).bind(count).bind(&head_hash).bind(if written { path.to_string_lossy().to_string() } else { String::new() }).bind(&now)
+        .execute(&state.pool).await;
+}
+
 pub async fn spawn_background(state: AppState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -385,8 +447,19 @@ pub async fn spawn_background(state: AppState) {
             crate::replication::replication_tick(&state).await;
             crate::directory::directory_tick(&state).await;
             crate::network::network_trial_tick(&state).await;
+            crate::network_ext::network_change_tick(&state).await;
     crate::incidents::incident_tick(&state).await;
             crate::advanced::ups_tick(&state).await;
+            crate::smart::smart_tick(&state).await;
+            audit_anchor_tick(&state).await;
+            crate::security_ext::audit_retention_tick(&state).await;
+            crate::config_backup::verify_plans_tick(&state).await;
+            crate::p5::shell_tasks_tick(&state).await;
+            crate::p5::fans_policy_tick(&state).await;
+            crate::p5::install_schedules_tick(&state).await;
+            crate::p5::metrics_retention_tick(&state).await;
+            crate::p5::offline_sync_tick(&state).await;
+            crate::fshealth::tick(&state).await;
             crate::client_sync::cloud_tick(&state).await;
             crate::client_sync::cleanup_pairings(&state).await;
             crate::sso::cleanup_expired(&state).await;
@@ -602,4 +675,16 @@ pub async fn power_action(State(state): State<AppState>, Extension(req): Extensi
     let out = priv_exec(&state, "systemctl", &[body.action.clone(), "--no-block".into()], None, trace).await?;
     if !out.ok { return Err(bad_cmd_error(trace, "执行电源操作", &out)); }
     Ok(Json(json!({"scheduled": true, "action": body.action})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cert_not_after;
+    #[test]
+    fn parses_openssl_and_rfc3339_certificate_dates() {
+        assert_eq!(parse_cert_not_after("Dec 23 12:34:56 2026 GMT").unwrap().to_rfc3339(), "2026-12-23T12:34:56+00:00");
+        assert_eq!(parse_cert_not_after("Jan  5 00:00:00 2027 GMT").unwrap().to_rfc3339(), "2027-01-05T00:00:00+00:00");
+        assert_eq!(parse_cert_not_after("2026-12-23T12:34:56Z").unwrap().to_rfc3339(), "2026-12-23T12:34:56+00:00");
+        assert!(parse_cert_not_after("not-a-date").is_none());
+    }
 }

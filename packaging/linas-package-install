@@ -1,0 +1,217 @@
+#!/usr/bin/python3
+"""安装/卸载经过签名的 LINAS 运行时组件包（由 linasd 验签后调用）。
+
+包归档结构：
+  package.json
+  rootfs/...           # 组件文件保留在数据池，不覆盖系统根
+package.json 中的 links / units 指向 rootfs 内文件，安装器只创建白名单路径下的链接与 systemd 单元。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+VER_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+ALLOWED_LINK_PREFIXES = ("/usr/local/bin/", "/usr/local/lib/", "/usr/lib/linas/")
+ROOT_PREFIX = Path(os.environ.get("LINAS_PKG_ROOT_PREFIX", ""))
+
+
+def fail(msg: str) -> None:
+    print(msg, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def real_target(path_str: str) -> Path:
+    if not path_str.startswith(ALLOWED_LINK_PREFIXES):
+        fail(f"组件链接目标不在允许路径内: {path_str}")
+    p = Path(path_str)
+    if ".." in p.parts:
+        fail("组件链接路径非法")
+    return ROOT_PREFIX / p.relative_to("/")
+
+
+def safe_base(path_str: str) -> Path:
+    base = Path(path_str)
+    if ROOT_PREFIX == Path("") and not (path_str.startswith("/system-data/") or path_str.startswith("/mnt/")):
+        fail("组件安装目录必须位于 /system-data 或 /mnt 下")
+    if ".." in base.parts:
+        fail("组件安装目录路径非法")
+    return base
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fd:
+        for chunk in iter(lambda: fd.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, text=True, capture_output=True, check=check)
+
+
+def systemctl(args: list[str]) -> None:
+    if ROOT_PREFIX != Path(""):
+        return
+    run(["systemctl", *args], check=False)
+
+
+def install(package_id: str, version: str, archive_arg: str, expected_sha: str, base_arg: str) -> None:
+    if not ID_RE.match(package_id) or not VER_RE.match(version):
+        fail("组件 ID 或版本号非法")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha):
+        fail("组件 SHA-256 非法")
+    base = safe_base(base_arg)
+    archive = Path(archive_arg).resolve()
+    if not archive.is_file():
+        fail(f"组件归档不存在: {archive}")
+    if ".." in archive.parts:
+        fail("组件归档路径非法")
+    actual_sha = sha256(archive)
+    if actual_sha.lower() != expected_sha.lower():
+        fail("组件包 SHA-256 校验失败")
+    cache = base / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    cached_archive = cache / archive.name
+    if archive.resolve() != cached_archive.resolve():
+        tmp = cached_archive.with_suffix(cached_archive.suffix + ".part")
+        shutil.copyfile(archive, tmp)
+        os.replace(tmp, cached_archive)
+    dest_root = base / package_id / version
+    staging = Path(tempfile.mkdtemp(prefix=f".stage-{package_id}-", dir=str(base)))
+    try:
+        with tarfile.open(cached_archive, "r:*") as tf:
+            for member in tf.getmembers():
+                p = Path(member.name)
+                if member.name.startswith("/") or ".." in p.parts or member.isdev():
+                    fail(f"归档包含不安全路径: {member.name}")
+                if not (member.name == "package.json" or member.name.rstrip("/") == "rootfs" or member.name.startswith("rootfs/")):
+                    fail(f"归档包含未允许路径: {member.name}")
+            tf.extractall(staging, filter="data")
+        manifest_path = staging / "package.json"
+        if not manifest_path.is_file():
+            fail("组件包缺少 package.json")
+        manifest = json.loads(manifest_path.read_text())
+        if manifest.get("id") != package_id or manifest.get("version") != version:
+            fail("组件包 manifest 与索引不一致")
+        if (base / package_id).exists():
+            old_receipt = base / "installed" / f"{package_id}.json"
+            if old_receipt.exists():
+                uninstall(package_id, base_arg)
+            shutil.rmtree(base / package_id)
+        (base / package_id).mkdir(parents=True, exist_ok=True)
+        os.replace(staging, dest_root)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    links = manifest.get("links") or []
+    units = manifest.get("units") or []
+    created_links: list[dict] = []
+    created_units: list[dict] = []
+    for link in links:
+        src = dest_root / str(link.get("from", ""))
+        if not src.is_file() or not str(link.get("from", "")).startswith("rootfs/"):
+            fail(f"组件链接源不存在: {link}")
+        target = real_target(str(link.get("to", "")))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            if target.is_symlink():
+                target.unlink()
+            else:
+                fail(f"目标路径已存在且不是链接，拒绝覆盖: {link.get('to')}")
+        target.symlink_to(src)
+        created_links.append({"to": str(link.get("to")), "from": str(src)})
+    for unit in units:
+        src = dest_root / str(unit.get("source", ""))
+        name = str(unit.get("name", ""))
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.(service|socket|timer)", name):
+            fail(f"systemd 单元名非法: {name}")
+        if not src.is_file() or not str(unit.get("source", "")).startswith("rootfs/"):
+            fail(f"systemd 单元源不存在: {unit}")
+        target = ROOT_PREFIX / "etc/systemd/system" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, target)
+        os.chmod(target, 0o644)
+        created_units.append({"name": name, "source": str(src), "enabled": bool(unit.get("enable", False))})
+        if unit.get("enable"):
+            wants = ROOT_PREFIX / "etc/systemd/system/multi-user.target.wants" / name
+            wants.parent.mkdir(parents=True, exist_ok=True)
+            if wants.exists() or wants.is_symlink():
+                wants.unlink()
+            wants.symlink_to(f"/etc/systemd/system/{name}")
+    if ROOT_PREFIX == Path(""):
+        run(["systemctl", "daemon-reload"], check=False)
+        for unit in units:
+            name = unit.get("name", "")
+            if unit.get("enable"):
+                systemctl(["enable", name])
+            if unit.get("start"):
+                out = systemctl(["restart", name])
+                if out.returncode != 0:
+                    fail(f"启动 {name} 失败: {out.stderr.strip()[:300]}")
+    receipt = {
+        "id": package_id, "version": version, "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "install_path": str(dest_root), "links": created_links, "units": created_units,
+        "service": manifest.get("service"), "archive_sha256": actual_sha,
+    }
+    installed_dir = base / "installed"
+    installed_dir.mkdir(parents=True, exist_ok=True)
+    (installed_dir / f"{package_id}.json").write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
+    print(json.dumps({"installed": True, "id": package_id, "version": version, "install_path": str(dest_root)}))
+
+
+def uninstall(package_id: str, base_arg: str) -> None:
+    if not ID_RE.match(package_id):
+        fail("组件 ID 非法")
+    base = safe_base(base_arg)
+    receipt_path = base / "installed" / f"{package_id}.json"
+    if not receipt_path.is_file():
+        fail(f"组件 {package_id} 尚未安装")
+    receipt = json.loads(receipt_path.read_text())
+    for unit in receipt.get("units") or []:
+        name = unit.get("name", "")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.(service|socket|timer)", name):
+            continue
+        if ROOT_PREFIX == Path(""):
+            systemctl(["disable", "--now", name])
+        wants = ROOT_PREFIX / "etc/systemd/system/multi-user.target.wants" / name
+        if wants.exists() or wants.is_symlink():
+            wants.unlink()
+        target = ROOT_PREFIX / "etc/systemd/system" / name
+        if target.exists():
+            target.unlink()
+    for link in receipt.get("links") or []:
+        p = Path(link.get("to", ""))
+        if str(p).startswith(ALLOWED_LINK_PREFIXES):
+            target = ROOT_PREFIX / p.relative_to("/")
+            if target.is_symlink() and str(target.resolve()).startswith(str(base / package_id)):
+                target.unlink()
+    if ROOT_PREFIX == Path(""):
+        run(["systemctl", "daemon-reload"], check=False)
+    shutil.rmtree(base / package_id, ignore_errors=True)
+    receipt_path.unlink(missing_ok=True)
+    print(json.dumps({"uninstalled": True, "id": package_id}))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        fail("usage: linas-package-install install|uninstall ...")
+    mode = sys.argv[1]
+    if mode == "install" and len(sys.argv) == 7:
+        install(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6])
+    elif mode == "uninstall" and len(sys.argv) == 4:
+        uninstall(sys.argv[2], sys.argv[3])
+    else:
+        fail("参数不完整")

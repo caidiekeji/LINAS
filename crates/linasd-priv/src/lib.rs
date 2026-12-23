@@ -123,17 +123,20 @@ const ALLOWED_PROGRAMS: &[&str] = &[
     "nft", "ip", "networkctl", "wg", "wg-quick", "docker", "virsh", "efibootmgr", "blkid",
     "wipefs", "mkfs.ext4", "mkswap", "swapon", "swapoff", "partprobe", "blockdev", "chown",
     "chmod", "mkdir", "mv", "rm", "cp", "ln", "useradd", "usermod", "userdel", "ssh-keygen",
-    "openssl", "smartctl", "ping", "traceroute", "dig", "qemu-img", "curl", "journalctl", "sshd", "chpasswd", "setfacl",
-    "targetcli", "mount", "umount", "findmnt", "lsblk", "blkdiscard", "ffmpeg", "clamscan", "clamdscan", "freshclam",
-    "certbot", "dd", "sync", "rclone", "tc", "k3s", "rsync", "netatalk", "afpd", "vsftpd", "kubectl",
+    "openssl", "smartctl", "upsc", "chattr", "lsattr", "dumpe2fs", "ping", "traceroute", "dig", "qemu-img", "curl", "journalctl", "sshd", "chpasswd", "setfacl",
+    "smbstatus", "showmount", "targetcli", "mount", "umount", "findmnt", "lsblk", "blkdiscard", "ffmpeg", "clamscan", "clamdscan", "freshclam",
+    "certbot", "ss", "dd", "sync", "rclone", "tc", "k3s", "rsync", "netatalk", "afpd", "vsftpd", "kubectl", "linas-package-install",
+    "hostnamectl", "hdparm", "nvme", "mkfs.exfat", "mkfs.ntfs", "systemd-run",
 ];
 
 const WRITE_PREFIXES: &[&str] = &[
-    "/etc/linas/", "/etc/netatalk/", "/etc/systemd/network/", "/etc/nginx/", "/etc/samba/linas/",
-    "/etc/exports.d/", "/etc/wireguard/", "/etc/ssh/sshd_config.d/", "/etc/nftables.conf",
+    "/etc/linas/", "/etc/nut/", "/etc/netatalk/", "/etc/systemd/network/", "/etc/nginx/", "/etc/samba/linas/",
+    "/etc/exports.d/", "/etc/wireguard/", "/etc/ssh/sshd_config.d/", "/etc/ssh/authorized_keys.d/", "/etc/nftables.conf",
     "/etc/systemd/system/", "/run/linas/", "/etc/sudoers.d/", "/usr/local/share/linas/",
     "/etc/sysctl.d/", "/var/lib/linas-samba/", "/etc/minidlna.conf", "/etc/target/",
     "/etc/letsencrypt/", "/var/www/linas-acme/", "/etc/wpa_supplicant/",
+    "/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/etc/systemd/resolved.conf.d/", "/etc/nfs.conf.d/",
+    "/sys/class/enclosure/",
 ];
 
 impl PrivService {
@@ -216,6 +219,7 @@ impl PrivService {
         let candidates = [
             format!("/usr/sbin/{program}"), format!("/usr/bin/{program}"),
             format!("/sbin/{program}"), format!("/bin/{program}"),
+            format!("/usr/lib/linas/{program}"),
         ];
         let executable = candidates.iter().map(PathBuf::from).find(|path| path.exists())
             .ok_or_else(|| PrivError::Dependency(format!("系统未安装 {program}")))?;
@@ -247,13 +251,41 @@ impl PrivService {
     }
 
     async fn execute_wipe(&self, program: &str, args: &[String]) -> Result<String, PrivError> {
-        if !matches!(program, "dd" | "blkdiscard") { return Err(PrivError::InvalidArgument("擦除程序仅允许 dd 或 blkdiscard".into())); }
+        if !matches!(program, "dd" | "blkdiscard" | "hdparm" | "nvme") { return Err(PrivError::InvalidArgument("擦除程序仅允许 dd、blkdiscard、hdparm 或 nvme".into())); }
         if args.len() > 16 || args.iter().any(|a| a.len() > 512 || a.contains('\0')) { return Err(PrivError::InvalidArgument("擦除参数非法".into())); }
-        let device = args.last().ok_or_else(|| PrivError::InvalidArgument("缺少目标块设备".into()))?;
+        let device_opt = args.iter().find_map(|a| a.strip_prefix("of=")).or_else(|| args.iter().rev().find(|a| a.starts_with("/dev/")).map(String::as_str));
+        let device = device_opt.ok_or_else(|| PrivError::InvalidArgument("缺少目标块设备".into()))?;
         let valid = ["/dev/sd", "/dev/nvme", "/dev/vd", "/dev/hd", "/dev/mmcblk", "/dev/xvd"].iter().any(|p| device.starts_with(p))
             && !device.contains("..") && device[5..].chars().all(|c| c.is_ascii_alphanumeric());
         if !valid { return Err(PrivError::InvalidArgument("目标必须是整块 /dev 磁盘设备".into())); }
-        if program == "blkdiscard" && !args.iter().any(|a| a == "--secure") { return Err(PrivError::InvalidArgument("blkdiscard 必须使用 --secure".into())); }
+        match program {
+            "dd" => {
+                if !args.iter().any(|a| a == "if=/dev/zero") || !args.iter().any(|a| a == &format!("of={device}")) {
+                    return Err(PrivError::InvalidArgument("dd 擦除只允许 if=/dev/zero 与 of=/dev/<disk>".into()));
+                }
+                for a in args {
+                    if let Some(v) = a.strip_prefix("seek=").or_else(|| a.strip_prefix("count=")).or_else(|| a.strip_prefix("bs=")) {
+                        if v.is_empty() || !v.chars().all(|c| c.is_ascii_digit() || c == 'M' || c == 'G' || c == 'K') { return Err(PrivError::InvalidArgument("dd 参数值非法".into())); }
+                    } else if !matches!(a.as_str(), "if=/dev/zero" | "conv=fsync" | "status=none" | "conv=notrunc,fsync") && !a.starts_with("of=") {
+                        return Err(PrivError::InvalidArgument("dd 擦除参数白名单拒绝".into()));
+                    }
+                }
+            }
+            "blkdiscard" => {
+                if args.iter().any(|a| !matches!(a.as_str(), "--secure" | "-f" | "-z" | "--zeroout") && a != device) {
+                    return Err(PrivError::InvalidArgument("blkdiscard 仅允许 --secure 或设备路径".into()));
+                }
+            }
+            "hdparm" => {
+                if !args.iter().any(|a| a == "--security-erase") || !args.iter().any(|a| a == "--user-master") {
+                    return Err(PrivError::InvalidArgument("hdparm 仅允许安全擦除命令".into()));
+                }
+            }
+            "nvme" => {
+                if args.first().map(String::as_str) != Some("format") { return Err(PrivError::InvalidArgument("nvme 仅允许 format 命令".into())); }
+            }
+            _ => {}
+        }
         let exe = ["/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"].iter().map(|p| PathBuf::from(format!("{p}{program}"))).find(|p| p.exists())
             .ok_or_else(|| PrivError::Dependency(format!("系统未安装 {program}")))?;
         let child = tokio::process::Command::new(exe).args(args).env("LC_ALL", "C").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true)

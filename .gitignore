@@ -6,7 +6,7 @@
 
 /image/.cache/
 /image/out/
-/image/__pycache__/
+__pycache__/
 /image/build.log
 
 /image/.build/

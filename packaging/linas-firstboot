@@ -1,0 +1,361 @@
+#!/usr/bin/python3
+"""LINAS 首次启动：扩展数据分区、迁移高写入目录、按需创建基础存储池。
+
+只处理系统盘自身的 LINAS_DATA 分区和由其剩余空间划出的 LINAS_POOL，
+不会触碰其它磁盘，也不会覆盖已有存储池。
+"""
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import json
+import os
+import shutil
+import struct
+import subprocess
+import time
+import uuid
+import zlib
+from pathlib import Path
+
+SECTOR = 512
+FIRST_USABLE = 34
+DATA_NAME = "LINAS_DATA"
+POOL_NAME = "LINAS_POOL"
+DATA_TARGET_BYTES = 8 * 1024**3
+SPLIT_THRESHOLD_BYTES = 16 * 1024**3
+STATE_PATH = Path("/system-data/firstboot-state.json")
+
+BLKPG = 0x1269
+BLKPG_ADD_PARTITION = 1
+BLKPG_DEL_PARTITION = 2
+BLKPG_RESIZE_PARTITION = 3
+BLKRRPART = 0x125F
+BLKGETSIZE64 = 0x80081272
+
+
+class BlkpgPartition(ctypes.Structure):
+    _fields_ = [
+        ("start", ctypes.c_longlong),
+        ("length", ctypes.c_longlong),
+        ("pno", ctypes.c_int),
+        ("devname", ctypes.c_char * 64),
+        ("volname", ctypes.c_char * 64),
+    ]
+
+
+class BlkpgIoctlArg(ctypes.Structure):
+    _fields_ = [
+        ("op", ctypes.c_int),
+        ("flags", ctypes.c_int),
+        ("datalen", ctypes.c_int),
+        ("data", ctypes.c_void_p),
+    ]
+
+
+def run(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, text=True, capture_output=True, check=check)
+
+
+def disk_size(device: str) -> int:
+    with open(device, "rb") as fd:
+        buf = (ctypes.c_ulonglong)()
+        fcntl.ioctl(fd.fileno(), BLKGETSIZE64, buf)
+        return int(buf.value)
+
+
+def read_gpt(device: str) -> dict:
+    with open(device, "rb") as fd:
+        fd.seek(SECTOR)
+        header = fd.read(SECTOR)
+        if header[:8] != b"EFI PART":
+            raise RuntimeError("primary GPT header missing")
+        fields = struct.unpack_from("<IIIIQQQQ16sQIII", header, 8)
+        (_, _, _, _, current, backup, first_usable, last_usable,
+         disk_guid, entries_lba, num_entries, entry_size, entries_crc) = fields
+        fd.seek(entries_lba * SECTOR)
+        raw = fd.read(num_entries * entry_size)
+        if zlib.crc32(raw) & 0xFFFFFFFF != entries_crc:
+            raise RuntimeError("primary GPT entries CRC mismatch")
+        entries = []
+        for index in range(num_entries):
+            item = raw[index * entry_size:(index + 1) * entry_size]
+            if item[0:16] == b"\0" * 16:
+                entries.append(None)
+                continue
+            first, last, attrs = struct.unpack_from("<QQQ", item, 32)
+            name = item[56:128].decode("utf-16le", errors="ignore").split("\0", 1)[0]
+            entries.append({
+                "index": index + 1, "raw": bytearray(item), "start": first, "end": last,
+                "attrs": attrs, "name": name, "type": bytes(item[0:16]), "unique": bytes(item[16:32]),
+            })
+        return {"header": header, "backup_lba": backup, "disk_guid": disk_guid,
+                "entries_lba": entries_lba, "num_entries": num_entries,
+                "entry_size": entry_size, "entries": entries, "old_last_usable": last_usable}
+
+
+def write_gpt(device: str, gpt: dict, entries: list[dict], total_sectors: int) -> None:
+    entry_size = gpt["entry_size"]
+    num_entries = gpt["num_entries"]
+    raw = bytearray(entry_size * num_entries)
+    for entry in entries:
+        if entry:
+            raw[(entry["index"] - 1) * entry_size:entry["index"] * entry_size] = entry["raw"]
+    entries_crc = zlib.crc32(raw) & 0xFFFFFFFF
+    last_usable = total_sectors - 34
+    backup_lba = total_sectors - 1
+    backup_entries_lba = total_sectors - 33
+
+    def header(current_lba: int, alt_lba: int, entries_lba: int) -> bytes:
+        h = bytearray(SECTOR)
+        h[0:8] = b"EFI PART"
+        struct.pack_into("<IIIIQQQQ16sQIII", h, 8, 0x00010000, 92, 0, 0,
+                         current_lba, alt_lba, FIRST_USABLE, last_usable,
+                         gpt["disk_guid"], entries_lba, num_entries, entry_size, entries_crc)
+        crc = zlib.crc32(h[:92]) & 0xFFFFFFFF
+        struct.pack_into("<I", h, 16, crc)
+        return bytes(h)
+
+    with open(device, "r+b") as fd:
+        # Clear the stale backup header at the original smaller-image end before
+        # it becomes part of the enlarged ext4 partition.
+        old_backup = gpt["backup_lba"]
+        if old_backup + 1 < total_sectors:
+            fd.seek((old_backup - 32) * SECTOR)
+            fd.write(b"\0" * (33 * SECTOR))
+        fd.seek(SECTOR)
+        fd.write(header(1, backup_lba, 2))
+        fd.seek(2 * SECTOR)
+        fd.write(raw)
+        fd.seek(backup_entries_lba * SECTOR)
+        fd.write(raw)
+        fd.seek(backup_lba * SECTOR)
+        fd.write(header(backup_lba, 1, backup_entries_lba))
+        fd.flush()
+        os.fsync(fd.fileno())
+
+
+def notify_partition(device: str, entry: dict, old_entry: dict | None = None) -> None:
+    fd = os.open(device, os.O_RDWR)
+    try:
+        part = BlkpgPartition()
+        part.start = entry["start"] * SECTOR
+        part.length = (entry["end"] - entry["start"] + 1) * SECTOR
+        part.pno = entry["index"]
+        arg = BlkpgIoctlArg()
+        arg.op = BLKPG_RESIZE_PARTITION if old_entry else BLKPG_ADD_PARTITION
+        arg.flags = 0
+        arg.datalen = ctypes.sizeof(part)
+        arg.data = ctypes.cast(ctypes.pointer(part), ctypes.c_void_p)
+        try:
+            fcntl.ioctl(fd, BLKPG, arg)
+        except OSError:
+            # If the kernel rejects an in-place resize, fall back to a full
+            # partition table rescan; if that is busy too, the next reboot applies it.
+            try:
+                fcntl.ioctl(fd, BLKRRPART, 1)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def last_partition_index(entries: list[dict]) -> int:
+    return max((entry["index"] for entry in entries if entry), default=0)
+
+
+def plan_and_apply_gpt(device: str, state: dict) -> None:
+    total = disk_size(device)
+    total_sectors = total // SECTOR
+    if total_sectors <= 68:
+        raise RuntimeError("disk too small for GPT")
+    gpt = read_gpt(device)
+    entries = gpt["entries"]
+    data = next((e for e in entries if e and e["name"] == DATA_NAME), None)
+    if not data:
+        raise RuntimeError("LINAS_DATA partition not found")
+    if data["end"] != gpt["old_last_usable"] and gpt["old_last_usable"] >= total_sectors - 34:
+        # Already full size; nothing to do.
+        state.setdefault("disk", {})["already_full"] = True
+        return
+    if data["end"] != max((e["end"] for e in entries if e), default=0):
+        raise RuntimeError("LINAS_DATA 不是系统盘最后一个分区，拒绝在线扩容")
+    last_usable = total_sectors - 34
+    if data["end"] >= last_usable:
+        state.setdefault("disk", {})["already_full"] = True
+        return
+
+    old_data = dict(data)
+    # On large disks keep system-data at 8 GiB and use the remaining blocks for
+    # the built-in primary data pool. Smaller disks simply grow system-data.
+    pool_entry = None
+    if total > SPLIT_THRESHOLD_BYTES and not any(e and e["name"] == POOL_NAME for e in entries):
+        desired_end = data["start"] + (DATA_TARGET_BYTES // SECTOR) - 1
+        if desired_end < last_usable:
+            data["end"] = desired_end
+            free_index = next((i for i, e in enumerate(entries) if e is None), None)
+            if free_index is None:
+                raise RuntimeError("GPT has no free partition slot for LINAS_POOL")
+            raw = bytearray(128)
+            raw[0:16] = uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4").bytes_le
+            raw[16:32] = uuid.uuid4().bytes_le
+            pool_start = data["end"] + 1
+            struct.pack_into("<QQQ", raw, 32, pool_start, last_usable, 0)
+            name = POOL_NAME.encode("utf-16le")[:72]
+            raw[56:56 + len(name)] = name
+            pool_entry = {"index": free_index + 1, "raw": raw, "start": pool_start,
+                          "end": last_usable, "attrs": 0, "name": POOL_NAME,
+                          "type": bytes(raw[0:16]), "unique": bytes(raw[16:32])}
+            entries[free_index] = pool_entry
+    else:
+        data["end"] = last_usable
+
+    # Rebuild the raw 128-byte entry with preserved GUIDs/name and updated end.
+    struct.pack_into("<QQQ", data["raw"], 32, data["start"], data["end"], data["attrs"])
+    write_gpt(device, gpt, entries, total_sectors)
+    notify_partition(device, data, old_data)
+    if pool_entry:
+        notify_partition(device, pool_entry)
+    state.setdefault("disk", {}).update({
+        "device": device, "total_bytes": total, "data_start": data["start"],
+        "data_end": data["end"], "pool_partition_created": bool(pool_entry),
+    })
+
+
+def mount_source(device_mount: str) -> str | None:
+    out = run(["findmnt", "-n", "-o", "SOURCE", device_mount])
+    if out.returncode != 0 or not out.stdout.strip():
+        return None
+    src = out.stdout.strip().split("[", 1)[0]
+    return src if src.startswith("/dev/") else None
+
+
+def find_system_disk() -> tuple[str, str | None]:
+    root_src = mount_source("/")
+    data_src = mount_source("/system-data")
+    if not root_src:
+        raise RuntimeError("无法确定根分区设备")
+    root_real = os.path.realpath(root_src)
+    out = run(["lsblk", "-no", "PKNAME", root_real])
+    parent = out.stdout.strip().splitlines()[0] if out.returncode == 0 and out.stdout.strip() else ""
+    disk = f"/dev/{parent}" if parent else root_real
+    return disk, os.path.realpath(data_src) if data_src else None
+
+
+def wait_for_path(path: Path, timeout: float = 8.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.25)
+    return path.exists()
+
+
+def migrate_high_write_dirs(state: dict) -> None:
+    root = Path("/system-data/highwrite")
+    root.mkdir(parents=True, exist_ok=True)
+    moved = []
+    for rel in ["var/log", "var/cache/nginx", "var/lib/nginx", "var/lib/linas-samba", "var/lib/chrony"]:
+        live = Path("/") / rel
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if live.is_symlink():
+            continue
+        if live.exists():
+            if live.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                # Preserve existing ownership and timestamps when moving boot-time data.
+                for child in live.iterdir():
+                    dest = target / child.name
+                    if dest.exists() or dest.is_symlink():
+                        if dest.is_dir() and not dest.is_symlink():
+                            shutil.rmtree(dest)
+                        else:
+                            dest.unlink()
+                    shutil.move(str(child), str(dest))
+                shutil.rmtree(live)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(live), str(target))
+        else:
+            live.parent.mkdir(parents=True, exist_ok=True)
+        live.parent.mkdir(parents=True, exist_ok=True)
+        live.symlink_to(target)
+        moved.append(rel)
+    state["migrated_dirs"] = moved
+
+
+def ensure_boot_pool(state: dict) -> None:
+    pool_dev = Path("/dev/disk/by-partlabel") / POOL_NAME
+    if not pool_dev.exists() or not wait_for_path(pool_dev, 10):
+        state["boot_pool"] = "not_present"
+        return
+    # Never overwrite an existing pool: detect by label before creating.
+    import sqlite3
+    existing = False
+    db = Path("/system-data/linas.db")
+    if db.exists():
+        try:
+            with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+                existing = conn.execute("SELECT 1 FROM storage_pools WHERE name = 'tank'").fetchone() is not None
+        except sqlite3.Error:
+            existing = False
+    check = run(["/usr/sbin/zpool", "list", "-H", "-o", "name", "tank"])
+    if check.returncode == 0:
+        state["boot_pool"] = "existing"
+        return
+    if existing:
+        state["boot_pool"] = "db_registered_import_pending"
+        run(["/usr/sbin/zpool", "import", "tank"])
+        return
+    result = run(["/usr/sbin/zpool", "create", "-f", "-m", "/mnt/tank",
+                  "-O", "compression=lz4", "-O", "atime=off", "tank", str(pool_dev)])
+    if result.returncode != 0:
+        state["boot_pool"] = f"error: {result.stderr.strip()[:240]}"
+        return
+    run(["/usr/sbin/zfs", "create", "-o", "mountpoint=/mnt/tank/main", "tank/main"])
+    try:
+        shutil.chown("/mnt/tank/main", user=985, group=985)
+    except (OSError, LookupError):
+        pass
+    state["boot_pool"] = "created"
+
+
+def main() -> int:
+    os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin:" + os.environ.get("PATH", "")
+    # /system-data is mounted by fstab before this unit runs.
+    Path("/system-data").mkdir(parents=True, exist_ok=True)
+    state: dict = {
+        "version": 1,
+        "first_run_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "steps": {},
+    }
+    try:
+        disk, data_dev = find_system_disk()
+        plan_and_apply_gpt(disk, state)
+        state["steps"]["gpt"] = "ok"
+        if data_dev:
+            # Update the in-kernel partition size before online ext4 growth.
+            out = run(["resize2fs", data_dev])
+            state.setdefault("disk", {})["resize2fs"] = {
+                "rc": out.returncode, "message": (out.stdout + out.stderr).strip()[:400],
+            }
+        state["steps"]["data_growth"] = "ok"
+    except Exception as exc:  # Keep booting even if expansion fails; report state for diagnostics.
+        state["steps"]["gpt"] = f"error: {exc}"
+    try:
+        migrate_high_write_dirs(state)
+        state["steps"]["high_write_dirs"] = "ok"
+    except Exception as exc:
+        state["steps"]["high_write_dirs"] = f"error: {exc}"
+    try:
+        ensure_boot_pool(state)
+        state["steps"]["boot_pool"] = "ok"
+    except Exception as exc:
+        state["steps"]["boot_pool"] = f"error: {exc}"
+    STATE_PATH.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -22,7 +22,8 @@
       "tar",
       "rsync",
       "acl",
-      "targetcli-fb"
+      "targetcli-fb",
+      "nut-server"
     ],
     "features": {
       "docker": false,

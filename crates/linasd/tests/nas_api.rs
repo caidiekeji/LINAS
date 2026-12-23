@@ -31,7 +31,7 @@ async fn nas_core_api_smoke() {
     let secret=b["secret"].as_str().unwrap(); let step=(chrono::Utc::now().timestamp() as u64)/30; let code=totp::code_at(secret,step).unwrap();
     let (s,b,_)=req(&t.app,Method::POST,"/api/v1/auth/mfa/totp/enable",Some(&cookie),&[],Some(json!({"code":code}))).await; assert_eq!(s,StatusCode::OK,"{}",b);
 
-    for uri in ["/api/v1/dashboard/overview","/api/v1/monitor/metrics","/api/v1/alerts","/api/v1/storage/overview","/api/v1/storage/disks","/api/v1/network/overview","/api/v1/network/firewall","/api/v1/shares/protocol/status","/api/v1/backup/targets","/api/v1/backup/jobs","/api/v1/security/overview","/api/v1/security/tokens","/api/v1/security/webhooks","/api/v1/audit/events","/api/v1/audit/verify","/api/v1/system/tasks","/api/v1/updates/status","/api/v1/apps","/api/v1/vms","/api/v1/users"] {
+    for uri in ["/api/v1/dashboard/overview","/api/v1/monitor/metrics","/api/v1/alerts","/api/v1/storage/overview","/api/v1/storage/disks","/api/v1/storage/disks/health","/api/v1/storage/filesystem-health","/api/v1/network/overview","/api/v1/network/firewall","/api/v1/network/management-access","/api/v1/shares/protocol/status","/api/v1/security/syslog","/api/v1/updates/auto","/api/v1/settings/auth-policy","/api/v1/backup/targets","/api/v1/backup/jobs","/api/v1/security/overview","/api/v1/security/tokens","/api/v1/security/webhooks","/api/v1/audit/events","/api/v1/audit/verify","/api/v1/system/tasks","/api/v1/updates/status","/api/v1/apps","/api/v1/vms","/api/v1/users"] {
         let (s,b,_)=req(&t.app,Method::GET,uri,Some(&cookie),&[],None).await;
         assert_eq!(s,StatusCode::OK,"GET {uri} failed: {b}");
     }
@@ -90,13 +90,27 @@ async fn nas_core_api_smoke() {
     let (s,b,_)=req(&t.app,Method::DELETE,&format!("/api/v1/system/diagnostics/packages/{pkg}"),Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b);
     let (s,b,_)=req(&t.app,Method::GET,"/api/v1/system/diagnostics/packages",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["items"].as_array().unwrap().len(),0);
 
-    // API 令牌：创建后可无 Cookie 访问
-    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/security/tokens",Some(&cookie),&[],Some(json!({"name":"smoke"}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b);
+    // API 令牌：默认策略要求有效期；创建后可无 Cookie 访问
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/security/tokens",Some(&cookie),&[],Some(json!({"name":"no-expiry"}))).await; assert_eq!(s,StatusCode::UNPROCESSABLE_ENTITY,"{}",b);
+    let exp=(chrono::Utc::now()+chrono::Duration::days(30)).to_rfc3339();
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/security/tokens",Some(&cookie),&[],Some(json!({"name":"smoke","expires_at":exp}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b);
     let token=b["token"].as_str().unwrap().to_string();
     let auth=format!("Bearer {token}");
     let (s,b,_)=req(&t.app,Method::GET,"/api/v1/dashboard/overview",None,&[("authorization",auth.as_str())],None).await; assert_eq!(s,StatusCode::OK,"{}",b);
     // 审计哈希链在写入新事件后仍然完整
-    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/audit/verify",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["valid"],true,"{}",b);
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/audit/verify",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["valid"],true,"{}",b); assert_eq!(b["hmac_enabled"],true,"{}",b);
+
+    // 防火墙：封禁/拒绝规则必须早于默认服务放行，IPv6 来源必须使用 ip6 saddr
+    sqlx::query("INSERT INTO firewall_rules (id,name,family,action,protocol,port_start,port_end,source,enabled,priority,created_at,updated_at) VALUES ('019a0000-0000-7000-8000-000000000970','ban','inet','drop','any',NULL,NULL,'203.0.113.9',1,1,datetime('now'),datetime('now')),('019a0000-0000-7000-8000-000000000971','v6','inet6','accept','tcp',443,NULL,'2001:db8::/32',1,50,datetime('now'),datetime('now'))").execute(&t.state.pool).await.unwrap();
+    let fw=linasd::network::render_firewall(&t.state,"test").await.unwrap();
+    let drop_pos=fw.find("ip saddr 203.0.113.9 drop").expect("ban rule missing");
+    let service_pos=fw.find("tcp dport { 22,").expect("service accept missing");
+    assert!(drop_pos < service_pos, "firewall user rules must render before default service accepts");
+    assert!(fw.contains("meta nfproto ipv6 ip6 saddr 2001:db8::/32 tcp dport 443 accept"), "IPv6 source rule must use ip6 saddr");
+
+    // 快照策略能通过池名关联到数据集（修复前 join p.id=d.pool_id 会误报数据集不存在）
+    let (s,b,_)=req(&t.app,Method::POST,"/api/v1/storage/snapshot-policies",Some(&cookie),&[],Some(json!({"dataset_id":ds_id,"name_prefix":"auto","schedule":"daily","keep":7,"enabled":true}))).await;
+    assert_eq!(s,StatusCode::CREATED,"{}",b);
 
     // 本地用户创建（测试环境无 D-Bus 特权代理，DB 记录应创建成功并如实返回未同步）
     let (s,b,_)=req(&t.app,Method::POST,"/api/v1/users",Some(&cookie),&[],Some(json!({"username":"bob","display_name":"Bob User","role":"user"}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b); assert_eq!(b["username"],"bob"); let bob_id=b["id"].as_str().unwrap().to_string();
@@ -136,5 +150,5 @@ async fn nas_core_api_smoke() {
     // 签名仓库校验与审计链仍完整
     let (s,b,_)=req(&t.app,Method::GET,"/api/v1/apps/repositories",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b);
     let (s,b,_)=req(&t.app,Method::POST,"/api/v1/apps/repositories",Some(&cookie),&[],Some(json!({"name":"bad","url":"https://user:pass@example.com/index.json","pubkey_pem":"x","confirmed_fingerprint":"x"}))).await; assert_eq!(s,StatusCode::UNPROCESSABLE_ENTITY,"{}",b);
-    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/audit/verify",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["valid"],true,"{}",b);
+    let (s,b,_)=req(&t.app,Method::GET,"/api/v1/audit/verify",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["valid"],true,"{}",b); assert_eq!(b["hmac_enabled"],true,"{}",b);
 }

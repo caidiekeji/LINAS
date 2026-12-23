@@ -1,10 +1,36 @@
 use chrono::{SecondsFormat, Utc};
 use serde_json::Value;
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+type HmacSha256 = Hmac<Sha256>;
+
+async fn hmac_key(tx: &mut Transaction<'_, Sqlite>) -> Result<String, sqlx::Error> {
+    let current: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'security.audit_hmac_key'")
+        .fetch_optional(&mut **tx).await?;
+    if let Some(raw) = current {
+        if let Ok(Value::String(key)) = serde_json::from_str::<Value>(&raw) {
+            if key.len() >= 32 { return Ok(key); }
+        }
+    }
+    // 每个数据库独立生成审计 HMAC 密钥；密钥与哈希链分离存储，篡改事件行无法重算 HMAC。
+    let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    sqlx::query("INSERT INTO system_settings (id, key, value, sensitive, updated_at, version) VALUES (?, 'security.audit_hmac_key', ?, 0, ?, 1) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+        .bind(format!("hmac-{}", Uuid::new_v4())).bind(serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".into())).bind(&now).execute(&mut **tx).await?;
+    Ok(key)
+}
+
+fn compute_hmac(key: &str, hash: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(hash.as_bytes());
+    format!("{:x}", mac.finalize().into_bytes())
+}
+
+#[derive(Clone)]
 pub struct AuditEntry<'a> {
     pub actor_type: &'a str,
     pub actor_id: Option<&'a str>,
@@ -63,10 +89,12 @@ pub async fn append_tx(
     let ts = now_iso();
     let metadata = serde_json::to_string(&entry.metadata).unwrap_or_else(|_| "{}".into());
     let hash = compute_hash(&prev_hash, &id, &ts, &entry, &metadata);
+    let key = hmac_key(tx).await?;
+    let hmac = compute_hmac(&key, &hash);
     sqlx::query(
         "INSERT INTO audit_events \
-         (id, ts, actor_type, actor_id, source_ip, user_agent, action, resource_type, resource_id, outcome, reason, metadata, prev_hash, hash) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, ts, actor_type, actor_id, source_ip, user_agent, action, resource_type, resource_id, outcome, reason, metadata, prev_hash, hash, hmac) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&ts)
@@ -82,6 +110,7 @@ pub async fn append_tx(
     .bind(&metadata)
     .bind(&prev_hash)
     .bind(&hash)
+    .bind(&hmac)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -92,8 +121,12 @@ pub async fn record(
     lock: &Mutex<()>,
     entry: AuditEntry<'_>,
 ) -> Result<(), sqlx::Error> {
+    let forward = entry.clone();
     let _guard = lock.lock().await;
     let mut tx = pool.begin().await?;
     append_tx(&mut tx, entry).await?;
-    tx.commit().await
+    tx.commit().await?;
+    drop(_guard);
+    crate::syslog::forward_event(pool, forward.action, forward.actor_id, forward.source_ip, forward.outcome, forward.resource_type, forward.resource_id, &forward.metadata).await;
+    Ok(())
 }

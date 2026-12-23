@@ -147,7 +147,7 @@ pub async fn create_app(State(state): State<AppState>, Extension(req): Extension
         if !matches!(p.protocol.as_str(), "tcp" | "udp") { return Err(ApiError::field(trace, "ports", "端口协议允许 tcp、udp")); }
         if p.host == 0 || p.container == 0 { return Err(ApiError::field(trace, "ports", "端口不能为 0")); }
         let (http_port, https_port) = crate::network::management_ports();
-        if p.host == 22 || p.host == 8443 || p.host == http_port || p.host == https_port { return Err(ApiError::field(trace, "ports", format!("宿主端口 {} 为系统保留端口", p.host))); }
+        if p.host == 22 || p.host == 8443 || p.host == http_port || p.host == https_port || crate::network::MEDIA_APP_PORTS.contains(&p.host) { return Err(ApiError::field(trace, "ports", format!("宿主端口 {} 为系统保留端口", p.host))); }
         if !seen_ports.insert((p.host, p.protocol.clone())) { return Err(ApiError::field(trace, "ports", "宿主端口重复")); }
         let taken: Option<String> = sqlx::query_scalar("SELECT id FROM apps WHERE ports_json LIKE ?").bind(format!("%\"host\":{}%", p.host)).fetch_optional(&state.pool).await.unwrap_or(None);
         if taken.is_some() { return Err(conflict(trace, &format!("宿主端口 {} 已被其他应用占用", p.host))); }
@@ -462,6 +462,8 @@ pub async fn list_isos(State(state): State<AppState>, Extension(req): Extension<
 // ---------- Download manager (aria2 RPC) ----------
 
 fn aria2_secret() -> String { std::env::var("LINAS_ARIA2_SECRET").unwrap_or_else(|_| "linas-aria2-local".into()) }
+
+pub async fn aria2_change_global_option(state: &AppState, options: Value, trace: &str) -> ApiResult<Value> { aria2_call(state, "aria2.changeGlobalOption", vec![options], trace).await }
 
 async fn aria2_call(state: &AppState, method: &str, params: Vec<Value>, trace: &str) -> ApiResult<Value> {
     let mut full = vec![json!(format!("token:{}", aria2_secret()))];

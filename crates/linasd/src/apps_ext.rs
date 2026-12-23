@@ -91,7 +91,7 @@ pub async fn list_compose(State(state): State<AppState>, Extension(req): Extensi
 pub struct ComposeReq { pub name: String, pub yaml: String }
 
 
-fn compose_policy_violation(yaml: &str) -> Option<String> {
+pub(crate) fn compose_policy_violation(yaml: &str) -> Option<String> {
     let mut in_devices = false;
     for raw in yaml.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();

@@ -54,7 +54,12 @@ LINAS/
 [image/README.md](image/README.md)。主流 NAS 设计调研与本轮精简整改记录见
 [doc/NAS主流设计调研与整改方案-2026-12-23.md](doc/NAS主流设计调研与整改方案-2026-12-23.md)。
 
-默认构建精简 NAS 基础系统（8 GiB 系统盘布局，根文件系统约 890 MiB）：
+**默认由 GitHub Actions 构建镜像，不在开发云主机上构建。** 每次推送 `main` 后，
+`.github/workflows/image.yml` 会自动准备 Debian 包缓存与 ZFS 模块、构建精简 8 GiB 刷机镜像，
+并在该次 Actions 运行的 Artifacts 中提供 `linas-0.1.0-amd64-minimal-8g` 下载（含 `.img.gz`、校验和与分区清单）。
+也可在 GitHub 仓库 Actions 页面手动触发 `Build LINAS Image`。
+
+本地仅在需要调试构建脚本时运行：
 
 ```bash
 python3 image/build.py
@@ -67,6 +72,38 @@ python3 image/build.py
 python3 image/build.py --profile full --layout factory --size-gib 32
 # 产物：image/out/linas-0.1.0-amd64-32g.img.gz
 ```
+
+## 影视 / 相册 / 音乐独立应用
+
+影视、相册、音乐不是桌面单页里的三个菜单项，而是三个独立入口页面与独立 HTTPS 端口（Nginx 分别监听 8005、8006、8007，防火墙默认放行）：
+
+| 应用 | 主入口快捷路径 | 独立应用入口 | 前端入口文件 |
+| --- | --- | --- | --- |
+| 影视 | `https://<主机>:8666/v` | `https://<主机>:8005/` | `web/apps/cinema/index.html` |
+| 相册 | `https://<主机>:8666/p` | `https://<主机>:8006/` | `web/apps/photos/index.html` |
+| 音乐 | `https://<主机>:8666/music` | `https://<主机>:8007/` | `web/apps/music/index.html` |
+
+三个应用各自运行独立的 `linas-appsd` 后端进程（`LINAS_APP_KIND=cinema|photos|music`，systemd 单元 `linas-cinema.service`、`linas-photos.service`、`linas-music.service`），监听本机回环地址 8455 / 8456 / 8457，Nginx 将 8005 / 8006 / 8007 的 `/api/` 分别反代到对应进程：
+
+| 应用 | 独立后端进程 | 应用数据库 | 应用会话 Cookie | 媒体类型 |
+| --- | --- | --- | --- | --- |
+| 影视 | `linas-appsd` cinema `127.0.0.1:8455` | `/system-data/apps/cinema/app.db` | `linas_cinema_session` | 仅视频 |
+| 相册 | `linas-appsd` photos `127.0.0.1:8456` | `/system-data/apps/photos/app.db` | `linas_photos_session` | 仅照片 |
+| 音乐 | `linas-appsd` music `127.0.0.1:8457` | `/system-data/apps/music/app.db` | `linas_music_session` | 仅音频 |
+
+- **独立账号体系**：每个应用有独立的 `users` / `sessions` 表，首次打开独立入口时由该应用自己的所有者账户初始化；应用账户不能登录主系统或其他应用，退出/改密只影响当前应用。
+- **独立媒体库索引**：每个应用有自己的 `media_libraries` 与 `media_photos` 等表；绑定同一个宿主数据集目录后，影视只扫描视频、相册只扫描照片、音乐只扫描音频，重复项、相册、歌单、人物、播放进度、DLNA 配置也各自独立。
+- **宿主存储只读依赖**：独立应用以只读方式读取 `/system-data/linas.db` 中的 `storage_datasets` 来解析数据集挂载路径；宿主库不可用时 `/files/datasets` 返回 503，不会伪造空列表。
+- 桌面窗口打开这三个应用时，iframe 加载各自的独立 HTTPS 端口，而不是 `/desktop?app=...` 单页入口。独立端口只暴露当前应用页面与 `/api/`（`/apps/` 在独立端口返回 404）；主入口 `/v`、`/p`、`/music` 与旧 `/apps/...` 路径会 302 到对应独立端口。
+
+本地运行单个独立应用后端示例：
+
+```bash
+LINAS_APP_KIND=cinema LINAS_APP_ADDR=127.0.0.1:8455 LINAS_APP_DATA_DIR=./data/apps/cinema \
+LINAS_HOST_DB_PATH=./data/linas.db LINAS_COOKIE_SECURE=0 cargo run -p linasd --bin linas-appsd
+```
+
+调研依据：飞牛影视是应用中心独立安装的应用，官方帮助文档确认 Infuse 连接端口为 8005，论坛产品同学确认 8005 可脱离 NAS 主入口独立访问，且影视有独立账号体系；飞牛相册 8006 为社区实测端口（官方文档未列出），飞牛音乐官方通过 `/music/` 子路径提供服务（社区实测无独立端口）。群晖 Synology Photos、Audio Station 是独立套件，但官方端口文档中二者仍使用 DSM 的 5000/5001。LINAS 按要求为三个应用都提供独立端口，同时保留主入口快捷路径。
 
 ## 开发与运行
 

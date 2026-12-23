@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e1714">
+<title>LINAS NAS 安装器</title>
+<style>
+  :root { --bg:#0e1714; --panel:#15231f; --line:#294039; --text:#e9f4f0; --muted:#95aaa3; --accent:#1f9b80; --accent-2:#54d3b8; --danger:#d9534f; --warn:#d9a441; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif; background: radial-gradient(circle at top left, #18342c 0, var(--bg) 48%); color:var(--text); min-height:100vh; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 40px 20px 64px; }
+  header { display:flex; align-items:center; gap:16px; margin-bottom:32px; }
+  .logo { width:52px; height:52px; border-radius:14px; background:linear-gradient(135deg,var(--accent),#0d5f51); display:grid; place-items:center; font-weight:800; font-size:20px; box-shadow:0 10px 30px rgba(0,0,0,.25); }
+  h1 { margin:0; font-size:26px; letter-spacing:.5px; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:14px; }
+  .card { background:rgba(21,35,31,.9); border:1px solid var(--line); border-radius:16px; padding:22px; margin-bottom:18px; box-shadow:0 16px 40px rgba(0,0,0,.18); }
+  h2 { margin:0 0 8px; font-size:18px; }
+  .sub { color:var(--muted); font-size:13px; line-height:1.6; }
+  .toolbar { display:flex; gap:10px; align-items:center; margin:14px 0; flex-wrap:wrap; }
+  button { border:1px solid var(--line); background:#1a2d27; color:var(--text); padding:10px 16px; border-radius:10px; cursor:pointer; font-size:14px; }
+  button:hover { border-color:var(--accent-2); }
+  button.primary { background:linear-gradient(135deg,var(--accent),#147563); border-color:transparent; font-weight:600; }
+  button.danger { background:#3b1d1d; border-color:#6e3232; color:#ffd9d7; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  table { width:100%; border-collapse:collapse; margin-top:10px; font-size:14px; }
+  th, td { text-align:left; padding:12px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:12px; text-transform:uppercase; letter-spacing:.6px; }
+  tr.selected { background:rgba(31,155,128,.12); }
+  tr.disabled { opacity:.5; }
+  input[type=radio] { accent-color:var(--accent-2); width:18px; height:18px; }
+  .pill { display:inline-block; padding:3px 8px; border-radius:999px; font-size:12px; background:#203830; color:#b7e8dc; }
+  .pill.warn { background:#3a2e16; color:#f0cf8b; }
+  .pill.err { background:#3d1e1e; color:#ffc4c1; }
+  .confirm { display:flex; gap:10px; align-items:center; margin-top:14px; flex-wrap:wrap; }
+  input[type=text] { background:#0d1815; border:1px solid var(--line); color:var(--text); border-radius:10px; padding:10px 12px; min-width:260px; }
+  .progress { height:12px; background:#0b1512; border-radius:999px; overflow:hidden; margin:16px 0 8px; border:1px solid var(--line); }
+  .bar { height:100%; width:0%; background:linear-gradient(90deg,var(--accent),var(--accent-2)); transition:width .4s ease; }
+  .status-row { display:flex; justify-content:space-between; gap:12px; align-items:center; }
+  .log { background:#08100e; border:1px solid var(--line); border-radius:10px; padding:12px; max-height:220px; overflow:auto; font:12px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color:#b9d7cf; white-space:pre-wrap; }
+  .hidden { display:none; }
+  .banner { border-radius:12px; padding:12px 14px; margin-top:12px; font-size:14px; }
+  .banner.err { background:#3b1e1e; border:1px solid #743737; color:#ffd0cd; }
+  .banner.ok { background:#14352c; border:1px solid #2c6e5d; color:#c9f3e8; }
+  button:focus-visible, input:focus-visible, tr:focus-visible { outline:2px solid var(--accent-2); outline-offset:2px; }
+  .visually-hidden { position:absolute!important; width:1px!important; height:1px!important; overflow:hidden!important; clip:rect(0 0 0 0)!important; white-space:nowrap!important; }
+  @media (max-width:760px){
+    .wrap { padding:24px 14px calc(48px + env(safe-area-inset-bottom,0px)); }
+    header { gap:12px; margin-bottom:22px; }
+    .logo { width:44px; height:44px; flex:0 0 44px; }
+    header h1 { font-size:21px; }
+    .card { padding:16px; border-radius:14px; }
+    table { display:block; overflow-x:auto; white-space:nowrap; }
+    th, td { padding:9px 8px; }
+    button { min-height:44px; }
+    input[type=text] { min-width:0; width:100%; font-size:16px; min-height:44px; }
+    input[type=radio] { width:24px; height:24px; }
+    .confirm { align-items:stretch; }
+    .confirm input, .confirm button { flex:1 1 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">L</div>
+    <div><h1>LINAS NAS 安装器</h1><p>系统盘选择 · 自动分区 · 安装进度 · A/B 系统冗余</p></div>
+  </header>
+
+  <section class="card" id="select-card">
+    <h2>1. 选择要安装 LINAS 的系统盘</h2>
+    <p class="sub">安装会<b>擦除</b>所选磁盘的全部数据。系统会自动创建 ESP A/B、ROOT A/B、SWAP、LINAS_DATA；容量大于 16 GiB 时额外预留 LINAS_POOL 作为基础数据池。</p>
+    <div class="toolbar"><button onclick="loadDisks()">刷新磁盘列表</button><span class="sub" id="disk-count"></span></div>
+    <table>
+      <thead><tr><th></th><th>设备</th><th>容量</th><th>型号 / 序列号</th><th>状态</th></tr></thead>
+      <tbody id="disks"></tbody>
+    </table>
+    <div class="confirm">
+      <label class="visually-hidden" for="confirm-device">确认擦除设备</label>
+      <input id="confirm-device" type="text" placeholder="输入 ERASE /dev/sda 以确认擦除" autocomplete="off">
+      <button class="primary" id="start-btn" onclick="startInstall()" disabled>开始安装</button>
+    </div>
+    <div id="select-error" class="banner err hidden"></div>
+  </section>
+
+  <section class="card hidden" id="progress-card">
+    <h2>2. 安装进度</h2>
+    <div class="status-row" role="status" aria-live="polite"><strong id="progress-title">准备中…</strong><span id="progress-percent">0%</span></div>
+    <div class="progress" id="progress-track" role="progressbar" aria-label="安装进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="bar" id="progress-bar"></div></div>
+    <p class="sub" id="progress-message"></p>
+    <div class="log" id="progress-log"></div>
+    <div id="result" class="hidden"></div>
+    <div class="toolbar" id="reboot-wrap" style="display:none"><button class="primary" onclick="rebootNow()">安装完成，重启进入 LINAS</button></div>
+  </section>
+</div>
+<script>
+let disks = [];
+let chosen = null;
+let timer = null;
+
+function esc(v){ return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+async function loadDisks(){
+  const r = await fetch('/api/disks').then(x => x.json());
+  disks = r.items || [];
+  document.getElementById('disk-count').textContent = `检测到 ${disks.length} 块磁盘，可安装 ${disks.filter(d=>d.eligible).length} 块`;
+  const body = document.getElementById('disks');
+  if(!disks.length){ body.innerHTML = '<tr><td colspan="5" class="sub">没有检测到可用磁盘</td></tr>'; return; }
+  body.innerHTML = disks.map(d => `<tr class="${chosen===d.device?'selected':''} ${d.eligible?'':'disabled'}" onclick="${d.eligible?`choose('${esc(d.device)}')`:''}">
+    <td><input type="radio" name="disk" aria-label="选择磁盘 ${esc(d.device)}" ${chosen===d.device?'checked':''} ${d.eligible?'':'disabled'} onchange="choose('${esc(d.device)}')"></td>
+    <td><b>${esc(d.device)}</b><div class="sub">${d.partitions.length?esc(d.partitions.join(', ')):'空磁盘'}</div></td>
+    <td>${esc(d.size_text)}</td>
+    <td>${esc(d.model||'-')}<div class="sub">${esc(d.serial||'')}</div></td>
+    <td>${d.eligible?'<span class="pill">可安装</span>':'<span class="pill warn">'+esc(d.reason)+'</span>'}</td>
+  </tr>`).join('');
+  refreshStartButton();
+}
+function choose(dev){ chosen = dev; document.getElementById('confirm-device').value=''; renderSelection(); }
+function renderSelection(){
+  document.querySelectorAll('#disks tr').forEach(tr => tr.classList.toggle('selected', tr.textContent.includes(chosen)));
+  loadDisks();
+}
+function refreshStartButton(){
+  const input = document.getElementById('confirm-device').value.trim();
+  const disk = disks.find(d => d.device === chosen);
+  document.getElementById('start-btn').disabled = !disk || !disk.eligible || input !== ('ERASE ' + chosen);
+}
+document.getElementById('confirm-device').addEventListener('input', refreshStartButton);
+async function startInstall(){
+  const input = document.getElementById('confirm-device').value.trim();
+  if(!chosen) return;
+  const btn = document.getElementById('start-btn'); btn.disabled = true; btn.textContent = '正在启动…';
+  try {
+    const res = await fetch('/api/install', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({device:chosen, confirm:input})});
+    const data = await res.json();
+    if(!res.ok) throw new Error(data.error || '启动失败');
+    document.getElementById('select-card').classList.add('hidden');
+    document.getElementById('progress-card').classList.remove('hidden');
+    pollStatus();
+    timer = setInterval(pollStatus, 800);
+  } catch(e) {
+    const box = document.getElementById('select-error'); box.textContent = e.message; box.classList.remove('hidden');
+    btn.disabled = false; btn.textContent = '开始安装';
+  }
+}
+async function pollStatus(){
+  try {
+    const s = await fetch('/api/status').then(x => x.json());
+    document.getElementById('progress-title').textContent = s.phase === 'done' ? '安装完成' : s.phase === 'error' ? '安装失败' : (s.device ? ('正在安装到 ' + s.device) : '准备中…');
+    document.getElementById('progress-percent').textContent = (s.percent || 0) + '%';
+    document.getElementById('progress-bar').style.width = (s.percent || 0) + '%';
+    document.getElementById('progress-track').setAttribute('aria-valuenow', String(s.percent || 0));
+    document.getElementById('progress-message').textContent = s.message || '';
+    document.getElementById('progress-log').textContent = (s.logs || []).join('\n');
+    const log = document.getElementById('progress-log'); log.scrollTop = log.scrollHeight;
+    const result = document.getElementById('result');
+    if(s.phase === 'error'){ result.className = 'banner err'; result.textContent = '错误：' + (s.error || '未知错误'); result.classList.remove('hidden'); clearInterval(timer); }
+    if(s.phase === 'done'){ result.className = 'banner ok'; result.textContent = 'LINAS 已写入所选系统盘。请拔掉安装介质（ISO/U 盘）后重启进入新系统。'; result.classList.remove('hidden'); document.getElementById('reboot-wrap').style.display='flex'; clearInterval(timer); }
+  } catch(e) {}
+}
+async function rebootNow(){
+  try { await fetch('/api/reboot', {method:'POST'}); document.getElementById('progress-message').textContent = '正在重启…'; } catch(e) {}
+}
+loadDisks();
+fetch('/api/status').then(x => x.json()).then(s => {
+  if(s.phase && s.phase !== 'idle'){
+    document.getElementById('select-card').classList.add('hidden');
+    document.getElementById('progress-card').classList.remove('hidden');
+    pollStatus(); timer = setInterval(pollStatus, 800);
+  }
+});
+</script>
+</body>
+</html>

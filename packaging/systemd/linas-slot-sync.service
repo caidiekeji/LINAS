@@ -1,0 +1,14 @@
+[Unit]
+Description=LINAS mirror active root slot to standby slot
+Documentation=file:/usr/share/doc/linas/README.md
+After=linas-firstboot.service
+RequiresMountsFor=/system-data
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/linas/linas-slot-sync
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

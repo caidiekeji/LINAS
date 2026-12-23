@@ -34,10 +34,10 @@ async fn share_acl_rows(state: &AppState, share_id: &str, trace: &str) -> ApiRes
 
 async fn share_rows(state: &AppState, filter: Option<&str>, trace: &str) -> ApiResult<Vec<Value>> {
     let rows = if let Some(protocol) = filter {
-        sqlx::query("SELECT s.id, s.name, s.protocol, s.dataset_id, s.subpath, s.comment, s.read_only, s.guest_ok, s.enabled, s.created_at, s.updated_at, d.mount_path, d.pool_id, d.name AS dataset_name FROM shares s LEFT JOIN storage_datasets d ON d.id = s.dataset_id WHERE s.protocol = ? ORDER BY s.created_at ASC")
+        sqlx::query("SELECT s.id, s.name, s.protocol, s.dataset_id, s.subpath, s.comment, s.read_only, s.guest_ok, s.enabled, s.worm, s.created_at, s.updated_at, d.mount_path, d.pool_id, d.name AS dataset_name FROM shares s LEFT JOIN storage_datasets d ON d.id = s.dataset_id WHERE s.protocol = ? ORDER BY s.created_at ASC")
             .bind(protocol).fetch_all(&state.pool).await.map_err(|_| internal(trace))?
     } else {
-        sqlx::query("SELECT s.id, s.name, s.protocol, s.dataset_id, s.subpath, s.comment, s.read_only, s.guest_ok, s.enabled, s.created_at, s.updated_at, d.mount_path, d.pool_id, d.name AS dataset_name FROM shares s LEFT JOIN storage_datasets d ON d.id = s.dataset_id ORDER BY s.created_at ASC")
+        sqlx::query("SELECT s.id, s.name, s.protocol, s.dataset_id, s.subpath, s.comment, s.read_only, s.guest_ok, s.enabled, s.worm, s.created_at, s.updated_at, d.mount_path, d.pool_id, d.name AS dataset_name FROM shares s LEFT JOIN storage_datasets d ON d.id = s.dataset_id ORDER BY s.created_at ASC")
             .fetch_all(&state.pool).await.map_err(|_| internal(trace))?
     };
     let mut out = Vec::new();
@@ -49,7 +49,7 @@ async fn share_rows(state: &AppState, filter: Option<&str>, trace: &str) -> ApiR
             "dataset_name": row_opt_str(&row, "dataset_name"), "path": row_str(&row, "mount_path"), "subpath": row_str(&row, "subpath"),
             "comment": row_str(&row, "comment"), "read_only": row.try_get::<i64, _>("read_only").unwrap_or(0) != 0,
             "guest_ok": row.try_get::<i64, _>("guest_ok").unwrap_or(0) != 0, "enabled": row.try_get::<i64, _>("enabled").unwrap_or(0) != 0,
-            "acl": acls, "created_at": row_str(&row, "created_at"), "updated_at": row_str(&row, "updated_at")
+            "worm": row.try_get::<i64, _>("worm").unwrap_or(0) != 0, "acl": acls, "created_at": row_str(&row, "created_at"), "updated_at": row_str(&row, "updated_at")
         }));
     }
     Ok(out)
@@ -72,6 +72,7 @@ pub struct ShareReq {
     #[serde(default)] pub comment: String,
     #[serde(default)] pub read_only: bool,
     #[serde(default)] pub guest_ok: bool,
+    #[serde(default)] pub worm: bool,
     #[serde(default = "default_true")] pub enabled: bool,
 }
 fn default_true() -> bool { true }
@@ -88,6 +89,8 @@ pub async fn create_share(State(state): State<AppState>, Extension(req): Extensi
     if !valid_protocol(&body.protocol) { return Err(ApiError::field(trace, "protocol", "protocol 允许 smb、nfs、webdav、afp、ftp、rsync")); }
     if body.protocol != "smb" && body.guest_ok { return Err(ApiError::field(trace, "guest_ok", "仅 SMB 协议支持来宾访问")); }
     if body.guest_ok && !body.read_only { return Err(ApiError::field(trace, "guest_ok", "来宾共享必须为只读")); }
+    if body.worm && !matches!(body.protocol.as_str(), "smb" | "nfs") { return Err(ApiError::field(trace, "worm", "WORM 共享目前仅支持 SMB/NFS 只读协议；写入需通过 LINAS 文件 API 一次性上传，避免协议层绕过不可变保护")); }
+    let read_only = body.read_only || body.worm;
     let mount = dataset_mount(&state, &body.dataset_id, trace).await?;
     let subpath = clean_relative(&body.subpath).map_err(|e| ApiError::field(trace, "subpath", e))?;
     let target = Path::new(&mount).join(&subpath);
@@ -95,8 +98,8 @@ pub async fn create_share(State(state): State<AppState>, Extension(req): Extensi
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM shares WHERE name = ?").bind(&body.name).fetch_optional(&state.pool).await.unwrap_or(None);
     if exists.is_some() { return Err(ApiError::conflict(trace, "共享名已存在")); }
     let id = new_id(); let now = iso_now();
-    sqlx::query("INSERT INTO shares (id, name, protocol, dataset_id, subpath, comment, read_only, guest_ok, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(&id).bind(&body.name).bind(&body.protocol).bind(&body.dataset_id).bind(&subpath).bind(&body.comment.trim()).bind(if body.read_only { 1 } else { 0 }).bind(if body.guest_ok { 1 } else { 0 }).bind(if body.enabled { 1 } else { 0 }).bind(&now).bind(&now)
+    sqlx::query("INSERT INTO shares (id, name, protocol, dataset_id, subpath, comment, read_only, guest_ok, worm, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&id).bind(&body.name).bind(&body.protocol).bind(&body.dataset_id).bind(&subpath).bind(&body.comment.trim()).bind(if read_only { 1 } else { 0 }).bind(if body.guest_ok { 1 } else { 0 }).bind(if body.worm { 1 } else { 0 }).bind(if body.enabled { 1 } else { 0 }).bind(&now).bind(&now)
         .execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "insert share failed"); internal(trace) })?;
     if let Err(error) = apply_protocol(&state, &body.protocol, trace).await {
         sqlx::query("DELETE FROM shares WHERE id = ?").bind(&id).execute(&state.pool).await.ok();
@@ -110,12 +113,14 @@ pub async fn create_share(State(state): State<AppState>, Extension(req): Extensi
 #[serde(deny_unknown_fields)]
 pub struct ShareUpdateReq {
     pub comment: Option<String>, pub read_only: Option<bool>, pub guest_ok: Option<bool>, pub enabled: Option<bool>, pub subpath: Option<String>,
+    /// 仅用于拒绝事后修改；WORM 只能在创建时开启。
+    pub worm: Option<bool>,
 }
 
 pub async fn update_share(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<ShareUpdateReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "shares.manage")?;
-    let row = sqlx::query("SELECT protocol, dataset_id, subpath, comment, read_only, guest_ok, enabled FROM shares WHERE id = ?").bind(&id)
+    let row = sqlx::query("SELECT protocol, dataset_id, subpath, comment, read_only, guest_ok, worm, enabled FROM shares WHERE id = ?").bind(&id)
         .fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "共享"))?;
     let protocol = row_str(&row, "protocol");
     let dataset_id = row_str(&row, "dataset_id");
@@ -124,11 +129,15 @@ pub async fn update_share(State(state): State<AppState>, Extension(req): Extensi
     let mut read_only = row.try_get::<i64, _>("read_only").unwrap_or(0) != 0;
     let mut guest_ok = row.try_get::<i64, _>("guest_ok").unwrap_or(0) != 0;
     let mut enabled = row.try_get::<i64, _>("enabled").unwrap_or(1) != 0;
+    let worm = row.try_get::<i64, _>("worm").unwrap_or(0) != 0;
+    if let Some(v) = body.worm { if v != worm { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE-CONFIG", "WORM 配置不可变更", "WORM 只能在创建共享文件夹时开启，事后无法开启或关闭")); } }
+    if worm { if let Some(v) = body.enabled { if !v { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE-CONFIG", "WORM 配置不可变更", "WORM 共享不允许禁用，防止通过关闭保护绕过")); } } }
     if let Some(v) = body.subpath { subpath = clean_relative(&v).map_err(|e| ApiError::field(trace, "subpath", e))?; let mount = dataset_mount(&state, &dataset_id, trace).await?; if !Path::new(&mount).join(&subpath).is_dir() { return Err(ApiError::field(trace, "subpath", "共享目录不存在")); } }
     if let Some(v) = body.comment { comment = v.trim().to_string(); }
     if let Some(v) = body.read_only { read_only = v; }
     if let Some(v) = body.guest_ok { guest_ok = v; }
     if let Some(v) = body.enabled { enabled = v; }
+    if worm { read_only = true; guest_ok = false; }
     if protocol != "smb" && guest_ok { return Err(ApiError::field(trace, "guest_ok", "仅 SMB 协议支持来宾访问")); }
     if guest_ok && !read_only { return Err(ApiError::field(trace, "guest_ok", "来宾共享必须为只读")); }
     let now = iso_now();
@@ -143,8 +152,13 @@ pub async fn update_share(State(state): State<AppState>, Extension(req): Extensi
 pub async fn delete_share(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "shares.manage")?;
-    let protocol: Option<String> = sqlx::query_scalar("SELECT protocol FROM shares WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
-    let protocol = protocol.ok_or_else(|| nf(trace, "共享"))?;
+    let row = sqlx::query("SELECT protocol, worm FROM shares WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+    let row = row.ok_or_else(|| nf(trace, "共享"))?;
+    let protocol = row_str(&row, "protocol");
+    // WORM 共享的不可变配置禁止删除，防止通过移除共享绕过保留策略。
+    if row.try_get::<i64, _>("worm").unwrap_or(0) != 0 {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE-CONFIG", "WORM 共享不可变", "启用了 WORM 的共享不能删除"));
+    }
     sqlx::query("DELETE FROM share_acls WHERE share_id = ?").bind(&id).execute(&state.pool).await.ok();
     sqlx::query("DELETE FROM shares WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
     apply_protocol(&state, &protocol, trace).await?;
@@ -162,6 +176,10 @@ pub async fn add_acl(State(state): State<AppState>, Extension(req): Extension<Re
     if !matches!(body.subject_type.as_str(), "user" | "group" | "host") { return Err(ApiError::field(trace, "subject_type", "subject_type 允许 user、group、host")); }
     if !matches!(body.permission.as_str(), "ro" | "rw") { return Err(ApiError::field(trace, "permission", "permission 允许 ro、rw")); }
     if body.subject_id.trim().is_empty() || body.subject_id.len() > 253 { return Err(ApiError::field(trace, "subject_id", "subject_id 不合法")); }
+    if body.subject_type == "host" {
+        let valid_host = body.subject_id == "*" || body.subject_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '/' | '_'));
+        if !valid_host { return Err(ApiError::field(trace, "subject_id", "host 类型仅允许 IP、CIDR 或主机名（不含空格与配置控制字符）")); }
+    }
     let protocol: Option<String> = sqlx::query_scalar("SELECT protocol FROM shares WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
     let protocol = protocol.ok_or_else(|| nf(trace, "共享"))?;
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM share_acls WHERE share_id = ? AND subject_type = ? AND subject_id = ?").bind(&id).bind(&body.subject_type).bind(&body.subject_id).fetch_optional(&state.pool).await.unwrap_or(None);
@@ -240,81 +258,135 @@ async fn apply_fs_acls(state: &AppState, path: &str, acls: &[(String, String, St
     }
 }
 
+
+async fn protocol_cfg(state: &AppState, key: &str) -> Value {
+    let raw: Option<String> = sqlx::query_scalar("SELECT value_json FROM protocol_settings WHERE key = ?").bind(key).fetch_optional(&state.pool).await.unwrap_or(None);
+    raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| match key {
+        "smb" => json!({"enabled": true, "signing": "mandatory", "encryption": true, "multichannel": true, "time_machine": false, "network_discovery": true}),
+        "nfs" => json!({"enabled": true, "nfsv4_1": true, "nfsv3": false, "allowed_cidrs": []}),
+        "webdav" => json!({"enabled": true, "request_body_limit_bytes": 21474836480i64, "read_only": false, "idle_timeout_seconds": 3600}),
+        _ => json!({}),
+    })
+}
+
 async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiResult<()> {
     match protocol {
         "smb" => {
             let shares = share_rows(state, Some("smb"), trace).await?;
-            let mut config = String::from("# Managed by LINAS. Do not edit.\n[global]\n   workgroup = LINAS\n   server string = LINAS NAS\n   security = user\n   map to guest = never\n   load printers = no\n   printing = bsd\n   disable spoolss = yes\n   server min protocol = SMB2_10\n   server multi channel support = yes\n   server role = standalone server\n   passdb backend = tdbsam:/var/lib/linas-samba/private/passdb.tdb\n   private dir = /var/lib/linas-samba/private\n   state directory = /var/lib/linas-samba/state\n   cache directory = /var/lib/linas-samba/cache\n   lock directory = /var/lib/linas-samba/lock\n   usershare max shares = 0\n   log file = /var/log/samba/log.%m\n   max log size = 1000\n");
+            let cfg = protocol_cfg(state, "smb").await;
+            let enabled = cfg["enabled"].as_bool().unwrap_or(true);
+            let signing = match cfg["signing"].as_str().unwrap_or("mandatory") { "auto" => "auto", "disabled" => "no", _ => "mandatory" };
+            let encrypt = if cfg["encryption"].as_bool().unwrap_or(true) { "required" } else { "default" };
+            let multi = if cfg["multichannel"].as_bool().unwrap_or(true) { "yes" } else { "no" };
+            let discovery = if cfg["network_discovery"].as_bool().unwrap_or(true) { "" } else { "   disable netbios = yes\n" };
+            let tm = if cfg["time_machine"].as_bool().unwrap_or(false) { "   fruit:time machine = yes\n   fruit:model = MacSamba\n   vfs objects = fruit streams_xattr\n" } else { "" };
+            let mut config = format!("# Managed by LINAS. Do not edit.\n[global]\n   workgroup = LINAS\n   server string = LINAS NAS\n   security = user\n   map to guest = never\n   load printers = no\n   printing = bsd\n   disable spoolss = yes\n   server min protocol = SMB2_10\n   server signing = {signing}\n   smb encrypt = {encrypt}\n   server multi channel support = {multi}\n{discovery}{tm}   server role = standalone server\n   passdb backend = tdbsam:/var/lib/linas-samba/private/passdb.tdb\n   private dir = /var/lib/linas-samba/private\n   state directory = /var/lib/linas-samba/state\n   cache directory = /var/lib/linas-samba/cache\n   lock directory = /var/lib/linas-samba/lock\n   usershare max shares = 0\n   log file = /var/log/samba/log.%m\n   max log size = 1000\n");
             for share in &shares {
-                if !share["enabled"].as_bool().unwrap_or(false) { continue; }
+                if !enabled || !share["enabled"].as_bool().unwrap_or(false) { continue; }
                 let name = share["name"].as_str().unwrap_or(""); let path = share["path"].as_str().unwrap_or("");
                 let sub = share["subpath"].as_str().unwrap_or("");
                 let full = if sub.is_empty() { path.to_string() } else { format!("{}/{}", path.trim_end_matches('/'), sub) };
                 let acl_rows = sqlx::query("SELECT subject_type, subject_id, permission FROM share_acls WHERE share_id = ?").bind(share["id"].as_str().unwrap_or("")).fetch_all(&state.pool).await.unwrap_or_default();
                 let raw_acls: Vec<(String, String, String)> = acl_rows.into_iter().map(|r| (row_str(&r, "subject_type"), row_str(&r, "subject_id"), row_str(&r, "permission"))).collect();
                 let acls = resolve_acl_names(state, &raw_acls).await;
+                // 默认拒绝：未配置任何用户/组 ACL（且非只读来宾共享）的共享不生成 Samba 配置。
+                let guest_ok = share["guest_ok"].as_bool().unwrap_or(false);
+                let has_user_acl = acls.iter().any(|(t, _, _)| t == "user" || t == "group");
+                if !has_user_acl && !guest_ok { continue; }
                 apply_fs_acls(state, &full, &acls, trace).await;
-                config.push_str(&samba_share_block(name, &full, share["comment"].as_str().unwrap_or(""), share["read_only"].as_bool().unwrap_or(false), share["guest_ok"].as_bool().unwrap_or(false), &acls));
+                let is_worm = share["worm"].as_bool().unwrap_or(false);
+                let ro = share["read_only"].as_bool().unwrap_or(false) || is_worm;
+                config.push_str(&samba_share_block(name, &full, share["comment"].as_str().unwrap_or(""), ro, guest_ok && !is_worm, &acls));
             }
             priv_write_file(state, "/etc/samba/linas/linas.conf", &config, 0o644, trace).await?;
             let check = priv_exec(state, "testparm", &["-s".into(), "/etc/samba/smb.conf".into()], None, trace).await?;
             if !check.ok { return Err(crate::nas_common::bad_cmd_error(trace, "校验 Samba 配置", &check)); }
-            let _ = priv_exec(state, "systemctl", &["enable".into(), "--now".into(), "smbd".into()], None, trace).await;
-            let _ = priv_exec(state, "smbcontrol", &["all".into(), "reload-config".into()], None, trace).await;
+            let enabled_count = if enabled { shares.iter().filter(|s| s["enabled"].as_bool().unwrap_or(false)).count() } else { 0 };
+            if enabled_count > 0 {
+                let units: Vec<String> = if discovery.is_empty() { vec!["enable".into(), "--now".into(), "smbd".into(), "nmbd".into()] } else { vec!["enable".into(), "--now".into(), "smbd".into()] };
+                let _ = priv_exec(state, "systemctl", &units, None, trace).await;
+                let _ = priv_exec(state, "smbcontrol", &["all".into(), "reload-config".into()], None, trace).await;
+            } else {
+                let _ = priv_exec(state, "systemctl", &["disable".into(), "--now".into(), "smbd".into(), "nmbd".into()], None, trace).await;
+            }
             Ok(())
         }
         "nfs" => {
             let shares = share_rows(state, Some("nfs"), trace).await?;
+            let cfg = protocol_cfg(state, "nfs").await;
+            let enabled = cfg["enabled"].as_bool().unwrap_or(true);
+            if cfg["nfsv4_1"].as_bool().unwrap_or(true) != true { return Err(ApiError::field(trace, "nfsv4_1", "NFSv4.1 必须保持启用")); }
+            let allowed_cidrs: Vec<String> = cfg["allowed_cidrs"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            let v3 = cfg["nfsv3"].as_bool().unwrap_or(false);
             let mut config = String::from("# Managed by LINAS. Do not edit.\n");
             for share in &shares {
-                if !share["enabled"].as_bool().unwrap_or(false) { continue; }
+                if !enabled || !share["enabled"].as_bool().unwrap_or(false) { continue; }
                 let path = share["path"].as_str().unwrap_or(""); let sub = share["subpath"].as_str().unwrap_or("");
                 let full = if sub.is_empty() { path.to_string() } else { format!("{}/{}", path.trim_end_matches('/'), sub) };
                 let mut hasher = Sha256::new(); hasher.update(share["id"].as_str().unwrap_or("").as_bytes());
                 let digest = hasher.finalize(); let fsid = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000 + 100_000;
                 let acl_rows = sqlx::query("SELECT subject_type, subject_id, permission FROM share_acls WHERE share_id = ?").bind(share["id"].as_str().unwrap_or("")).fetch_all(&state.pool).await.unwrap_or_default();
                 let acls: Vec<(String, String, String)> = acl_rows.into_iter().map(|r| (row_str(&r, "subject_type"), row_str(&r, "subject_id"), row_str(&r, "permission"))).collect();
-                let hosts: Vec<String> = acls.iter().filter(|(t, _, _)| t == "host").map(|(_, h, _)| safe_conf_value(h)).collect();
+                let mut hosts: Vec<String> = acls.iter().filter(|(t, _, _)| t == "host").map(|(_, h, _)| safe_conf_value(h)).collect();
+                if !allowed_cidrs.is_empty() { hosts.retain(|h| allowed_cidrs.iter().any(|c| c == h)); }
                 let write_hosts: Vec<String> = acls.iter().filter(|(t, _, p)| t == "host" && p == "rw").map(|(_, h, _)| safe_conf_value(h)).collect();
-                let default_ro = share["read_only"].as_bool().unwrap_or(false);
-                let mut entries = Vec::new();
-                if hosts.is_empty() { entries.push((if default_ro { "ro".to_string() } else { "rw".to_string() }, "*".to_string())); }
-                else {
-                    for h in hosts { entries.push((if !default_ro || write_hosts.contains(&h) { "rw".into() } else { "ro".into() }, h)); }
-                }
+                let nfs_worm = share["worm"].as_bool().unwrap_or(false);
+                let new_ro = share["read_only"].as_bool().unwrap_or(false) || nfs_worm;
+                let default_ro = new_ro;
+                // 默认拒绝：未配置 host ACL 的 NFS 共享不导出，绝不回退为 * 全网开放。
+                if hosts.is_empty() { continue; }
+                let mut entries: Vec<(String, String)> = Vec::new();
+                for h in hosts { entries.push((if nfs_worm { "ro".to_string() } else if !default_ro || write_hosts.contains(&h) { "rw".to_string() } else { "ro".to_string() }, h)); }
                 for (mode, host) in entries {
-                    config.push_str(&format!("\"{}\" {}({},sync,no_subtree_check,no_root_squash,fsid={})\n", safe_conf_value(&full), host, mode, fsid));
+                    config.push_str(&format!("\"{}\" {}({},sync,no_subtree_check,root_squash,fsid={})\n", safe_conf_value(&full), host, mode, fsid));
                 }
             }
             priv_write_file(state, "/etc/exports.d/linas.exports", &config, 0o644, trace).await?;
-            let _ = priv_exec(state, "systemctl", &["enable".into(), "--now".into(), "nfs-server".into()], None, trace).await;
-            let out = priv_exec(state, "exportfs", &["-ra".into()], None, trace).await?;
-            if !out.ok { return Err(crate::nas_common::bad_cmd_error(trace, "重载 NFS 导出", &out)); }
+            let nfs_conf = format!("# Managed by LINAS\n[nfsd]\nvers3={}\nvers4.1=y\n", if v3 { "y" } else { "n" });
+            let _ = priv_write_file(state, "/etc/nfs.conf.d/90-linas.conf", &nfs_conf, 0o644, trace).await;
+            let enabled_count = if enabled { shares.iter().filter(|s| s["enabled"].as_bool().unwrap_or(false)).count() } else { 0 };
+            if enabled_count > 0 {
+                let _ = priv_exec(state, "systemctl", &["enable".into(), "--now".into(), "nfs-server".into()], None, trace).await;
+                let out = priv_exec(state, "exportfs", &["-ra".into()], None, trace).await?;
+                if !out.ok { return Err(crate::nas_common::bad_cmd_error(trace, "重载 NFS 导出", &out)); }
+            } else {
+                let _ = priv_exec(state, "systemctl", &["disable".into(), "--now".into(), "nfs-server".into()], None, trace).await;
+                let _ = priv_exec(state, "exportfs", &["-ua".into()], None, trace).await;
+            }
             Ok(())
         }
         "webdav" => {
             let shares = share_rows(state, Some("webdav"), trace).await?;
+            let cfg = protocol_cfg(state, "webdav").await;
+            let enabled = cfg["enabled"].as_bool().unwrap_or(true);
+            let body_limit = cfg["request_body_limit_bytes"].as_i64().unwrap_or(21474836480).clamp(1048576, 21474836480);
+            let read_only = cfg["read_only"].as_bool().unwrap_or(false);
+            let idle = cfg["idle_timeout_seconds"].as_i64().unwrap_or(3600).clamp(60, 86400);
             let _ = priv_exec(state, "rm", &["-rf".into(), "/run/linas/webdav".into()], None, trace).await;
             let _ = priv_exec(state, "mkdir", &["-p".into(), "/run/linas/webdav".into()], None, trace).await;
             let _ = priv_exec(state, "chmod", &["0755".into(), "/run/linas/webdav".into()], None, trace).await;
             let mut any_enabled = 0i64;
             for share in &shares {
-                if !share["enabled"].as_bool().unwrap_or(false) { continue; }
+                if !enabled || !share["enabled"].as_bool().unwrap_or(false) { continue; }
                 any_enabled += 1;
                 let name = share["name"].as_str().unwrap_or("");
                 let base = share["path"].as_str().unwrap_or("");
                 let sub = share["subpath"].as_str().unwrap_or("");
                 let full = if sub.is_empty() { base.to_string() } else { format!("{}/{}", base.trim_end_matches('/'), sub) };
                 if !valid_share_name(name) || !Path::new(&full).is_dir() { continue; }
+                let acl_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM share_acls WHERE share_id = ?").bind(share["id"].as_str().unwrap_or("")).fetch_one(&state.pool).await.unwrap_or(0);
+                if acl_count == 0 { continue; }
                 let link = format!("/run/linas/webdav/{name}");
                 let _ = priv_exec(state, "ln", &["-s".into(), full, link], None, trace).await;
             }
             let _ = priv_exec(state, "chown", &["-R".into(), "985:985".into(), "/run/linas".into()], None, trace).await;
+            let methods = if read_only { "    limit_except GET HEAD OPTIONS PROPFIND { deny all; }\n" } else { "" };
             let config = if any_enabled > 0 {
-                "# Managed by LINAS. Do not edit.\nlocation /webdav/ {\n    auth_request /_linas_webdav_auth;\n    auth_request_set $linas_user $upstream_http_x_linas_user;\n    proxy_pass http://127.0.0.1:8098/;\n    proxy_set_header X-Linas-User $linas_user;\n    proxy_http_version 1.1;\n    proxy_request_buffering off;\n    proxy_read_timeout 3600s;\n    client_max_body_size 20g;\n    dav_methods off;\n}\nlocation = /_linas_webdav_auth {\n    internal;\n    proxy_pass http://127.0.0.1:8443/api/v1/webdav/auth;\n    proxy_pass_request_body off;\n    proxy_set_header Content-Length \"\";\n    proxy_set_header X-Original-URI $request_uri;\n    proxy_set_header X-Original-Method $request_method;\n    proxy_pass_request_headers on;\n}\n".to_string()
+                format!("# Managed by LINAS. Do not edit.\nlocation /webdav/ {{\n    auth_request /_linas_webdav_auth;\n    auth_request_set $linas_user $upstream_http_x_linas_user;\n    proxy_pass http://127.0.0.1:8098/;\n    proxy_set_header X-Linas-User $linas_user;\n    proxy_http_version 1.1;\n    proxy_request_buffering off;\n    proxy_read_timeout {idle}s;\n    client_max_body_size {body_limit};\n    dav_methods off;\n{methods}}}\nlocation = /_linas_webdav_auth {{\n    internal;\n    proxy_pass http://127.0.0.1:8443/api/v1/webdav/auth;\n    proxy_pass_request_body off;\n    proxy_set_header Content-Length \"\";\n    proxy_set_header X-Original-URI $request_uri;\n    proxy_set_header X-Original-Method $request_method;\n    proxy_pass_request_headers on;\n}}\n")
             } else { String::new() };
             priv_write_file(state, "/etc/nginx/conf.d/linas-webdav.conf", &config, 0o644, trace).await?;
-            let _ = priv_exec(state, "systemctl", &["enable".into(), "--now".into(), "linas-webdav.service".into()], None, trace).await;
+            let wd_action = if enabled && any_enabled > 0 { vec!["enable", "--now", "linas-webdav.service"] } else { vec!["disable", "--now", "linas-webdav.service"] };
+            let _ = priv_exec(state, "systemctl", &wd_action.into_iter().map(str::to_string).collect::<Vec<_>>(), None, trace).await;
             let test = priv_exec(state, "nginx", &["-t".into()], None, trace).await?;
             if !test.ok { return Err(crate::nas_common::bad_cmd_error(trace, "校验 Nginx 配置", &test)); }
             let _ = priv_exec(state, "systemctl", &["reload".into(), "nginx".into()], None, trace).await;
@@ -322,15 +394,23 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
         }
         "ftp" => {
             let shares = share_rows(state, Some("ftp"), trace).await?;
-            // Build per-user chroot directories with only the FTP shares exposed.
+            // 每个 FTP 用户只暴露被 ACL 授权的共享；无 ACL 的共享默认不暴露。
             let _ = priv_exec(state, "rm", &["-rf".into(), "/run/linas/ftp".into()], None, trace).await;
             let _ = priv_exec(state, "mkdir", &["-p".into(), "/run/linas/ftp".into()], None, trace).await;
-            let _ = priv_exec(state, "chmod".into(), &["0755".into(), "/run/linas/ftp".into()], None, trace).await;
-            let _ = priv_exec(state, "mkdir".into(), &["-p".into(), "/etc/linas/vsftpd_user_conf".into()], None, trace).await;
-            let active_users = sqlx::query("SELECT username FROM users WHERE status = 'active' ORDER BY username ASC").fetch_all(&state.pool).await.unwrap_or_default();
-            let usernames: Vec<String> = active_users.iter().map(|r| row_str(r, "username")).filter(|u| valid_name(u, 32)).collect();
+            let _ = priv_exec(state, "chmod", &["0755".into(), "/run/linas/ftp".into()], None, trace).await;
+            let _ = priv_exec(state, "mkdir", &["-p".into(), "/etc/linas/vsftpd_user_conf".into()], None, trace).await;
+            let active_rows = sqlx::query("SELECT id, username FROM users WHERE status = 'active' ORDER BY username ASC").fetch_all(&state.pool).await.unwrap_or_default();
+            let active_users: Vec<(String, String)> = active_rows.iter().filter_map(|r| {
+                let username = row_str(r, "username");
+                (valid_name(&username, 32)).then(|| (row_str(r, "id"), username))
+            }).collect();
+            let mut writable: HashMap<String, bool> = active_users.iter().map(|(_, u)| (u.clone(), false)).collect();
+            for (_, user) in &active_users {
+                let dir = format!("/run/linas/ftp/{user}");
+                let _ = priv_exec(state, "mkdir", &["-m".into(), "0755".into(), "-p".into(), dir.clone()], None, trace).await;
+                let _ = priv_exec(state, "chown", &["root:root".into(), dir], None, trace).await;
+            }
             let mut enabled_count = 0usize;
-            let mut any_writable = false;
             for share in &shares {
                 if !share["enabled"].as_bool().unwrap_or(false) { continue; }
                 let name = share["name"].as_str().unwrap_or("");
@@ -338,41 +418,42 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
                 let sub = share["subpath"].as_str().unwrap_or("");
                 let full = if sub.is_empty() { base.to_string() } else { format!("{}/{}", base.trim_end_matches('/'), sub) };
                 if !valid_share_name(name) || !Path::new(&full).is_dir() { continue; }
-                enabled_count += 1;
-                if !share["read_only"].as_bool().unwrap_or(false) { any_writable = true; }
-                for user in &usernames {
-                    let dir = format!("/run/linas/ftp/{user}");
-                    let link = format!("{dir}/{name}");
-                    if Path::new(&dir).is_dir() { let _ = priv_exec(state, "ln", &["-s".into(), full.clone(), link], None, trace).await; }
+                let acl_rows = sqlx::query("SELECT subject_type, subject_id, permission FROM share_acls WHERE share_id = ?").bind(share["id"].as_str().unwrap_or("")).fetch_all(&state.pool).await.unwrap_or_default();
+                let raw_acls: Vec<(String, String, String)> = acl_rows.into_iter().map(|r| (row_str(&r, "subject_type"), row_str(&r, "subject_id"), row_str(&r, "permission"))).collect();
+                if raw_acls.is_empty() { continue; }
+                let resolved = resolve_acl_names(state, &raw_acls).await;
+                apply_fs_acls(state, &full, &resolved, trace).await;
+                let share_readonly = share["read_only"].as_bool().unwrap_or(false) || share["worm"].as_bool().unwrap_or(false);
+                let mut any_user = false;
+                for (uid, username) in &active_users {
+                    let mut permission: Option<&str> = None;
+                    for (kind, subject, perm) in &raw_acls {
+                        let matched = if kind == "user" { subject == uid || subject == username } else if kind == "group" {
+                            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM group_members gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND (g.id = ? OR g.name = ?))")
+                                .bind(uid).bind(subject).bind(subject).fetch_one(&state.pool).await.unwrap_or(false)
+                        } else { false };
+                        if matched { if perm == "rw" { permission = Some("rw"); break; } permission = Some("ro"); }
+                    }
+                    let Some(perm) = permission else { continue; };
+                    any_user = true;
+                    if perm == "rw" && !share_readonly { writable.insert(username.clone(), true); }
+                    let link = format!("/run/linas/ftp/{username}/{name}");
+                    let _ = priv_exec(state, "ln", &["-sfn".into(), full.clone(), link], None, trace).await;
                 }
+                if any_user { enabled_count += 1; }
             }
-            for user in &usernames {
-                let dir = format!("/run/linas/ftp/{user}");
-                let _ = priv_exec(state, "mkdir", &["-m".into(), "0755".into(), "-p".into(), dir.clone()], None, trace).await;
-                // Recreate symlinks after mkdir (mkdir -p is idempotent).
-                let _ = priv_exec(state, "chown", &["root:root".into(), dir.clone()], None, trace).await;
-                let conf = format!("local_root=/run/linas/ftp/{user}\nwrite_enable={}\nchroot_local_user=YES\nallow_writeable_chroot=YES\nssl_enable=YES\nforce_local_logins_ssl=NO\nforce_local_data_ssl=NO\n", if any_writable { "YES" } else { "NO" });
+            for (_, user) in &active_users {
+                let can_write = writable.get(user).copied().unwrap_or(false);
+                let conf = format!("local_root=/run/linas/ftp/{user}\nwrite_enable={}\nchroot_local_user=YES\nallow_writeable_chroot=YES\nssl_enable=YES\nforce_local_logins_ssl=YES\nforce_local_data_ssl=YES\nssl_tlsv1=NO\nssl_tlsv1_1=NO\nssl_tlsv1_2=YES\nssl_sslv2=NO\nssl_sslv3=NO\n", if can_write { "YES" } else { "NO" });
                 let path = format!("/etc/linas/vsftpd_user_conf/{user}");
                 let _ = priv_write_file(state, &path, &conf, 0o644, trace).await;
                 let _ = priv_exec(state, "chown", &["root:root".into(), path], None, trace).await;
             }
-            // Ensure share symlinks exist for all users (mkdir above may have run after link creation).
-            for share in &shares {
-                if !share["enabled"].as_bool().unwrap_or(false) { continue; }
-                let name = share["name"].as_str().unwrap_or("");
-                let base = share["path"].as_str().unwrap_or("");
-                let sub = share["subpath"].as_str().unwrap_or("");
-                let full = if sub.is_empty() { base.to_string() } else { format!("{}/{}", base.trim_end_matches('/'), sub) };
-                if !valid_share_name(name) || !Path::new(&full).is_dir() { continue; }
-                for user in &usernames {
-                    let link = format!("/run/linas/ftp/{user}/{name}");
-                    if !Path::new(&link).exists() { let _ = priv_exec(state, "ln", &["-s".into(), full.clone(), link], None, trace).await; }
-                }
-            }
-            let users_file = usernames.join("\n") + "\n";
+            let users_file = active_users.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>().join("\n") + "\n";
             let _ = priv_write_file(state, "/etc/linas/vsftpd.users", &users_file, 0o644, trace).await;
+            let any_writable = writable.values().any(|v| *v);
             let config = format!(
-                "# Managed by LINAS. Do not edit.\nlisten=YES\nlisten_ipv6=NO\nanonymous_enable=NO\nlocal_enable=YES\nwrite_enable={}\nlocal_umask=022\nchroot_local_user=YES\nallow_writeable_chroot=YES\nuser_config_dir=/etc/linas/vsftpd_user_conf\nuserlist_enable=YES\nuserlist_deny=NO\nuserlist_file=/etc/linas/vsftpd.users\npam_service_name=vsftpd\nssl_enable=YES\nrsa_cert_file=/etc/nginx/tls/linas.crt\nrsa_private_key_file=/etc/nginx/tls/linas.key\nforce_local_logins_ssl=NO\nforce_local_data_ssl=NO\nssl_tlsv1_2=YES\npasv_enable=YES\npasv_min_port=30000\npasv_max_port=30100\nseccomp_sandbox=NO\n",
+                "# Managed by LINAS. Do not edit.\nlisten=YES\nlisten_ipv6=NO\nanonymous_enable=NO\nlocal_enable=YES\nwrite_enable={}\nlocal_umask=022\nchroot_local_user=YES\nallow_writeable_chroot=YES\nuser_config_dir=/etc/linas/vsftpd_user_conf\nuserlist_enable=YES\nuserlist_deny=NO\nuserlist_file=/etc/linas/vsftpd.users\npam_service_name=vsftpd\nssl_enable=YES\nrsa_cert_file=/etc/nginx/tls/linas.crt\nrsa_private_key_file=/etc/nginx/tls/linas.key\nforce_local_logins_ssl=YES\nforce_local_data_ssl=YES\nssl_tlsv1=NO\nssl_tlsv1_1=NO\nssl_tlsv1_2=YES\nssl_sslv2=NO\nssl_sslv3=NO\nrequire_ssl_reuse=NO\npasv_enable=YES\npasv_min_port=30000\npasv_max_port=30100\nseccomp_sandbox=NO\n",
                 if any_writable { "YES" } else { "NO" });
             priv_write_file(state, "/etc/linas/vsftpd.conf", &config, 0o644, trace).await?;
             if enabled_count == 0 {
@@ -394,15 +475,17 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
                 let sub = share["subpath"].as_str().unwrap_or("");
                 let full = if sub.is_empty() { base.to_string() } else { format!("{}/{}", base.trim_end_matches('/'), sub) };
                 if !valid_share_name(name) || !Path::new(&full).is_dir() { continue; }
-                enabled_count += 1;
                 let acl_rows = sqlx::query("SELECT subject_type, subject_id, permission FROM share_acls WHERE share_id = ?").bind(share["id"].as_str().unwrap_or("")).fetch_all(&state.pool).await.unwrap_or_default();
                 let raw_acls: Vec<(String, String, String)> = acl_rows.into_iter().map(|r| (row_str(&r, "subject_type"), row_str(&r, "subject_id"), row_str(&r, "permission"))).collect();
                 let acls = resolve_acl_names(state, &raw_acls).await;
+                if !acls.iter().any(|(t, _, _)| t == "user" || t == "group") { continue; }
                 apply_fs_acls(state, &full, &acls, trace).await;
+                enabled_count += 1;
                 let mut block = format!("\n[{}]\npath = {}\nread only = {}\n", safe_conf_value(name), safe_conf_value(&full), if share["read_only"].as_bool().unwrap_or(false) { "yes" } else { "no" });
-                let users: Vec<String> = acls.iter().filter(|(t, _, _)| t == "user").map(|(_, s, _)| safe_conf_value(s)).collect();
-                let rw: Vec<String> = acls.iter().filter(|(t, _, p)| t == "user" && p == "rw").map(|(_, s, _)| safe_conf_value(s)).collect();
-                if !users.is_empty() { block.push_str(&format!("valid users = {}\n", users.join(", "))); }
+                let mut users: Vec<String> = acls.iter().filter(|(t, _, _)| t == "user").map(|(_, s, _)| safe_conf_value(s)).collect();
+                for (t, s, _) in &acls { if t == "group" { let g = format!("@{}", safe_conf_value(s)); if !users.contains(&g) { users.push(g); } } }
+                let rw: Vec<String> = acls.iter().filter(|(_, _, p)| p == "rw").map(|(t, s, _)| if t == "group" { format!("@{}", safe_conf_value(s)) } else { safe_conf_value(s) }).collect();
+                block.push_str(&format!("valid users = {}\n", users.join(", ")));
                 if !rw.is_empty() { block.push_str(&format!("rwlist = {}\n", rw.join(", "))); }
                 config.push_str(&block);
             }
@@ -447,8 +530,14 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
                 let acls = resolve_acl_names(state, &raw_acls).await;
                 apply_fs_acls(state, &full, &acls, trace).await;
                 let mut allowed: Vec<String> = acls.iter().filter(|(t, _, _)| t == "user").map(|(_, s, _)| s.clone()).filter(|u| users.contains(u)).collect();
-                if allowed.is_empty() { allowed = users.clone(); }
-                if allowed.is_empty() { continue; } // no account can authenticate yet
+                for (kind, subject, _) in &acls {
+                    if kind == "group" {
+                        let members: Vec<String> = sqlx::query_scalar("SELECT u.username FROM group_members gm JOIN groups g ON g.id = gm.group_id JOIN users u ON u.id = gm.user_id WHERE u.status = 'active' AND (g.id = ? OR g.name = ?)")
+                            .bind(subject).bind(subject).fetch_all(&state.pool).await.unwrap_or_default();
+                        for m in members { if users.contains(&m) && !allowed.contains(&m) { allowed.push(m); } }
+                    }
+                }
+                if allowed.is_empty() { continue; } // 默认拒绝：未匹配到 ACL 用户的共享不生成 rsync 配置
                 config.push_str(&format!("\n[{}]\npath = {}\ncomment = {}\nread only = {}\nauth users = {}\n", safe_conf_value(name), safe_conf_value(&full), safe_conf_value(share["comment"].as_str().unwrap_or("")), if share["read_only"].as_bool().unwrap_or(false) { "yes" } else { "no" }, allowed.join(",")));
             }
             priv_write_file(state, "/etc/linas/rsyncd.conf", &config, 0o644, trace).await?;
@@ -487,4 +576,173 @@ pub async fn protocol_status(State(state): State<AppState>, Extension(req): Exte
         services.push(json!({"name": name, "state": state_text}));
     }
     Ok(Json(json!({"services": services})))
+}
+
+// ---------------- A-16 protocol global settings/service/sessions ----------------
+
+fn is_local_or_private_cidr(c: &str) -> bool {
+    let Some((addr, prefix)) = c.split_once('/') else { return false; };
+    let Ok(ip) = addr.parse::<std::net::IpAddr>() else { return false; };
+    let Ok(p) = prefix.parse::<u8>() else { return false; };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if p > 32 || p == 0 { return false; }
+            let o = v4.octets();
+            o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254) || o[0] == 127
+        }
+        std::net::IpAddr::V6(v6) => {
+            if p > 128 || p == 0 { return false; }
+            let seg = v6.segments();
+            (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 || v6.is_loopback()
+        }
+    }
+}
+
+pub async fn get_protocol_settings(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    Ok(Json(json!({
+        "smb": protocol_cfg(&state, "smb").await,
+        "nfs": protocol_cfg(&state, "nfs").await,
+        "webdav": protocol_cfg(&state, "webdav").await,
+    })))
+}
+
+pub async fn put_protocol_settings(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(protocol): AxPath<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    if !matches!(protocol.as_str(), "smb" | "nfs" | "webdav") { return Err(ApiError::field(trace, "protocol", "protocol 允许 smb、nfs、webdav")); }
+    let obj = body.as_object().ok_or_else(|| ApiError::field(trace, "body", "设置必须是 JSON 对象"))?;
+    let allowed: &[&str] = match protocol.as_str() {
+        "smb" => &["enabled", "signing", "encryption", "multichannel", "time_machine", "network_discovery"],
+        "nfs" => &["enabled", "nfsv4_1", "nfsv3", "confirm_nfsv3", "allowed_cidrs"],
+        _ => &["enabled", "request_body_limit_bytes", "read_only", "idle_timeout_seconds"],
+    };
+    for k in obj.keys() { if !allowed.contains(&k.as_str()) { return Err(ApiError::field(trace, k, "不支持的协议配置项")); } }
+    let mut cfg = protocol_cfg(&state, &protocol).await;
+    match protocol.as_str() {
+        "smb" => {
+            if let Some(v) = obj.get("enabled") { if let Some(b) = v.as_bool() { cfg["enabled"] = json!(b); } else { return Err(ApiError::field(trace, "enabled", "必须是布尔值")); } }
+            if let Some(v) = obj.get("signing") { let s = v.as_str().unwrap_or(""); if !matches!(s, "mandatory" | "auto" | "disabled") { return Err(ApiError::field(trace, "signing", "signing 允许 mandatory、auto、disabled")); } cfg["signing"] = json!(s); }
+            for key in ["encryption", "multichannel", "time_machine", "network_discovery"] {
+                if let Some(v) = obj.get(key) { let b = v.as_bool().ok_or_else(|| ApiError::field(trace, key, "必须是布尔值"))?; cfg[key] = json!(b); }
+            }
+        }
+        "nfs" => {
+            if let Some(v) = obj.get("enabled") { cfg["enabled"] = json!(v.as_bool().ok_or_else(|| ApiError::field(trace, "enabled", "必须是布尔值"))?); }
+            if let Some(v) = obj.get("nfsv4_1") { if v.as_bool() != Some(true) { return Err(ApiError::field(trace, "nfsv4_1", "NFSv4.1 必须保持启用")); } cfg["nfsv4_1"] = json!(true); }
+            if let Some(v) = obj.get("nfsv3") {
+                let enabled = v.as_bool().ok_or_else(|| ApiError::field(trace, "nfsv3", "必须是布尔值"))?;
+                if enabled && obj.get("confirm_nfsv3").and_then(Value::as_bool) != Some(true) { return Err(ApiError::field(trace, "confirm_nfsv3", "启用 NFSv3 必须显式确认其安全风险（无强制加密、依赖来源控制）")); }
+                cfg["nfsv3"] = json!(enabled);
+            }
+            if let Some(v) = obj.get("allowed_cidrs") {
+                let arr = v.as_array().ok_or_else(|| ApiError::field(trace, "allowed_cidrs", "必须是数组"))?;
+                if arr.len() > 64 { return Err(ApiError::field(trace, "allowed_cidrs", "最多 64 个允许网段")); }
+                let mut out: Vec<String> = Vec::new();
+                for x in arr {
+                    let c = x.as_str().ok_or_else(|| ApiError::field(trace, "allowed_cidrs", "网段必须是字符串"))?.trim();
+                    if c == "0.0.0.0/0" || c == "::/0" { return Err(ApiError::field(trace, "allowed_cidrs", "禁止允许 0.0.0.0/0 或 ::/0")); }
+                    if !is_local_or_private_cidr(c) { return Err(ApiError::field(trace, "allowed_cidrs", format!("仅允许 RFC1918/RFC4193/链路本地/回环网段，拒绝：{c}"))); }
+                    if !out.iter().any(|o| o == c) { out.push(c.to_string()); }
+                }
+                cfg["allowed_cidrs"] = json!(out);
+            }
+        }
+        _ => {
+            if let Some(v) = obj.get("enabled") { cfg["enabled"] = json!(v.as_bool().ok_or_else(|| ApiError::field(trace, "enabled", "必须是布尔值"))?); }
+            if let Some(v) = obj.get("read_only") { cfg["read_only"] = json!(v.as_bool().ok_or_else(|| ApiError::field(trace, "read_only", "必须是布尔值"))?); }
+            if let Some(v) = obj.get("request_body_limit_bytes") { let n = v.as_i64().ok_or_else(|| ApiError::field(trace, "request_body_limit_bytes", "必须是整数"))?; if !(1_048_576..=21_474_836_480).contains(&n) { return Err(ApiError::field(trace, "request_body_limit_bytes", "请求体上限必须在 1 MiB–20 GiB")); } cfg["request_body_limit_bytes"] = json!(n); }
+            if let Some(v) = obj.get("idle_timeout_seconds") { let n = v.as_i64().ok_or_else(|| ApiError::field(trace, "idle_timeout_seconds", "必须是整数"))?; if !(60..=86400).contains(&n) { return Err(ApiError::field(trace, "idle_timeout_seconds", "空闲超时必须在 60–86400 秒")); } cfg["idle_timeout_seconds"] = json!(n); }
+            cfg["require_https"] = json!(true);
+        }
+    }
+    let now = iso_now();
+    sqlx::query("INSERT INTO protocol_settings (key, value_json, updated_by, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_by = excluded.updated_by, updated_at = excluded.updated_at")
+        .bind(&protocol).bind(cfg.to_string()).bind(&ctx.user.id).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    apply_protocol(&state, &protocol, trace).await?;
+    audit_action(&state, &headers, &ctx, "shares.protocol.settings", "protocol_settings", Some(&protocol), cfg.clone()).await;
+    Ok(Json(json!({"protocol": protocol, "settings": cfg, "reloaded": true})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtocolAction { pub action: String }
+pub async fn protocol_service_action(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(protocol): AxPath<String>, NasJson(body): NasJson<ProtocolAction>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    if !matches!(protocol.as_str(), "smb" | "nfs" | "webdav") { return Err(ApiError::field(trace, "protocol", "protocol 允许 smb、nfs、webdav")); }
+    if !matches!(body.action.as_str(), "start" | "stop" | "reload") { return Err(ApiError::field(trace, "action", "action 允许 start、stop、reload")); }
+    if body.action == "start" || body.action == "stop" {
+        let mut cfg = protocol_cfg(&state, &protocol).await; cfg["enabled"] = json!(body.action == "start");
+        let now = iso_now();
+        sqlx::query("INSERT INTO protocol_settings (key, value_json, updated_by, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_by = excluded.updated_by, updated_at = excluded.updated_at")
+            .bind(&protocol).bind(cfg.to_string()).bind(&ctx.user.id).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    }
+    apply_protocol(&state, &protocol, trace).await?;
+    if protocol == "nfs" && body.action != "stop" { let _ = priv_exec(&state, "systemctl", &["restart".into(), "nfs-server".into()], None, trace).await; }
+    audit_action(&state, &headers, &ctx, "shares.protocol.service", "protocol_settings", Some(&protocol), json!({"action": body.action})).await;
+    Ok(Json(json!({"protocol": protocol, "action": body.action, "done": true})))
+}
+
+fn parse_smb_sessions(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 || cols[0] == "PID" || cols[0].starts_with('-') { continue; }
+        let pid = cols[0]; let user = cols[1]; let machine = cols[2];
+        if !pid.chars().all(|c| c.is_ascii_digit()) { continue; }
+        out.push(json!({"id": format!("smb-{pid}"), "protocol": "smb", "pid": pid, "user": user, "client": machine, "connected_at": null}));
+    }
+    out
+}
+
+async fn tcp_sessions(protocol: &str, port: u16) -> Vec<Value> {
+    let out = tokio::process::Command::new("ss").args(["-tnH", &format!("( sport = :{port} )")]).output().await;
+    let mut items = Vec::new();
+    if let Ok(out) = out {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 5 { continue; }
+            let peer = cols[4];
+            if let Some((ip, p)) = peer.rsplit_once(':') {
+                items.push(json!({"id": format!("tcp-{ip}_{}", p.replace(']', "")), "protocol": protocol, "client": ip, "client_port": p.replace(']', ""), "state": cols[0]}));
+            }
+        }
+    }
+    items
+}
+
+pub async fn list_protocol_sessions(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let smb_out = tokio::process::Command::new("smbstatus").arg("-b").output().await;
+    let smb = smb_out.ok().map(|o| parse_smb_sessions(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+    let mut items = smb;
+    items.extend(tcp_sessions("nfs", 2049).await);
+    items.extend(tcp_sessions("webdav", 8098).await);
+    Ok(Json(json!({"items": items})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisconnectSessionReq { pub confirm: String }
+pub async fn disconnect_protocol_session(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(session_id): AxPath<String>, NasJson(body): NasJson<DisconnectSessionReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
+    if body.confirm != "DISCONNECT SESSION" { return Err(ApiError::field(trace, "confirm", "确认文本必须为 DISCONNECT SESSION")); }
+    if let Some(pid) = session_id.strip_prefix("smb-") {
+        if !pid.chars().all(|c| c.is_ascii_digit()) { return Err(ApiError::field(trace, "session_id", "会话 ID 非法")); }
+        let list = tokio::process::Command::new("smbstatus").arg("-b").output().await;
+        let sessions = list.ok().map(|o| parse_smb_sessions(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+        let Some(session) = sessions.iter().find(|s| s["id"].as_str() == Some(session_id.as_str())) else { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-SESSION-NOT-FOUND", "会话不存在", "该 SMB 会话可能已结束")); };
+        let client = session["client"].as_str().unwrap_or("").to_string();
+        let out = priv_exec(&state, "smbcontrol", &[pid.to_string(), "close-ip".into(), client.clone()], None, trace).await?;
+        if !out.ok { return Err(crate::nas_common::bad_cmd_error(trace, "断开 SMB 会话", &out)); }
+        audit_action(&state, &headers, &ctx, "shares.session.disconnect", "protocol_session", Some(&session_id), json!({"protocol": "smb", "pid": pid, "client": client})).await;
+        return Ok(Json(json!({"disconnected": true, "session_id": session_id, "protocol": "smb"})));
+    }
+    let Some(rest) = session_id.strip_prefix("tcp-") else { return Err(ApiError::field(trace, "session_id", "会话 ID 格式非法")); };
+    let Some((ip, port)) = rest.rsplit_once('_') else { return Err(ApiError::field(trace, "session_id", "会话 ID 格式非法")); };
+    if ip.parse::<std::net::IpAddr>().is_err() || port.parse::<u16>().is_err() { return Err(ApiError::field(trace, "session_id", "会话 ID 格式非法")); }
+    let args = vec!["-K".into(), "dst".into(), ip.to_string(), "dport".into(), "=".into(), port.to_string()];
+    let out = priv_exec(&state, "ss", &args, None, trace).await?;
+    if !out.ok { return Err(crate::nas_common::bad_cmd_error(trace, "断开协议会话", &out)); }
+    audit_action(&state, &headers, &ctx, "shares.session.disconnect", "protocol_session", Some(&session_id), json!({"client": ip, "port": port})).await;
+    Ok(Json(json!({"disconnected": true, "session_id": session_id, "client": ip})))
 }
