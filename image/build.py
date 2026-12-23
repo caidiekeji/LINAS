@@ -146,7 +146,7 @@ def ensure_base() -> None:
             first_lba, last_lba = struct.unpack_from("<QQ", entry, 32)
         skip_mib = first_lba * 512 // MIB
         count_mib = ((last_lba - first_lba + 1) * 512 + MIB - 1) // MIB
-        run(["dd", "if", disk_raw, "of", rootfs, "bs=1M", f"skip={skip_mib}",
+        run(["dd", f"if={disk_raw}", f"of={rootfs}", "bs=1M", f"skip={skip_mib}",
              f"count={count_mib}", "status=none"])
     EXTRACT.mkdir(parents=True, exist_ok=True)
     artifacts = {
