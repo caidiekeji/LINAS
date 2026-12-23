@@ -24,6 +24,7 @@ docker run --rm \
   -e DEBIAN_FRONTEND=noninteractive \
   -e KERNEL_VERSION="${KERNEL_VERSION}" \
   debian:trixie bash -euxo pipefail -c '
+    rm -f /etc/apt/apt.conf.d/docker-clean
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources
     cat > /etc/apt/sources.list.d/linas-ci.list <<'EOF_SOURCES'
 deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian trixie main contrib non-free-firmware
