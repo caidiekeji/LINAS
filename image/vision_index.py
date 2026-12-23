@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """LINAS local vision indexing worker. Reads one image path per stdin line and emits one JSON line per image."""
 import json, os, sys
+try:
+    import sqlite3
+except Exception:
+    sqlite3 = None
 import numpy as np
 import cv2
 import onnxruntime as ort
@@ -66,6 +70,16 @@ def faces(img, w, h):
             continue
     return out
 
+HOST_DB = os.environ.get("LINAS_HOST_DB_PATH", "")
+def index_paused():
+    if not HOST_DB or sqlite3 is None: return False
+    try:
+        with sqlite3.connect(f"file:{HOST_DB}?mode=ro", uri=True, timeout=1) as con:
+            row = con.execute("SELECT value FROM system_settings WHERE key = 'ai.index_paused'").fetchone()
+            return bool(row and json.loads(row[0]) is True)
+    except Exception:
+        return False
+
 for line in sys.stdin:
     path = line.rstrip("\n")
     if not path: continue
@@ -80,3 +94,5 @@ for line in sys.stdin:
         result["error"] = str(e)[:300]
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+    if index_paused():
+        break

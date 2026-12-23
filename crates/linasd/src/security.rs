@@ -432,6 +432,16 @@ pub async fn audit_anchor_tick(state: &AppState) {
 }
 
 pub async fn spawn_background(state: AppState) {
+    let cast_state = state.clone();
+    tokio::spawn(async move {
+        let mut cast_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop { cast_tick.tick().await; crate::p4::dlna_cast_tick(&cast_state).await; }
+    });
+    let fan_state = state.clone();
+    tokio::spawn(async move {
+        let mut fan_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop { fan_tick.tick().await; crate::p5::fans_policy_tick(&fan_state).await; }
+    });
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
@@ -455,7 +465,6 @@ pub async fn spawn_background(state: AppState) {
             crate::security_ext::audit_retention_tick(&state).await;
             crate::config_backup::verify_plans_tick(&state).await;
             crate::p5::shell_tasks_tick(&state).await;
-            crate::p5::fans_policy_tick(&state).await;
             crate::p5::install_schedules_tick(&state).await;
             crate::p5::metrics_retention_tick(&state).await;
             crate::p5::offline_sync_tick(&state).await;

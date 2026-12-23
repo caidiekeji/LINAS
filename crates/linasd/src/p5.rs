@@ -1,6 +1,6 @@
 //! P5 completion: monitoring WS/export/retention, alert & notification governance, shell tasks, fan policies,
 //! scheduled installs, emergency owner reset, privacy outbound/data map/offline firewall.
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 use axum::{Extension, Json, extract::{Path as AxPath, Query, State, ws::{WebSocket, WebSocketUpgrade, Message}}, http::{HeaderMap, StatusCode, header}, response::{IntoResponse, Response}};
 use axum::body::Body;
 use serde::Deserialize;
@@ -303,93 +303,455 @@ fn hwmon_fans()->Vec<(String,String,i64,i64)>{
     }
     out
 }
-fn preset_pwm(preset:&str)->i64{ match preset{"silent"=>64,"performance"=>220,_=>140} }
+fn preset_pwm(preset: &str) -> i64 { match preset { "silent" => 64, "performance" => 220, _ => 140 } }
+fn pct_to_pwm(pct: i64) -> i64 { ((pct * 255 + 50) / 100).clamp(0, 255) }
+fn preset_curve(preset: &str) -> Vec<Value> {
+    let pts: &[(i64, i64)] = match preset {
+        "silent" => &[(30, 30), (45, 30), (65, 70), (75, 100), (90, 100)],
+        "performance" => &[(30, 50), (40, 50), (60, 100), (90, 100)],
+        _ => &[(30, 35), (40, 35), (65, 80), (75, 100), (90, 100)],
+    };
+    pts.iter().map(|(t, pct)| json!({"temp_c": t, "pwm": pct_to_pwm(*pct)})).collect()
+}
+fn parse_curve(raw: &[Value], t: &str) -> ApiResult<Vec<Value>> {
+    if raw.len() < 2 || raw.len() > 6 { return Err(ApiError::field(t, "curve", "曲线需要 2–6 个温度点")); }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut prev_t = i64::MIN;
+    let mut prev_p = i64::MIN;
+    for p in raw {
+        let tc = p.get("temp_c").or_else(|| p.get("temp")).and_then(Value::as_i64).ok_or_else(|| ApiError::field(t, "curve", "曲线点缺少 temp_c"))?;
+        if !(30..=90).contains(&tc) { return Err(ApiError::field(t, "curve", "温度点允许 30–90°C")); }
+        let pwm = if let Some(duty) = p.get("duty_pct").and_then(Value::as_i64) {
+            if !(20..=100).contains(&duty) { return Err(ApiError::field(t, "curve", "占空比允许 20%–100%")); }
+            pct_to_pwm(duty)
+        } else {
+            let pwm = p.get("pwm").and_then(Value::as_i64).ok_or_else(|| ApiError::field(t, "curve", "曲线点缺少 pwm 或 duty_pct"))?;
+            if !(20..=255).contains(&pwm) { return Err(ApiError::field(t, "curve", "占空比允许 20%–100%（51–255）")); }
+            pwm
+        };
+        if tc <= prev_t { return Err(ApiError::field(t, "curve", "温度点必须严格递增")); }
+        if pwm < prev_p { return Err(ApiError::field(t, "curve", "占空比必须随温度单调不减")); }
+        prev_t = tc; prev_p = pwm;
+        out.push(json!({"temp_c": tc, "pwm": pwm}));
+    }
+    Ok(out)
+}
+fn eval_curve(curve: &[Value], temp_c: i64) -> i64 {
+    let pts: Vec<(i64, i64)> = curve.iter().filter_map(|p| Some((p.get("temp_c")?.as_i64()?, p.get("pwm")?.as_i64()?))).collect();
+    if pts.is_empty() { return 140; }
+    if temp_c <= pts[0].0 { return pts[0].1; }
+    for w in pts.windows(2) {
+        let (t0, p0) = w[0]; let (t1, p1) = w[1];
+        if temp_c <= t1 { return (p0 as f64 + (temp_c - t0) as f64 / (t1 - t0).max(1) as f64 * (p1 - p0) as f64).round() as i64; }
+    }
+    pts.last().map(|p| p.1).unwrap_or(140)
+}
+fn safe_mode_pwm(temp_c: i64) -> i64 {
+    if temp_c >= 85 { 255 } else if temp_c <= 60 { pct_to_pwm(50) } else { (pct_to_pwm(50) as f64 + (temp_c - 60) as f64 / 25.0 * (255 - pct_to_pwm(50)) as f64).round() as i64 }
+}
+fn max_temp_now() -> Option<i64> { hwmon_temps().iter().map(|x| x.2).max() }
+async fn apply_policy_raw(state: &AppState, chip: &str, fan: &str, mode: &str, manual_pwm: i64, curve: &[Value], min_pwm: i64, max_pwm: i64, temp_c: i64, t: &str) -> ApiResult<i64> {
+    let pwm_path = format!("/sys/class/hwmon/{chip}/{fan}");
+    if !std::path::Path::new(&pwm_path).exists() { return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-HW-UNSUPPORTED", "PWM 不可控制", "该主板未暴露可写 PWM 通道")); }
+    let en = format!("/sys/class/hwmon/{chip}/{}_enable", fan.trim_start_matches("pwm"));
+    match mode {
+        "auto" => {
+            if std::path::Path::new(&en).exists() { priv_write_file(state, &en, "2", 0o644, t).await.map_err(|_| ApiError::new(t, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-FAN-WRITE", "恢复固件自动失败", "写入 pwm_enable=2 失败"))?; }
+            Ok(-1)
+        }
+        "manual" | "curve" => {
+            let target = if mode == "manual" { manual_pwm } else if temp_c >= 85 { 255 } else { eval_curve(curve, temp_c) };
+            let target = target.clamp(min_pwm, max_pwm).clamp(0, 255);
+            if std::path::Path::new(&en).exists() { priv_write_file(state, &en, "1", 0o644, t).await.map_err(|_| ApiError::new(t, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-FAN-WRITE", "写入 PWM 使能失败", "写入 pwm_enable=1 失败，保持原策略"))?; }
+            if let Err(_) = priv_write_file(state, &pwm_path, &target.to_string(), 0o644, t).await {
+                if std::path::Path::new(&en).exists() { let _ = priv_write_file(state, &en, "2", 0o644, t).await; }
+                return Err(ApiError::new(t, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-FAN-WRITE", "写入 PWM 失败，已恢复原策略", format!("写入 {pwm_path}={target} 失败，已尝试交还固件自动")));
+            }
+            Ok(target)
+        }
+        _ => Err(ApiError::field(t, "mode", "mode 允许 auto、manual、curve")),
+    }
+}
 pub async fn list_fan_policies(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"monitor.read")?; let control_enabled=get_setting(&state.pool,"fans.control_enabled").await.and_then(|v|v.as_bool()).unwrap_or(false); let temps=hwmon_temps(); let max_temp=temps.iter().map(|x|x.2).max(); let rows=sqlx::query("SELECT chip,fan,mode,preset,curve_json,min_pwm,max_pwm,temp_threshold_c,updated_by,updated_at FROM fan_policies ORDER BY chip,fan").fetch_all(&state.pool).await.map_err(|_|internal(t))?;
-    let fans=hwmon_fans(); let items:Vec<Value>=fans.iter().map(|(chip,fan,rpm,pwm)|{ let row=rows.iter().find(|r|row_str(r,"chip")==*chip&&row_str(r,"fan")==*fan); json!({"chip":chip,"fan":fan,"controllable":*pwm>=0,"rpm":rpm,"pwm":if *pwm>=0{Some(*pwm)}else{None},"policy":row.map(|r|json!({"mode":row_str(r,"mode"),"preset":row_str(r,"preset"),"curve":serde_json::from_str::<Value>(&row_str(r,"curve_json")).unwrap_or(json!([])),"min_pwm":r.try_get::<i64,_>("min_pwm").unwrap_or(0),"max_pwm":r.try_get::<i64,_>("max_pwm").unwrap_or(255),"temp_threshold_c":r.try_get::<i64,_>("temp_threshold_c").unwrap_or(75),"updated_by":row_str(r,"updated_by"),"updated_at":row_str(r,"updated_at")}))}) }).collect();
-    Ok(Json(json!({"control_enabled":control_enabled,"max_temp_c":max_temp,"fans":items,"safety":{"cpu_force_full_c":85,"disk_force_full_c":60,"read_failure_seconds":10,"min_curve_points":2,"max_curve_points":6}})))
+    let t = &req.0; require_cap(&ctx, t, "monitor.read")?;
+    let control_enabled = get_setting(&state.pool, "fans.control_enabled").await.and_then(|v| v.as_bool()).unwrap_or(false);
+    let safe_mode = get_setting(&state.pool, "fans.safe_mode").await.and_then(|v| v.as_bool()).unwrap_or(false);
+    let temps = hwmon_temps(); let max_temp = temps.iter().map(|x| x.2).max();
+    let rows = sqlx::query("SELECT chip,fan,mode,preset,curve_json,min_pwm,max_pwm,temp_threshold_c,hysteresis_c,manual_pwm,last_pwm,last_temp_c,applied_status,applied_error,last_applied_at,updated_by,updated_at FROM fan_policies ORDER BY chip,fan").fetch_all(&state.pool).await.map_err(|_| internal(t))?;
+    let tests = sqlx::query("SELECT chip,fan,pwm,started_at,ends_at,started_by FROM fan_tests ORDER BY started_at").fetch_all(&state.pool).await.unwrap_or_default();
+    let fans = hwmon_fans();
+    let items: Vec<Value> = fans.iter().map(|(chip, fan, rpm, pwm)| {
+        let row = rows.iter().find(|r| row_str(r, "chip") == *chip && row_str(r, "fan") == *fan);
+        let test = tests.iter().find(|r| row_str(r, "chip") == *chip && row_str(r, "fan") == *fan);
+        json!({
+            "chip": chip, "fan": fan, "controllable": *pwm >= 0, "rpm": rpm, "pwm": if *pwm >= 0 { Some(*pwm) } else { None },
+            "test": test.map(|r| json!({"pwm": r.try_get::<i64,_>("pwm").unwrap_or(0), "started_at": row_str(r, "started_at"), "ends_at": row_str(r, "ends_at"), "started_by": row_str(r, "started_by")})),
+            "policy": row.map(|r| json!({
+                "mode": row_str(r, "mode"), "preset": row_str(r, "preset"),
+                "curve": serde_json::from_str::<Value>(&row_str(r, "curve_json")).unwrap_or(json!([])),
+                "min_pwm": r.try_get::<i64,_>("min_pwm").unwrap_or(51), "max_pwm": r.try_get::<i64,_>("max_pwm").unwrap_or(255),
+                "temp_threshold_c": r.try_get::<i64,_>("temp_threshold_c").unwrap_or(75), "hysteresis_c": r.try_get::<i64,_>("hysteresis_c").unwrap_or(3),
+                "manual_pwm": r.try_get::<i64,_>("manual_pwm").unwrap_or(140), "last_pwm": r.try_get::<Option<i64>,_>("last_pwm").ok().flatten(),
+                "last_temp_c": r.try_get::<Option<i64>,_>("last_temp_c").ok().flatten(), "applied_status": row_str(r, "applied_status"),
+                "applied_error": row_opt_str(r, "applied_error"), "last_applied_at": row_opt_str(r, "last_applied_at"),
+                "updated_by": row_str(r, "updated_by"), "updated_at": row_str(r, "updated_at")
+            }))
+        })
+    }).collect();
+    Ok(Json(json!({"control_enabled": control_enabled, "safe_mode": safe_mode, "max_temp_c": max_temp, "fans": items,
+        "safety": {"cpu_force_full_c": 85, "disk_force_full_c": 60, "read_failure_seconds": 10, "min_curve_points": 2, "max_curve_points": 6, "hysteresis_min_c": 2, "hysteresis_max_c": 10}})))
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FanPolicyReq { pub mode:String, #[serde(default)] pub preset:Option<String>, #[serde(default)] pub curve:Option<Vec<Value>>, #[serde(default)] pub min_pwm:Option<i64>, #[serde(default)] pub max_pwm:Option<i64>, #[serde(default)] pub temp_threshold_c:Option<i64>, #[serde(default)] pub confirm:Option<String> }
-pub async fn put_fan_policy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath((chip,fan)): AxPath<(String,String)>, NasJson(b): NasJson<FanPolicyReq>) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"system.manage")?; if ctx.effective_role!=crate::auth::Role::Owner{return Err(ApiError::forbidden(t,"LINAS-OWNER-REQUIRED","仅所有者可修改风扇策略"));}
-    if !chip.strip_prefix("hwmon").is_some_and(|n|!n.is_empty()&&n.chars().all(|c|c.is_ascii_digit()))||!fan.strip_prefix("pwm").is_some_and(|n|!n.is_empty()&&n.chars().all(|c|c.is_ascii_digit())){return Err(ApiError::field(t,"fan","风扇 PWM 路径不合法"));}
-    if !std::path::Path::new(&format!("/sys/class/hwmon/{chip}/{fan}")).exists(){return Err(nf(t,"PWM 控制点"));}
-    if !matches!(b.mode.as_str(),"auto"|"manual"|"curve"){return Err(ApiError::field(t,"mode","mode 允许 auto、manual、curve"));}
-    let preset=b.preset.unwrap_or_else(||"balanced".into()); if !matches!(preset.as_str(),"silent"|"balanced"|"performance"|"custom"){return Err(ApiError::field(t,"preset","preset 不合法"));}
-    let enabled=get_setting(&state.pool,"fans.control_enabled").await.and_then(|v|v.as_bool()).unwrap_or(false);
-    if b.mode!="auto"&&!enabled{return Err(ApiError::new(t,StatusCode::CONFLICT,"LINAS-FANS-DISABLED","风扇控制总开关未开启","请先开启风扇控制总开关并确认风险"));}
-    let mut curve=b.curve.unwrap_or_default(); if curve.is_empty(){ let base=match preset.as_str(){"silent"=>[("30",40),("50",60),("70",160),("85",255)],"performance"=>[("30",80),("50",140),("65",220),("80",255)],_=>[("30",60),("50",110),("65",180),("80",255)]}; curve=base.iter().map(|(t,p)|json!({"temp_c":t.parse::<i64>().unwrap_or(50),"pwm":p})).collect(); }
-    if b.mode=="curve" { if curve.len()<2||curve.len()>6{return Err(ApiError::field(t,"curve","曲线需要 2–6 个温度点"));} let mut prev_t=-1; let mut prev_p=-1; for p in &curve { let tc=p["temp_c"].as_i64().unwrap_or(-1); let pwm=p["pwm"].as_i64().unwrap_or(-1); if !(30..=90).contains(&tc){return Err(ApiError::field(t,"curve","温度点允许 30–90°C"));} if !(20..=255).contains(&pwm){return Err(ApiError::field(t,"curve","占空比允许 20%–100%（51–255）"));} if tc<=prev_t{return Err(ApiError::field(t,"curve","温度点必须严格递增"));} if pwm<prev_p{return Err(ApiError::field(t,"curve","占空比必须随温度单调不减"));} prev_t=tc; prev_p=pwm; } }
-    let min_pwm=b.min_pwm.unwrap_or(51).clamp(0,255); let max_pwm=b.max_pwm.unwrap_or(255).clamp(0,255); let threshold=b.temp_threshold_c.unwrap_or(75); if min_pwm>max_pwm||!(40..=90).contains(&threshold){return Err(ApiError::field(t,"max_pwm","PWM 上下限或温度阈值不合法"));}
-    let now=iso_now(); sqlx::query("INSERT INTO fan_policies (id,chip,fan,mode,preset,curve_json,min_pwm,max_pwm,temp_threshold_c,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chip,fan) DO UPDATE SET mode=excluded.mode,preset=excluded.preset,curve_json=excluded.curve_json,min_pwm=excluded.min_pwm,max_pwm=excluded.max_pwm,temp_threshold_c=excluded.temp_threshold_c,updated_by=excluded.updated_by,updated_at=excluded.updated_at").bind(new_id()).bind(&chip).bind(&fan).bind(&b.mode).bind(&preset).bind(json!(curve).to_string()).bind(min_pwm).bind(max_pwm).bind(threshold).bind(&ctx.user.id).bind(&now).execute(&state.pool).await.map_err(|_|internal(t))?;
-    let applied=apply_fan_policy(&state,&chip,&fan,&b.mode,&preset,&curve,min_pwm,max_pwm,t).await; if b.mode=="manual"&&b.confirm.as_deref()!=Some("FAN PWM"){return Err(ApiError::field(t,"confirm","手动模式需要输入 FAN PWM 确认"));}
-    if let Err(e)=applied { return Err(e); }
-    audit_action(&state,&headers,&ctx,"system.fan.policy","fan",Some(&format!("{chip}/{fan}")),json!({"mode":b.mode,"preset":preset})).await;
-    Ok(Json(json!({"chip":chip,"fan":fan,"mode":b.mode,"preset":preset,"applied":"applied"})))
+pub struct FanPolicyReq { pub mode: String, #[serde(default)] pub preset: Option<String>, #[serde(default)] pub curve: Option<Vec<Value>>, #[serde(default)] pub min_pwm: Option<i64>, #[serde(default)] pub max_pwm: Option<i64>, #[serde(default)] pub temp_threshold_c: Option<i64>, #[serde(default)] pub hysteresis_c: Option<i64>, #[serde(default)] pub manual_pwm: Option<i64>, #[serde(default)] pub duty_pct: Option<i64>, #[serde(default)] pub confirm: Option<String> }
+pub async fn put_fan_policy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath((chip, fan)): AxPath<(String, String)>, NasJson(b): NasJson<FanPolicyReq>) -> ApiResult<Json<Value>> {
+    let t = &req.0; require_cap(&ctx, t, "system.manage")?;
+    if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(t, "LINAS-OWNER-REQUIRED", "仅所有者可修改风扇策略")); }
+    if !chip.strip_prefix("hwmon").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) || !fan.strip_prefix("pwm").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) { return Err(ApiError::field(t, "fan", "风扇 PWM 路径不合法")); }
+    if !std::path::Path::new(&format!("/sys/class/hwmon/{chip}/{fan}")).exists() { return Err(nf(t, "PWM 控制点")); }
+    if !matches!(b.mode.as_str(), "auto" | "manual" | "curve") { return Err(ApiError::field(t, "mode", "mode 允许 auto、manual、curve")); }
+    let old = sqlx::query("SELECT preset,curve_json,min_pwm,max_pwm,temp_threshold_c,hysteresis_c,manual_pwm FROM fan_policies WHERE chip=? AND fan=?").bind(&chip).bind(&fan).fetch_optional(&state.pool).await.map_err(|_| internal(t))?;
+    let preset = b.preset.clone().or_else(|| old.as_ref().map(|r| row_str(r, "preset"))).unwrap_or_else(|| "balanced".into());
+    if !matches!(preset.as_str(), "silent" | "balanced" | "performance" | "custom") { return Err(ApiError::field(t, "preset", "preset 允许 silent、balanced、performance、custom")); }
+    let enabled = get_setting(&state.pool, "fans.control_enabled").await.and_then(|v| v.as_bool()).unwrap_or(false);
+    if b.mode != "auto" && !enabled { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-FANS-DISABLED", "风扇控制总开关未开启", "请先开启风扇控制总开关并确认风险")); }
+    if b.mode == "manual" && b.confirm.as_deref() != Some("FAN PWM") { return Err(ApiError::field(t, "confirm", "手动模式需要输入 FAN PWM 确认")); }
+    let curve = if let Some(c) = &b.curve { parse_curve(c, t)? } else if let Some(r) = &old { let existing: Vec<Value> = serde_json::from_str(&row_str(r, "curve_json")).unwrap_or_default(); if existing.is_empty() { preset_curve(&preset) } else { existing } } else { preset_curve(&preset) };
+    if b.mode == "curve" && b.curve.is_none() && curve.is_empty() { return Err(ApiError::field(t, "curve", "曲线为空")); }
+    let min_pwm = b.min_pwm.or_else(|| old.as_ref().and_then(|r| r.try_get::<i64,_>("min_pwm").ok())).unwrap_or(51).clamp(0, 255);
+    let max_pwm = b.max_pwm.or_else(|| old.as_ref().and_then(|r| r.try_get::<i64,_>("max_pwm").ok())).unwrap_or(255).clamp(0, 255);
+    let threshold = b.temp_threshold_c.or_else(|| old.as_ref().and_then(|r| r.try_get::<i64,_>("temp_threshold_c").ok())).unwrap_or(75);
+    if min_pwm > max_pwm || !(40..=90).contains(&threshold) { return Err(ApiError::field(t, "max_pwm", "PWM 上下限或温度阈值不合法")); }
+    let hysteresis = b.hysteresis_c.or_else(|| old.as_ref().and_then(|r| r.try_get::<i64,_>("hysteresis_c").ok())).unwrap_or(3);
+    if !(2..=10).contains(&hysteresis) { return Err(ApiError::field(t, "hysteresis_c", "迟滞允许 2–10°C")); }
+    let manual_pwm = if let Some(p) = b.manual_pwm { if !(20..=255).contains(&p) { return Err(ApiError::field(t, "manual_pwm", "手动占空比允许 20%–100%（51–255）")); } p } else if let Some(d) = b.duty_pct { if !(20..=100).contains(&d) { return Err(ApiError::field(t, "duty_pct", "占空比允许 20%–100%")); } pct_to_pwm(d) } else { old.as_ref().and_then(|r| r.try_get::<i64,_>("manual_pwm").ok()).unwrap_or_else(|| preset_pwm(&preset)) };
+    let temp_c = max_temp_now().unwrap_or(-1);
+    if b.mode != "auto" && temp_c < 0 { return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-FAN-NO-SENSOR", "无可用温度传感器", "传感器不可读时拒绝应用策略")); }
+    let written = apply_policy_raw(&state, &chip, &fan, &b.mode, manual_pwm, &curve, min_pwm, max_pwm, temp_c.max(0), t).await?;
+    let now = iso_now();
+    sqlx::query("INSERT INTO fan_policies (id,chip,fan,mode,preset,curve_json,min_pwm,max_pwm,temp_threshold_c,hysteresis_c,manual_pwm,last_pwm,last_temp_c,applied_status,applied_error,last_applied_at,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chip,fan) DO UPDATE SET mode=excluded.mode,preset=excluded.preset,curve_json=excluded.curve_json,min_pwm=excluded.min_pwm,max_pwm=excluded.max_pwm,temp_threshold_c=excluded.temp_threshold_c,hysteresis_c=excluded.hysteresis_c,manual_pwm=excluded.manual_pwm,last_pwm=excluded.last_pwm,last_temp_c=excluded.last_temp_c,applied_status=excluded.applied_status,applied_error=excluded.applied_error,last_applied_at=excluded.last_applied_at,updated_by=excluded.updated_by,updated_at=excluded.updated_at")
+        .bind(new_id()).bind(&chip).bind(&fan).bind(&b.mode).bind(&preset).bind(json!(curve).to_string()).bind(min_pwm).bind(max_pwm).bind(threshold).bind(hysteresis).bind(manual_pwm).bind(if written >= 0 { Some(written) } else { None }).bind(if b.mode == "auto" { None } else { Some(temp_c) }).bind("applied").bind("").bind(&now).bind(&ctx.user.id).bind(&now)
+        .execute(&state.pool).await.map_err(|_| internal(t))?;
+    let _ = sqlx::query("DELETE FROM fan_tests WHERE chip=? AND fan=?").bind(&chip).bind(&fan).execute(&state.pool).await;
+    if b.mode != "auto" { let _ = put_setting(&state.pool, "fans.safe_mode", &json!(false), &ctx.user.id).await; }
+    audit_action(&state, &headers, &ctx, "system.fan.policy", "fan", Some(&format!("{chip}/{fan}")), json!({"mode": b.mode, "preset": preset, "pwm": written, "hysteresis_c": hysteresis})).await;
+    Ok(Json(json!({"chip": chip, "fan": fan, "mode": b.mode, "preset": preset, "pwm": if written >= 0 { Some(written) } else { None }, "applied": "applied"})))
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FanToggleReq { pub enabled:bool, pub confirm:String }
+pub struct FanToggleReq { pub enabled: bool, pub confirm: String }
 pub async fn toggle_fan_control(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(b): NasJson<FanToggleReq>) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"system.manage")?; if ctx.effective_role!=crate::auth::Role::Owner{return Err(ApiError::forbidden(t,"LINAS-OWNER-REQUIRED","仅所有者可切换风扇控制总开关"));} if b.confirm!="FAN CONTROL"{return Err(ApiError::field(t,"confirm","请输入 FAN CONTROL 确认"));}
-    put_setting(&state.pool,"fans.control_enabled",&json!(b.enabled),&ctx.user.id).await.map_err(|_|internal(t))?;
-    if !b.enabled { for (chip,fan,_,pwm) in hwmon_fans(){ if pwm>=0 { let en=format!("/sys/class/hwmon/{chip}/{}_enable",fan.trim_start_matches("pwm")); if std::path::Path::new(&en).exists(){ let _=priv_write_file(&state,&en,"2",0o644,t).await; } } } let _=sqlx::query("UPDATE fan_policies SET mode='auto',updated_at=?").bind(iso_now()).execute(&state.pool).await; }
-    audit_action(&state,&headers,&ctx,"system.fan.control", "fan_policy",None,json!({"enabled":b.enabled})).await; Ok(Json(json!({"control_enabled":b.enabled})))
+    let t = &req.0; require_cap(&ctx, t, "system.manage")?;
+    if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(t, "LINAS-OWNER-REQUIRED", "仅所有者可切换风扇控制总开关")); }
+    if b.confirm != "FAN CONTROL" { return Err(ApiError::field(t, "confirm", "请输入 FAN CONTROL 确认")); }
+    if b.enabled {
+        let controllable: Vec<_> = hwmon_fans().into_iter().filter(|(_,_,_,pwm)| *pwm >= 0).collect();
+        if controllable.is_empty() { return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-HW-UNSUPPORTED", "此设备风扇由 BIOS/EC 控制", "hwmon 未暴露可写 PWM 通道")); }
+        let temp = max_temp_now().ok_or_else(|| ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-FAN-NO-SENSOR", "未检测到温度传感器", "无法开启风扇控制"))?;
+        put_setting(&state.pool, "fans.control_enabled", &json!(true), &ctx.user.id).await.map_err(|_| internal(t))?;
+        put_setting(&state.pool, "fans.safe_mode", &json!(true), &ctx.user.id).await.map_err(|_| internal(t))?;
+        for (chip, fan, _, _) in controllable { let target = safe_mode_pwm(temp); let _ = apply_policy_raw(&state, &chip, &fan, "manual", target, &[], 51, 255, temp, t).await; }
+    } else {
+        put_setting(&state.pool, "fans.control_enabled", &json!(false), &ctx.user.id).await.map_err(|_| internal(t))?;
+        put_setting(&state.pool, "fans.safe_mode", &json!(false), &ctx.user.id).await.map_err(|_| internal(t))?;
+        let _ = sqlx::query("DELETE FROM fan_tests").execute(&state.pool).await;
+        for (chip, fan, _, pwm) in hwmon_fans() { if pwm >= 0 { let _ = apply_policy_raw(&state, &chip, &fan, "auto", 0, &[], 0, 255, 0, t).await; } }
+        let _ = sqlx::query("UPDATE fan_policies SET mode='auto',last_pwm=NULL,applied_status='applied',applied_error='',updated_at=?").bind(iso_now()).execute(&state.pool).await;
+    }
+    audit_action(&state, &headers, &ctx, "system.fan.control", "fan_policy", None, json!({"enabled": b.enabled})).await;
+    Ok(Json(json!({"control_enabled": b.enabled, "safe_mode": b.enabled})))
 }
-async fn apply_fan_policy(state:&AppState,chip:&str,fan:&str,mode:&str,preset:&str,curve:&[Value],min_pwm:i64,max_pwm:i64,t:&str)->ApiResult<()>{
-    let pwm_path=format!("/sys/class/hwmon/{chip}/{fan}"); if !std::path::Path::new(&pwm_path).exists(){return Err(ApiError::new(t,StatusCode::UNPROCESSABLE_ENTITY,"LINAS-FAN-UNSUPPORTED","PWM 不可控制",""));}
-    let cur=read_sys(&pwm_path).unwrap_or(-1); let _=cur; let en=format!("/sys/class/hwmon/{chip}/{}_enable",fan.trim_start_matches("pwm"));
-    match mode { "auto"=>{ if std::path::Path::new(&en).exists(){ priv_write_file(state,&en,"2",0o644,t).await.map_err(|_|ApiError::new(t,StatusCode::INTERNAL_SERVER_ERROR,"LINAS-FAN-WRITE","恢复固件自动失败",""))?; } }, "manual"=>{ if std::path::Path::new(&en).exists(){ priv_write_file(state,&en,"1",0o644,t).await.map_err(|_|ApiError::new(t,StatusCode::INTERNAL_SERVER_ERROR,"LINAS-FAN-WRITE","写入 PWM 使能失败",""))?; } let v=preset_pwm(preset).clamp(min_pwm,max_pwm); priv_write_file(state,&pwm_path,&v.to_string(),0o644,t).await.map_err(|_|ApiError::new(t,StatusCode::INTERNAL_SERVER_ERROR,"LINAS-FAN-WRITE","写入 PWM 失败，已保持原策略",""))?; }, "curve"=>{ if curve.is_empty(){return Err(ApiError::field(t,"curve","曲线为空"));} let max_temp=hwmon_temps().iter().map(|x|x.2).max().unwrap_or(40); let mut v=curve.first().and_then(|p|p["pwm"].as_i64()).unwrap_or(140); for p in curve { let tc=p["temp_c"].as_i64().unwrap_or(90); let pw=p["pwm"].as_i64().unwrap_or(255); if max_temp>=tc{v=pw;} } let v=v.clamp(min_pwm,max_pwm); if std::path::Path::new(&en).exists(){ priv_write_file(state,&en,"1",0o644,t).await.map_err(|_|ApiError::new(t,StatusCode::INTERNAL_SERVER_ERROR,"LINAS-FAN-WRITE","写入 PWM 使能失败",""))?; } priv_write_file(state,&pwm_path,&v.to_string(),0o644,t).await.map_err(|_|ApiError::new(t,StatusCode::INTERNAL_SERVER_ERROR,"LINAS-FAN-WRITE","写入 PWM 失败，已恢复原策略",""))?; }, _=>{} }
-    Ok(())
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanPresetReq { pub preset: String }
+pub async fn apply_fan_preset(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(b): NasJson<FanPresetReq>) -> ApiResult<Json<Value>> {
+    let t = &req.0; require_cap(&ctx, t, "system.manage")?;
+    if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(t, "LINAS-OWNER-REQUIRED", "仅所有者可修改风扇策略")); }
+    if !matches!(b.preset.as_str(), "silent" | "balanced" | "performance") { return Err(ApiError::field(t, "preset", "preset 允许 silent、balanced、performance")); }
+    let enabled = get_setting(&state.pool, "fans.control_enabled").await.and_then(|v| v.as_bool()).unwrap_or(false);
+    if !enabled { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-FANS-DISABLED", "风扇控制总开关未开启", "请先开启风扇控制总开关并确认风险")); }
+    let temp = max_temp_now().ok_or_else(|| ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-FAN-NO-SENSOR", "无可用温度传感器", "传感器不可读时拒绝应用策略"))?;
+    let fans: Vec<_> = hwmon_fans().into_iter().filter(|(_,_,_,pwm)| *pwm >= 0).collect();
+    if fans.is_empty() { return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-HW-UNSUPPORTED", "此设备风扇由 BIOS/EC 控制", "hwmon 未暴露可写 PWM 通道")); }
+    let curve = preset_curve(&b.preset); let now = iso_now(); let mut applied = Vec::new(); let mut failed = Vec::new();
+    for (chip, fan, _, _) in fans {
+        match apply_policy_raw(&state, &chip, &fan, "curve", 140, &curve, 51, 255, temp, t).await {
+            Ok(v) => {
+                sqlx::query("INSERT INTO fan_policies (id,chip,fan,mode,preset,curve_json,min_pwm,max_pwm,temp_threshold_c,hysteresis_c,manual_pwm,last_pwm,last_temp_c,applied_status,applied_error,last_applied_at,updated_by,updated_at) VALUES (?,?,?,'curve',?,?,51,255,75,3,140,?,?,'applied','',?,?,?) ON CONFLICT(chip,fan) DO UPDATE SET mode='curve',preset=excluded.preset,curve_json=excluded.curve_json,min_pwm=51,max_pwm=255,hysteresis_c=3,last_pwm=excluded.last_pwm,last_temp_c=excluded.last_temp_c,applied_status='applied',applied_error='',last_applied_at=excluded.last_applied_at,updated_by=excluded.updated_by,updated_at=excluded.updated_at")
+                    .bind(new_id()).bind(&chip).bind(&fan).bind(&b.preset).bind(json!(curve).to_string()).bind(Some(v)).bind(Some(temp)).bind(&now).bind(&ctx.user.id).bind(&now).execute(&state.pool).await.ok();
+                applied.push(format!("{chip}/{fan}"));
+            }
+            Err(e) => failed.push(json!({"chip": chip, "fan": fan, "error": e.detail})),
+        }
+    }
+    let _ = sqlx::query("DELETE FROM fan_tests").execute(&state.pool).await;
+    let _ = put_setting(&state.pool, "fans.safe_mode", &json!(false), &ctx.user.id).await;
+    audit_action(&state, &headers, &ctx, "system.fan.preset", "fan", None, json!({"preset": b.preset, "applied": applied, "failed": failed.len()})).await;
+    if applied.is_empty() { return Err(ApiError::new(t, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-FAN-WRITE", "风扇预设应用失败", format!("{} 个通道写入失败", failed.len()))); }
+    Ok(Json(json!({"preset": b.preset, "applied": applied, "failed": failed, "pwm_temp_c": temp})))
 }
-pub async fn fans_policy_tick(state:&AppState){
-    let enabled=get_setting(&state.pool,"fans.control_enabled").await.and_then(|v|v.as_bool()).unwrap_or(false); if !enabled{return;}
-    let temps=hwmon_temps(); if temps.is_empty(){ let fans=hwmon_fans(); for (chip,fan,_,pwm) in fans { if pwm>=0 { let path=format!("/sys/class/hwmon/{chip}/{fan}"); let _=priv_write_file(state,&path,"255",0o644,"fan-tick").await; } } crate::monitor::evaluate_threshold(state,"fan-sensor-lost","fan","hwmon","传感器读取失败，风扇已回退 100%",true,json!({}),"warning").await; return; }
-    let max_temp=temps.iter().map(|x|x.2).max().unwrap_or(0);
-    let rows=sqlx::query("SELECT chip,fan,mode,preset,min_pwm,max_pwm,curve_json FROM fan_policies WHERE mode!='auto'").fetch_all(&state.pool).await.unwrap_or_default();
-    for r in rows { let chip=row_str(&r,"chip"); let fan=row_str(&r,"fan"); let path=format!("/sys/class/hwmon/{chip}/{fan}"); if !std::path::Path::new(&path).exists(){continue;} let min_pwm=r.try_get::<i64,_>("min_pwm").unwrap_or(51); let max_pwm=r.try_get::<i64,_>("max_pwm").unwrap_or(255); let curve:Vec<Value>=serde_json::from_str(&row_str(&r,"curve_json")).unwrap_or_default(); let mut v=if max_temp>=85{255}else if row_str(&r,"mode")=="curve"{ let mut x=curve.first().and_then(|p|p["pwm"].as_i64()).unwrap_or(min_pwm); for p in &curve{let tc=p["temp_c"].as_i64().unwrap_or(90);let pw=p["pwm"].as_i64().unwrap_or(255);if max_temp>=tc{x=pw;}} x }else{preset_pwm(&row_str(&r,"preset"))}; v=v.clamp(min_pwm,max_pwm); let _=priv_write_file(state,&path,&v.to_string(),0o644,"fan-tick").await; }
-    for (chip,fan,rpm,_) in hwmon_fans(){ if rpm==0 { crate::monitor::evaluate_threshold(state,"fan-stopped","fan",&format!("{chip}/{fan}"),"风扇停转",true,json!({"rpm":rpm}),"warning").await; } else { crate::monitor::evaluate_threshold(state,"fan-stopped","fan",&format!("{chip}/{fan}"),"风扇停转",false,json!({}),"warning").await; } }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanTestReq { #[serde(default)] pub pwm: Option<i64>, #[serde(default)] pub duty_pct: Option<i64>, pub seconds: i64, pub confirm: String }
+pub async fn test_fan(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath((chip, fan)): AxPath<(String, String)>, NasJson(b): NasJson<FanTestReq>) -> ApiResult<Json<Value>> {
+    let t = &req.0; require_cap(&ctx, t, "system.manage")?;
+    if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(t, "LINAS-OWNER-REQUIRED", "仅所有者可执行风扇手动测试")); }
+    if b.confirm != "FAN TEST" { return Err(ApiError::field(t, "confirm", "请输入 FAN TEST 确认")); }
+    if !(5..=30).contains(&b.seconds) { return Err(ApiError::field(t, "seconds", "测试持续时间允许 5–30 秒")); }
+    if !chip.strip_prefix("hwmon").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) || !fan.strip_prefix("pwm").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) { return Err(ApiError::field(t, "fan", "风扇 PWM 路径不合法")); }
+    let pwm_path = format!("/sys/class/hwmon/{chip}/{fan}");
+    if !std::path::Path::new(&pwm_path).exists() { return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-HW-UNSUPPORTED", "此设备风扇由 BIOS/EC 控制", "PWM 通道不存在")); }
+    let enabled = get_setting(&state.pool, "fans.control_enabled").await.and_then(|v| v.as_bool()).unwrap_or(false);
+    if !enabled { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-FANS-DISABLED", "风扇控制总开关未开启", "请先开启风扇控制总开关")); }
+    let pwm = if let Some(p) = b.pwm { if !(77..=255).contains(&p) { return Err(ApiError::field(t, "pwm", "测试占空比允许 30%–100%")); } p } else if let Some(d) = b.duty_pct { if !(30..=100).contains(&d) { return Err(ApiError::field(t, "duty_pct", "测试占空比允许 30%–100%")); } pct_to_pwm(d) } else { return Err(ApiError::field(t, "pwm", "缺少 pwm 或 duty_pct")); };
+    let active: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM fan_tests").fetch_one(&state.pool).await.unwrap_or(0);
+    if active > 0 { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-FAN-TEST-BUSY", "已有风扇测试运行中", "同时仅允许 1 个手动测试")); }
+    let now = chrono::Utc::now(); let ends = now + chrono::Duration::seconds(b.seconds);
+    let id = new_id(); let started = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true); let ends_s = ends.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    sqlx::query("INSERT INTO fan_tests (id,chip,fan,pwm,started_at,ends_at,started_by) VALUES (?,?,?,?,?,?,?)").bind(&id).bind(&chip).bind(&fan).bind(pwm).bind(&started).bind(&ends_s).bind(&ctx.user.id).execute(&state.pool).await.map_err(|_| internal(t))?;
+    if let Err(e) = apply_policy_raw(&state, &chip, &fan, "manual", pwm, &[], 0, 255, max_temp_now().unwrap_or(0), t).await {
+        let _ = sqlx::query("DELETE FROM fan_tests WHERE id=?").bind(&id).execute(&state.pool).await;
+        return Err(e);
+    }
+    let rpm = hwmon_fans().into_iter().find(|(c, f, _, _)| c == &chip && f == &fan).map(|x| x.2).unwrap_or(0);
+    audit_action(&state, &headers, &ctx, "system.fan.test", "fan", Some(&format!("{chip}/{fan}")), json!({"pwm": pwm, "seconds": b.seconds, "rpm": rpm})).await;
+    Ok(Json(json!({"id": id, "chip": chip, "fan": fan, "pwm": pwm, "rpm": rpm, "started_at": started, "ends_at": ends_s, "restores_after_seconds": b.seconds})))
+}
+async fn restore_after_test(state: &AppState, chip: &str, fan: &str) {
+    let row = sqlx::query("SELECT mode,preset,curve_json,min_pwm,max_pwm,manual_pwm FROM fan_policies WHERE chip=? AND fan=?").bind(chip).bind(fan).fetch_optional(&state.pool).await.ok().flatten();
+    let temp = max_temp_now().unwrap_or(0);
+    if let Some(r) = row {
+        let mode = row_str(&r, "mode"); let preset = row_str(&r, "preset"); let curve: Vec<Value> = serde_json::from_str(&row_str(&r, "curve_json")).unwrap_or_default();
+        let _ = apply_policy_raw(state, chip, fan, &mode, r.try_get::<i64,_>("manual_pwm").unwrap_or(140), &curve, r.try_get::<i64,_>("min_pwm").unwrap_or(51), r.try_get::<i64,_>("max_pwm").unwrap_or(255), temp, "fan-test-restore").await;
+        let _ = sqlx::query("UPDATE fan_policies SET last_pwm=CASE WHEN mode='auto' THEN NULL ELSE last_pwm END,last_applied_at=?,updated_at=? WHERE chip=? AND fan=?").bind(iso_now()).bind(iso_now()).bind(chip).bind(fan).execute(&state.pool).await;
+        let _ = preset;
+    } else { let _ = apply_policy_raw(state, chip, fan, "auto", 0, &[], 0, 255, temp, "fan-test-restore").await; }
+}
+pub async fn fans_policy_tick(state: &AppState) {
+    let enabled = get_setting(&state.pool, "fans.control_enabled").await.and_then(|v| v.as_bool()).unwrap_or(false);
+    if !enabled { return; }
+    let temps = hwmon_temps();
+    if temps.is_empty() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let since = get_setting(&state.pool, "fans.sensor_fail_since").await.and_then(|v| v.as_i64());
+        if since.is_none() { let _ = put_setting(&state.pool, "fans.sensor_fail_since", &json!(now_ms), "fan-tick").await; return; }
+        if now_ms - since.unwrap_or(now_ms) < 10_000 { return; }
+        for (chip, fan, _, pwm) in hwmon_fans() { if pwm >= 0 { let _ = apply_policy_raw(state, &chip, &fan, "manual", 255, &[], 0, 255, 85, "fan-tick").await; } }
+        let alerted = get_setting(&state.pool, "fans.sensor_fail_alerted").await.and_then(|v| v.as_bool()).unwrap_or(false);
+        if !alerted {
+            let _ = put_setting(&state.pool, "fans.sensor_fail_alerted", &json!(true), "fan-tick").await;
+            crate::monitor::evaluate_threshold(state, "fan-sensor-lost", "fan", "hwmon", "温度传感器读取失败超过 10 秒，风扇已回退 100%", true, json!({}), "critical").await;
+            crate::ops_ext::notify_event(state, "critical", "风扇安全保护触发", "温度传感器连续 10 秒不可读，所有受控风扇已强制 100%").await;
+        }
+        return;
+    }
+    let max_temp = temps.iter().map(|x| x.2).max().unwrap_or(0);
+    if get_setting(&state.pool, "fans.sensor_fail_since").await.is_some() {
+        let _ = put_setting(&state.pool, "fans.sensor_fail_since", &Value::Null, "fan-tick").await;
+        let _ = put_setting(&state.pool, "fans.sensor_fail_alerted", &json!(false), "fan-tick").await;
+        crate::monitor::evaluate_threshold(state, "fan-sensor-lost", "fan", "hwmon", "温度传感器读取失败超过 10 秒，风扇已回退 100%", false, json!({}), "critical").await;
+    }
+    let now_s = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let tests = sqlx::query("SELECT id,chip,fan,pwm,ends_at FROM fan_tests").fetch_all(&state.pool).await.unwrap_or_default();
+    let mut tested: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for tr in &tests {
+        let chip = row_str(tr, "chip"); let fan = row_str(tr, "fan"); let key = format!("{chip}/{fan}");
+        let ends = chrono::DateTime::parse_from_rfc3339(&row_str(tr, "ends_at")).ok().map(|d| d.with_timezone(&chrono::Utc));
+        if ends.is_some_and(|e| chrono::Utc::now() >= e) {
+            restore_after_test(state, &chip, &fan).await;
+            let _ = sqlx::query("DELETE FROM fan_tests WHERE id=?").bind(row_str(tr, "id")).execute(&state.pool).await;
+            continue;
+        }
+        tested.insert(key);
+        if max_temp >= 85 { let _ = apply_policy_raw(state, &chip, &fan, "manual", 255, &[], 0, 255, max_temp, "fan-tick").await; }
+    }
+    let safe_mode = get_setting(&state.pool, "fans.safe_mode").await.and_then(|v| v.as_bool()).unwrap_or(false);
+    if safe_mode {
+        let auto_fans: std::collections::HashSet<String> = sqlx::query("SELECT chip,fan FROM fan_policies WHERE mode='auto'").fetch_all(&state.pool).await.unwrap_or_default().into_iter().map(|r| format!("{}/{}", row_str(&r, "chip"), row_str(&r, "fan"))).collect();
+        for (chip, fan, _, pwm) in hwmon_fans() {
+            if pwm < 0 || tested.contains(&format!("{chip}/{fan}")) || auto_fans.contains(&format!("{chip}/{fan}")) { continue; }
+            let target = safe_mode_pwm(max_temp); let path = format!("/sys/class/hwmon/{chip}/{fan}");
+            if read_sys(&path) == Some(target) { continue; }
+            let _ = apply_policy_raw(state, &chip, &fan, "manual", target, &[], 51, 255, max_temp, "fan-tick").await;
+        }
+    } else {
+        let rows = sqlx::query("SELECT chip,fan,mode,preset,min_pwm,max_pwm,curve_json,hysteresis_c,manual_pwm,last_pwm,last_temp_c FROM fan_policies WHERE mode!='auto'").fetch_all(&state.pool).await.unwrap_or_default();
+        for r in rows {
+            let chip = row_str(&r, "chip"); let fan = row_str(&r, "fan"); let key = format!("{chip}/{fan}");
+            if tested.contains(&key) { continue; }
+            let path = format!("/sys/class/hwmon/{chip}/{fan}");
+            if !std::path::Path::new(&path).exists() { continue; }
+            let min_pwm = r.try_get::<i64,_>("min_pwm").unwrap_or(51); let max_pwm = r.try_get::<i64,_>("max_pwm").unwrap_or(255);
+            let curve: Vec<Value> = serde_json::from_str(&row_str(&r, "curve_json")).unwrap_or_default();
+            let hyst = r.try_get::<i64,_>("hysteresis_c").unwrap_or(3);
+            let last_pwm = r.try_get::<Option<i64>,_>("last_pwm").ok().flatten(); let last_temp = r.try_get::<Option<i64>,_>("last_temp_c").ok().flatten();
+            let mode = row_str(&r, "mode");
+            let mut target = if max_temp >= 85 { 255 } else if mode == "curve" { eval_curve(&curve, max_temp) } else { r.try_get::<i64,_>("manual_pwm").unwrap_or(140) };
+            if let (Some(lp), Some(lt)) = (last_pwm, last_temp) {
+                if (max_temp - lt).abs() < hyst.max(1) && max_temp < 85 { target = lp; }
+            }
+            let target = target.clamp(min_pwm, max_pwm).clamp(0, 255);
+            if read_sys(&path) == Some(target) && last_pwm == Some(target) { continue; }
+            match apply_policy_raw(state, &chip, &fan, mode.as_str(), r.try_get::<i64,_>("manual_pwm").unwrap_or(140), &curve, min_pwm, max_pwm, max_temp, "fan-tick").await {
+                Ok(v) => { let _ = sqlx::query("UPDATE fan_policies SET last_pwm=?,last_temp_c=?,applied_status='applied',applied_error='',last_applied_at=?,updated_at=? WHERE chip=? AND fan=?").bind(if v >= 0 { Some(v) } else { None }).bind(Some(max_temp)).bind(&now_s).bind(&now_s).bind(&chip).bind(&fan).execute(&state.pool).await; }
+                Err(e) => { let _ = sqlx::query("UPDATE fan_policies SET applied_status='failed',applied_error=?,updated_at=? WHERE chip=? AND fan=?").bind(e.detail.chars().take(300).collect::<String>()).bind(&now_s).bind(&chip).bind(&fan).execute(&state.pool).await; crate::monitor::evaluate_threshold(state, "fan-control-failsafe", "fan", &key, "风扇 PWM 写入失败", true, json!({"error": e.detail}), "critical").await; }
+            }
+        }
+    }
+    let stop_now = chrono::Utc::now().timestamp_millis();
+    for (chip, fan, rpm, pwm) in hwmon_fans() {
+        let key = format!("{chip}/{fan}"); let skey = format!("fans.stopped_since.{chip}.{fan}");
+        if rpm == 0 && pwm > 0 {
+            let since = get_setting(&state.pool, &skey).await.and_then(|v| v.as_i64());
+            let since = match since { Some(v) => v, None => { let _ = put_setting(&state.pool, &skey, &json!(stop_now), "fan-tick").await; stop_now } };
+            if stop_now - since >= 10_000 { crate::monitor::evaluate_threshold(state, "fan-stopped", "fan", &key, "风扇停转超过 10 秒", true, json!({"rpm": rpm, "pwm": pwm, "seconds": (stop_now - since) / 1000}), "warning").await; }
+        } else {
+            if get_setting(&state.pool, &skey).await.is_some() { let _ = put_setting(&state.pool, &skey, &Value::Null, "fan-tick").await; }
+            crate::monitor::evaluate_threshold(state, "fan-stopped", "fan", &key, "风扇停转", false, json!({}), "warning").await;
+        }
+    }
 }
 
 // ---------- A-98 scheduled installs ----------
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ScheduleInstallReq { pub package_id:String, #[serde(default)] pub version:String, #[serde(default="default_action")] pub action:String, pub scheduled_at:String, #[serde(default)] pub bundle_dir:Option<String> }
-fn default_action()->String{"upgrade".into()}
+pub struct ScheduleInstallReq { pub package_id: String, #[serde(default)] pub version: String, #[serde(default="default_action")] pub action: String, pub scheduled_at: String, #[serde(default)] pub bundle_dir: Option<String> }
+fn default_action() -> String { "upgrade".into() }
+fn valid_bundle_dir(dir: &str) -> bool { (dir.starts_with("/system-data/updates/") || dir.starts_with("/mnt/")) && !dir.contains("..") && Path::new(dir).is_dir() }
+fn ups_on_battery() -> bool {
+    if let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") {
+        for e in rd.flatten() {
+            let kind = std::fs::read_to_string(e.path().join("type")).unwrap_or_default();
+            if kind.trim() != "UPS" { continue; }
+            let online = std::fs::read_to_string(e.path().join("online")).ok().map(|v| v.trim().to_string());
+            let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+            if online.as_deref() == Some("0") || status.trim() == "Discharging" { return true; }
+        }
+    }
+    false
+}
+pub fn free_bytes(path: &str) -> Option<u64> {
+    use std::ffi::CString;
+    let c = CString::new(path).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+    if rc != 0 { return None; }
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+async fn schedule_block_reason(state: &AppState, bundle: Option<&str>, version: &str) -> Option<String> {
+    if Path::new("/system-data/update-pending.json").exists() { return Some("已有待确认的更新任务".into()); }
+    let running_tasks: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM scheduled_task_runs WHERE state='running'").fetch_one(&state.pool).await.unwrap_or(0);
+    if running_tasks > 0 { return Some("有系统任务正在运行".into()); }
+    let running_backups: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM backup_jobs WHERE state='running'").fetch_one(&state.pool).await.unwrap_or(0);
+    if running_backups > 0 { return Some("有备份任务正在运行".into()); }
+    if ups_on_battery() { return Some("UPS 正处于电池供电状态".into()); }
+    let dir = bundle.unwrap_or("");
+    if dir.is_empty() || !valid_bundle_dir(dir) { return Some("更新包目录不存在或不在 /system-data/updates/、/mnt/ 下".into()); }
+    if !Path::new(&format!("{dir}/manifest.json")).is_file() || !Path::new(&format!("{dir}/manifest.sig")).is_file() { return Some("更新包缺少 manifest.json 或 manifest.sig".into()); }
+    let free = free_bytes(dir).unwrap_or(u64::MAX);
+    if free < 1024 * 1024 * 1024 { return Some(format!("目标位置可用空间不足（剩余 {} MiB）", free / 1024 / 1024)); }
+    if !version.is_empty() {
+        let manifest_version = tokio::fs::read_to_string(format!("{dir}/manifest.json")).await.ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["version"].as_str().map(str::to_string)).unwrap_or_default();
+        if !manifest_version.is_empty() && manifest_version != version { return Some(format!("更新包版本 {manifest_version} 与预约版本 {version} 不一致")); }
+    }
+    None
+}
 pub async fn list_install_schedules(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"monitor.read")?; let rows=sqlx::query("SELECT id,package_id,version,action,scheduled_at,state,payload_json,created_by,created_at,cancelled_at,error FROM install_schedules ORDER BY scheduled_at DESC LIMIT 100").fetch_all(&state.pool).await.map_err(|_|internal(t))?;
-    Ok(Json(json!({"items":rows.iter().map(|r|json!({"id":row_str(r,"id"),"package_id":row_str(r,"package_id"),"version":row_str(r,"version"),"action":row_str(r,"action"),"scheduled_at":row_str(r,"scheduled_at"),"state":row_str(r,"state"),"payload":serde_json::from_str::<Value>(&row_str(r,"payload_json")).unwrap_or(json!({})),"created_by":row_str(r,"created_by"),"created_at":row_str(r,"created_at"),"cancelled_at":row_opt_str(r,"cancelled_at"),"error":row_opt_str(r,"error")})).collect::<Vec<_>>()})))
+    let t = &req.0; require_cap(&ctx, t, "monitor.read")?;
+    let rows = sqlx::query("SELECT id,package_id,version,action,scheduled_at,state,payload_json,created_by,created_at,cancelled_at,error FROM install_schedules ORDER BY scheduled_at DESC LIMIT 100").fetch_all(&state.pool).await.map_err(|_| internal(t))?;
+    Ok(Json(json!({"items": rows.iter().map(|r| json!({"id": row_str(r,"id"), "package_id": row_str(r,"package_id"), "version": row_str(r,"version"), "action": row_str(r,"action"), "scheduled_at": row_str(r,"scheduled_at"), "state": row_str(r,"state"), "payload": serde_json::from_str::<Value>(&row_str(r,"payload_json")).unwrap_or(json!({})), "created_by": row_str(r,"created_by"), "created_at": row_str(r,"created_at"), "cancelled_at": row_opt_str(r,"cancelled_at"), "error": row_opt_str(r,"error")})).collect::<Vec<_>>()})))
 }
 pub async fn create_install_schedule(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(b): NasJson<ScheduleInstallReq>) -> ApiResult<(StatusCode,Json<Value>)> {
-    let t=&req.0; require_cap(&ctx,t,"system.manage")?; if ctx.effective_role!=crate::auth::Role::Owner{return Err(ApiError::forbidden(t,"LINAS-AUTHZ-001","仅所有者可预约安装"));}
-    if !matches!(b.action.as_str(),"install"|"upgrade"|"reinstall"){return Err(ApiError::field(t,"action","action 允许 install、upgrade、reinstall"));}
-    if b.package_id.trim().is_empty(){return Err(ApiError::field(t,"package_id","缺少更新包标识"));}
-    let at=chrono::DateTime::parse_from_rfc3339(&b.scheduled_at).map_err(|_|ApiError::field(t,"scheduled_at","scheduled_at 必须为 RFC3339 时间"))?.with_timezone(&chrono::Utc); let now=chrono::Utc::now(); if at<=now{return Err(ApiError::field(t,"scheduled_at","预约时间必须晚于当前时间"));} if at>now+chrono::Duration::hours(24){return Err(ApiError::field(t,"scheduled_at","预约必须位于 24 小时内"));}
-    let payload=json!({"bundle_dir":b.bundle_dir});
-    let id=new_id(); let now_iso=iso_now(); sqlx::query("INSERT INTO install_schedules (id,package_id,version,action,scheduled_at,state,payload_json,created_by,created_at) VALUES (?,?,?,?,?,'scheduled',?,?,?)").bind(&id).bind(b.package_id.trim()).bind(&b.version).bind(&b.action).bind(at.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)).bind(payload.to_string()).bind(&ctx.user.id).bind(&now_iso).execute(&state.pool).await.map_err(|_|internal(t))?;
-    audit_action(&state,&headers,&ctx,"updates.install.schedule","install_schedule",Some(&id),json!({"action":b.action,"scheduled_at":b.scheduled_at})).await; Ok((StatusCode::CREATED,Json(json!({"id":id,"state":"scheduled"}))))
+    let t = &req.0; require_cap(&ctx, t, "system.manage")?;
+    if ctx.effective_role != crate::auth::Role::Owner && ctx.effective_role != crate::auth::Role::Admin { return Err(ApiError::forbidden(t, "LINAS-AUTHZ-001", "仅管理员或所有者可预约安装")); }
+    if !matches!(b.action.as_str(), "install" | "upgrade" | "reinstall") { return Err(ApiError::field(t, "action", "action 允许 install、upgrade、reinstall")); }
+    if b.package_id.trim().is_empty() || b.package_id.len() > 128 { return Err(ApiError::field(t, "package_id", "缺少更新包标识或标识过长")); }
+    let at = chrono::DateTime::parse_from_rfc3339(&b.scheduled_at).map_err(|_| ApiError::field(t, "scheduled_at", "scheduled_at 必须为 RFC3339 时间"))?.with_timezone(&chrono::Utc);
+    let now = chrono::Utc::now();
+    if at < now + chrono::Duration::minutes(5) { return Err(ApiError::field(t, "scheduled_at", "预约开始时间必须晚于当前时间至少 5 分钟")); }
+    if at > now + chrono::Duration::hours(24) { return Err(ApiError::field(t, "scheduled_at", "预约必须位于 24 小时内")); }
+    let bundle = b.bundle_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ApiError::field(t, "bundle_dir", "预约安装必须提供已下载的更新包目录"))?;
+    if !valid_bundle_dir(bundle) { return Err(ApiError::field(t, "bundle_dir", "更新包目录必须位于 /system-data/updates/ 或 /mnt/ 且存在")); }
+    if !Path::new(&format!("{bundle}/manifest.json")).is_file() { return Err(ApiError::field(t, "bundle_dir", "更新包缺少 manifest.json")); }
+    if !Path::new(&format!("{bundle}/manifest.sig")).is_file() { return Err(ApiError::field(t, "bundle_dir", "更新包缺少 manifest.sig")); }
+    let existing: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM install_schedules WHERE state IN ('scheduled','running')").fetch_one(&state.pool).await.unwrap_or(0);
+    if existing > 0 { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-SCHEDULE-EXISTS", "已有预约安装", "同时仅允许一个预约或进行中的安装")); }
+    let payload = json!({"bundle_dir": bundle});
+    let id = new_id(); let now_iso = iso_now();
+    sqlx::query("INSERT INTO install_schedules (id,package_id,version,action,scheduled_at,state,payload_json,created_by,created_at) VALUES (?,?,?,?,?,'scheduled',?,?,?)")
+        .bind(&id).bind(b.package_id.trim()).bind(&b.version).bind(&b.action).bind(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).bind(payload.to_string()).bind(&ctx.user.id).bind(&now_iso)
+        .execute(&state.pool).await.map_err(|_| internal(t))?;
+    audit_action(&state, &headers, &ctx, "updates.install.schedule", "install_schedule", Some(&id), json!({"action": b.action, "scheduled_at": b.scheduled_at, "bundle_dir": bundle})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "state": "scheduled"}))))
 }
 pub async fn cancel_install_schedule(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"system.manage")?; let res=sqlx::query("UPDATE install_schedules SET state='cancelled',cancelled_at=? WHERE id=? AND state='scheduled'").bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_|internal(t))?; if res.rows_affected()==0{return Err(ApiError::new(t,StatusCode::CONFLICT,"LINAS-SCHEDULE-STATE","预约不可取消","仅尚未开始的预约可以取消"));}
-    audit_action(&state,&headers,&ctx,"updates.install.cancel","install_schedule",Some(&id),json!({})).await; Ok(Json(json!({"id":id,"state":"cancelled"})))
+    let t = &req.0; require_cap(&ctx, t, "system.manage")?;
+    let row = sqlx::query("SELECT state FROM install_schedules WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(t))?.ok_or_else(|| nf(t, "预约安装"))?;
+    let st = row_str(&row, "state");
+    if st != "scheduled" { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-SCHEDULE-STATE", "预约不可取消", if st == "running" { "安装已开始，仅写槽阶段可通过取消安装处理" } else { "仅尚未开始的预约可以取消" })); }
+    let res = sqlx::query("UPDATE install_schedules SET state='cancelled',cancelled_at=? WHERE id=? AND state='scheduled'").bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_| internal(t))?;
+    if res.rows_affected() == 0 { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-SCHEDULE-STATE", "预约不可取消", "仅尚未开始的预约可以取消")); }
+    audit_action(&state, &headers, &ctx, "updates.install.cancel", "install_schedule", Some(&id), json!({})).await;
+    Ok(Json(json!({"id": id, "state": "cancelled"})))
 }
-async fn owner_context(state:&AppState,user_id:&str,t:&str)->ApiResult<crate::auth::AuthContext>{
-    let user=crate::auth::load_user_by_id(&state.pool,user_id).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"所有者账户"))?; let now=iso_now(); Ok(crate::auth::AuthContext{session:crate::auth::SessionRow{id:"scheduled-task".into(),user_id:user.id.clone(),client_type:"system".into(),device_name:"scheduler".into(),ip:"127.0.0.1".into(),user_agent:"linas-scheduler".into(),mfa_state:"verified".into(),state:"active".into(),failed_mfa_count:0,remember_device:false,mfa_expires_at:None,mfa_verified_at:Some(now.clone()),created_at:now.clone(),last_seen_at:now.clone(),expires_at:(chrono::Utc::now()+chrono::Duration::hours(1)).to_rfc3339()},user:user.clone(),effective_role:crate::auth::Role::Owner,capabilities:crate::auth::Role::Owner.capabilities(),mfa_enroll_required:false,policy:crate::policy::AuthPolicy::default_policy()})
+async fn owner_context(state: &AppState, user_id: &str, t: &str) -> ApiResult<crate::auth::AuthContext> {
+    let user = crate::auth::load_user_by_id(&state.pool, user_id).await.map_err(|_| internal(t))?.ok_or_else(|| nf(t, "所有者账户"))?;
+    let now = iso_now();
+    Ok(crate::auth::AuthContext { session: crate::auth::SessionRow { id: "scheduled-task".into(), user_id: user.id.clone(), client_type: "system".into(), device_name: "scheduler".into(), ip: "127.0.0.1".into(), user_agent: "linas-scheduler".into(), mfa_state: "verified".into(), state: "active".into(), failed_mfa_count: 0, remember_device: false, mfa_expires_at: None, mfa_verified_at: Some(now.clone()), created_at: now.clone(), last_seen_at: now.clone(), expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339() }, user: user.clone(), effective_role: crate::auth::Role::Owner, capabilities: crate::auth::Role::Owner.capabilities(), mfa_enroll_required: false, policy: crate::policy::AuthPolicy::default_policy() })
 }
-async fn run_schedule_row(state:&AppState,row_id:&str,t:&str){
-    let Ok(Some(r))=sqlx::query("SELECT package_id,version,action,payload_json,created_by FROM install_schedules WHERE id=? AND state='scheduled'").bind(row_id).fetch_optional(&state.pool).await else {return;};
-    let _=sqlx::query("UPDATE install_schedules SET state='running' WHERE id=? AND state='scheduled'").bind(row_id).execute(&state.pool).await;
-    let payload:Value=serde_json::from_str(&row_str(&r,"payload_json")).unwrap_or_else(|_|json!({})); let bundle=payload["bundle_dir"].as_str().filter(|s|!s.is_empty()).map(str::to_string);
-    let owner=match owner_context(state,&row_str(&r,"created_by"),t).await { Ok(c)=>c, Err(_)=>match sqlx::query_scalar::<_,String>("SELECT id FROM users WHERE role='owner' AND status='active' ORDER BY created_at LIMIT 1").fetch_optional(&state.pool).await { Ok(Some(id))=>match owner_context(state,&id,t).await{Ok(c)=>c,Err(_)=>return}, _=>return } };
-    let body=crate::updates::ApplyReq{bundle_dir:bundle,version:Some(row_str(&r,"version")).filter(|v|!v.is_empty()),root_image_path:None,uki_path:None,sha256:None,signature_b64:None,confirm:"UPDATE".into()};
-    // updates::apply expects full bundle paths when version/root_image are not provided; scheduled installs require a signed bundle directory.
-    let result=if body.bundle_dir.is_none() { Err(ApiError::field(t,"bundle_dir","预约安装必须提供已下载的更新包目录")) } else { crate::updates::apply(State(state.clone()),Extension(RequestId(new_id())),HeaderMap::new(),owner,NasJson(body)).await.map(|_|()) };
-    match result { Ok(())=>{let _=sqlx::query("UPDATE install_schedules SET state='completed' WHERE id=?").bind(row_id).execute(&state.pool).await;}, Err(e)=>{let _=sqlx::query("UPDATE install_schedules SET state='failed',error=? WHERE id=?").bind(e.detail.chars().take(500).collect::<String>()).bind(row_id).execute(&state.pool).await;} }
+async fn run_schedule_row(state: &AppState, row_id: &str, t: &str) {
+    let Ok(Some(r)) = sqlx::query("SELECT package_id,version,action,payload_json,created_by FROM install_schedules WHERE id=? AND state='scheduled'").bind(row_id).fetch_optional(&state.pool).await else { return; };
+    let payload: Value = serde_json::from_str(&row_str(&r, "payload_json")).unwrap_or_else(|_| json!({}));
+    let bundle = payload["bundle_dir"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    let version = row_str(&r, "version");
+    if let Some(reason) = schedule_block_reason(state, bundle.as_deref(), &version).await {
+        let mut p = payload.clone(); p["last_skip_reason"] = json!(reason); p["last_skip_at"] = json!(iso_now());
+        let _ = sqlx::query("UPDATE install_schedules SET payload_json=?,error=? WHERE id=? AND state='scheduled'").bind(p.to_string()).bind(reason.chars().take(500).collect::<String>()).bind(row_id).execute(&state.pool).await;
+        return;
+    }
+    let claimed = sqlx::query("UPDATE install_schedules SET state='running',error='' WHERE id=? AND state='scheduled'").bind(row_id).execute(&state.pool).await;
+    if claimed.map(|r| r.rows_affected() == 0).unwrap_or(true) { return; }
+    let owner = match owner_context(state, &row_str(&r, "created_by"), t).await {
+        Ok(c) => c,
+        Err(_) => match sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE role='owner' AND status='active' ORDER BY created_at LIMIT 1").fetch_optional(&state.pool).await {
+            Ok(Some(id)) => match owner_context(state, &id, t).await { Ok(c) => c, Err(_) => { let _ = sqlx::query("UPDATE install_schedules SET state='failed',error='找不到可执行安装的用户' WHERE id=?").bind(row_id).execute(&state.pool).await; return; } },
+            _ => { let _ = sqlx::query("UPDATE install_schedules SET state='failed',error='找不到可执行安装的用户' WHERE id=?").bind(row_id).execute(&state.pool).await; return; }
+        }
+    };
+    let body = crate::updates::ApplyReq { bundle_dir: bundle, version: Some(version).filter(|v| !v.is_empty()), root_image_path: None, uki_path: None, sha256: None, signature_b64: None, confirm: "UPDATE".into() };
+    let result = if body.bundle_dir.is_none() { Err(ApiError::field(t, "bundle_dir", "预约安装必须提供已下载的更新包目录")) } else { crate::updates::apply(State(state.clone()), Extension(RequestId(new_id())), HeaderMap::new(), owner, NasJson(body)).await.map(|_| ()) };
+    match result {
+        Ok(()) => { let _ = sqlx::query("UPDATE install_schedules SET state='completed',error='' WHERE id=?").bind(row_id).execute(&state.pool).await; crate::ops_ext::notify_event(state, "info", "预约安装已完成", &format!("预约任务 {row_id} 已完成槽位写入并进入重启流程")).await; }
+        Err(e) => { let detail = format!("{}：{}", e.title, e.detail).chars().take(500).collect::<String>(); let _ = sqlx::query("UPDATE install_schedules SET state='failed',error=? WHERE id=?").bind(&detail).bind(row_id).execute(&state.pool).await; crate::ops_ext::notify_event(state, "warning", "预约安装失败", &format!("预约任务 {row_id} 执行失败：{detail}")).await; }
+    }
 }
-pub async fn install_schedules_tick(state:&AppState){
-    let now=iso_now(); let rows=sqlx::query("SELECT id FROM install_schedules WHERE state='scheduled' AND scheduled_at<=?").bind(&now).fetch_all(&state.pool).await.unwrap_or_default(); for r in rows { run_schedule_row(state,&row_str(&r,"id"),"schedule-tick").await; }
+pub async fn install_schedules_tick(state: &AppState) {
+    let now = chrono::Utc::now();
+    let rows = sqlx::query("SELECT id,version,payload_json,scheduled_at,error FROM install_schedules WHERE state='scheduled' ORDER BY scheduled_at ASC").fetch_all(&state.pool).await.unwrap_or_default();
+    for r in rows {
+        let id = row_str(&r, "id");
+        let scheduled = chrono::DateTime::parse_from_rfc3339(&row_str(&r, "scheduled_at")).ok().map(|d| d.with_timezone(&chrono::Utc));
+        if scheduled.is_some_and(|t| now > t + chrono::Duration::hours(24)) {
+            let reason = "预约窗口已过期（超过预约时间 24 小时未执行），已自动作废";
+            let res = sqlx::query("UPDATE install_schedules SET state='failed',error=? WHERE id=? AND state='scheduled'").bind(reason).bind(&id).execute(&state.pool).await;
+            if res.map(|r| r.rows_affected() > 0).unwrap_or(false) { crate::ops_ext::notify_event(state, "warning", "预约安装已作废", &format!("预约任务 {id}：{reason}")).await; }
+            continue;
+        }
+        let Some(scheduled) = scheduled else { continue; };
+        if now < scheduled { continue; }
+        let payload: Value = serde_json::from_str(&row_str(&r, "payload_json")).unwrap_or_else(|_| json!({}));
+        let bundle = payload["bundle_dir"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(reason) = schedule_block_reason(state, bundle.as_deref(), &row_str(&r, "version")).await {
+            let last_notified = payload["skip_notified_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+            let should_notify = last_notified.is_none_or(|t| now - t > chrono::Duration::minutes(30)) || row_opt_str(&r, "error").as_deref() != Some(reason.as_str());
+            let mut p = payload.clone();
+            if should_notify { p["skip_notified_at"] = json!(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)); crate::ops_ext::notify_event(state, "warning", "预约安装已跳过", &format!("预约任务 {id} 到点未执行：{reason}")).await; }
+            p["last_skip_reason"] = json!(reason); p["last_skip_at"] = json!(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let _ = sqlx::query("UPDATE install_schedules SET payload_json=?,error=? WHERE id=? AND state='scheduled'").bind(p.to_string()).bind(reason).bind(&id).execute(&state.pool).await;
+            continue;
+        }
+        run_schedule_row(state, &id, "schedule-tick").await;
+    }
 }
 
 // ---------- A-100 recovery-mode owner reset & reinstall ----------

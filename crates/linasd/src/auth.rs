@@ -3397,6 +3397,8 @@ pub async fn init_app(
         .route("/api/v1/system/fans/policies", get(crate::p5::list_fan_policies))
         .route("/api/v1/system/fans/policies/{chip}/{fan}", put(crate::p5::put_fan_policy))
         .route("/api/v1/system/fans/control", post(crate::p5::toggle_fan_control))
+        .route("/api/v1/system/fans/preset", post(crate::p5::apply_fan_preset))
+        .route("/api/v1/system/fans/policies/{chip}/{fan}/test", post(crate::p5::test_fan))
         .route("/api/v1/updates/install-schedules", get(crate::p5::list_install_schedules).post(crate::p5::create_install_schedule))
         .route("/api/v1/updates/install-schedules/{id}/cancel", post(crate::p5::cancel_install_schedule))
         .route("/api/v1/emergency/reset-owner-password", post(crate::p5::emergency_reset_owner_password))

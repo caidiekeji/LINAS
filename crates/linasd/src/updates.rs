@@ -73,7 +73,6 @@ pub struct ApplyReq {
 
 pub async fn apply(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ApplyReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
-    if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅所有者可执行系统更新")); }
     if body.confirm != "UPDATE" { return Err(ApiError::field(trace, "confirm", "确认文本必须为 UPDATE")); }
     let pubkey = "/etc/linas/update.pub";
     if !Path::new(pubkey).is_file() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-NO-KEY", "更新通道未配置签名公钥", "缺少 /etc/linas/update.pub，拒绝安装未签名更新")); }

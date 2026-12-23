@@ -433,21 +433,48 @@ fn ssdp_discover()->Vec<(String,String,String)>{
     use std::net::{SocketAddr,UdpSocket};
     let mut out=Vec::new();
     let Ok(sock)=UdpSocket::bind("0.0.0.0:0") else {return out;};
-    let _=sock.set_read_timeout(Some(Duration::from_millis(800)));
+    let _=sock.set_read_timeout(Some(Duration::from_millis(250)));
     let msg="M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
     if sock.send_to(msg.as_bytes(),SocketAddr::from(([239,255,255,250],1900))).is_err(){return out;}
     let deadline=std::time::Instant::now()+Duration::from_secs(5);
     let mut seen=std::collections::HashSet::new();
     while std::time::Instant::now()<deadline {
-        let mut buf=[0u8;4096]; match sock.recv_from(&mut buf){ Ok((n,_))=>{ let text=String::from_utf8_lossy(&buf[..n]).to_string(); let mut loc=String::new(); let mut usn=String::new(); let mut st=String::new(); for l in text.lines(){ let low=l.to_ascii_lowercase(); if let Some(v)=low.strip_prefix("location:"){loc=l[8..].trim().to_string();} if let Some(_)=low.strip_prefix("usn:"){usn=l[4..].trim().to_string();} if let Some(_)=low.strip_prefix("st:"){st=l[3..].trim().to_string();} } if !loc.is_empty()&&seen.insert(loc.clone()){out.push((loc,usn,st));} }, Err(_)=>break }
+        let mut buf=[0u8;4096];
+        match sock.recv_from(&mut buf) {
+            Ok((n,_))=>{ let text=String::from_utf8_lossy(&buf[..n]).to_string(); let mut loc=String::new(); let mut usn=String::new(); let mut st=String::new(); for l in text.lines(){ let low=l.to_ascii_lowercase(); if low.starts_with("location:"){loc=l[9..].trim().to_string();} if low.starts_with("usn:"){usn=l[4..].trim().to_string();} if low.starts_with("st:"){st=l[3..].trim().to_string();} } if !loc.is_empty()&&seen.insert(loc.clone()){out.push((loc,usn,st));} }
+            Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut)=>continue,
+            Err(_)=>break,
+        }
     }
     out
+}
+async fn dlna_enabled(state:&AppState)->bool{ get_setting(&state.pool,"media.dlna").await.and_then(|v|v["enabled"].as_bool()).unwrap_or(false) }
+async fn allowed_media_path(state:&AppState,path:&str,t:&str)->ApiResult<std::path::PathBuf>{
+    let rows=sqlx::query("SELECT d.mount_path, l.subpath FROM media_libraries l JOIN storage_datasets d ON d.id = l.dataset_id WHERE l.enabled = 1").fetch_all(&state.pool).await.map_err(|_|internal(t))?;
+    let canonical=std::fs::canonicalize(path).map_err(|_|ApiError::field(t,"media_path","媒体文件不存在或不可读"))?;
+    if !canonical.is_file(){return Err(ApiError::field(t,"media_path","媒体路径不是文件"));}
+    for r in rows {
+        let mount=row_str(&r,"mount_path"); let sub=row_str(&r,"subpath");
+        let root=if sub.is_empty(){std::path::PathBuf::from(&mount)}else{std::path::PathBuf::from(&mount).join(&sub)};
+        let Ok(root)=std::fs::canonicalize(root) else {continue;};
+        if canonical.starts_with(&root){return Ok(canonical);}
+    }
+    Err(ApiError::field(t,"media_path","媒体文件不在已启用且允许访问的媒体库中"))
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoverReq { #[serde(default="default_true")] pub refresh: bool }
-pub async fn discover_dlna(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+pub async fn discover_dlna(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"media.use")?;
+    if !dlna_enabled(&state).await { return Err(ApiError::new(t,StatusCode::CONFLICT,"LINAS-DLNA-DISABLED","DLNA 服务未启用","请先在管理员设置中启用 DLNA 并配置媒体库与用户组")); }
+    let refresh=if body.is_empty(){true}else{serde_json::from_slice::<DiscoverReq>(&body).map(|b|b.refresh).unwrap_or(true)};
+    if !refresh {
+        let rows=sqlx::query("SELECT id,name,device_type,location,control_url,last_seen_at FROM dlna_renderers WHERE last_seen_at >= ? ORDER BY last_seen_at DESC").bind((chrono::Utc::now()-chrono::Duration::seconds(60)).to_rfc3339()).fetch_all(&state.pool).await.unwrap_or_default();
+        if !rows.is_empty() {
+            let items:Vec<Value>=rows.iter().map(|r|json!({"id":row_str(r,"id"),"name":row_str(r,"name"),"device_type":row_str(r,"device_type"),"location":row_str(r,"location"),"control_url":row_str(r,"control_url"),"last_seen_at":row_str(r,"last_seen_at"),"online":true})).collect();
+            return Ok(Json(json!({"items":items,"renderers":items,"cached":true,"ssdp_timeout_seconds":5})));
+        }
+    }
     let found=tokio::task::spawn_blocking(ssdp_discover).await.map_err(|_|internal(t))?;
     let now=iso_now(); let mut results=Vec::new();
     for (location,usn,st) in found {
@@ -455,13 +482,12 @@ pub async fn discover_dlna(State(state): State<AppState>, Extension(req): Extens
         let desc=http_get_small(&location).await.unwrap_or_default();
         let name=xml_tag(&desc,"friendlyName").unwrap_or_else(||"DLNA 渲染器".into()); let model=xml_tag(&desc,"modelName").unwrap_or_default(); let device_type=xml_tag(&desc,"deviceType").unwrap_or_default();
         let control_base=xml_tag(&desc,"URLBase").unwrap_or_else(|| if let Some(i)=location.find("://").and_then(|k|location[k+3..].find('/').map(|j|k+3+j)){location[..i].to_string()}else{location.trim_end_matches('/').to_string()});
-        // Extract AVTransport controlURL from the first service block.
         let control=desc.find("AVTransport").and_then(|idx|{ let chunk=&desc[idx..]; xml_tag(chunk,"controlURL") }).map(|c| if c.starts_with("http"){c}else if c.starts_with('/'){format!("{control_base}{c}")}else{format!("{control_base}/{c}")}).unwrap_or_default();
         let existing:Option<String>=sqlx::query_scalar("SELECT id FROM dlna_renderers WHERE location=?").bind(&location).fetch_optional(&state.pool).await.ok().flatten(); let id=existing.unwrap_or_else(new_id);
         let _=sqlx::query("INSERT INTO dlna_renderers (id,name,device_type,location,control_url,last_seen_at,created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(location) DO UPDATE SET name=excluded.name,device_type=excluded.device_type,control_url=excluded.control_url,last_seen_at=excluded.last_seen_at").bind(&id).bind(&name).bind(&device_type).bind(&location).bind(&control).bind(&now).bind(&now).execute(&state.pool).await;
         results.push(json!({"id":id,"name":name,"model":model,"device_type":device_type,"location":location,"control_url":control,"usn":usn,"online":true,"last_seen_at":now}));
     }
-    Ok(Json(json!({"items":results,"discovered_at":now,"ssdp_timeout_seconds":5})))
+    Ok(Json(json!({"items":results,"renderers":results,"discovered_at":now,"ssdp_timeout_seconds":5})))
 }
 pub async fn list_dlna_renderers(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"media.use")?;
@@ -484,59 +510,120 @@ async fn soap_post(control:&str,service:&str,action:&str,body:&str)->Result<Stri
     let mut buf=Vec::new(); let mut tmp=[0u8;4096]; loop { let n=tokio::time::timeout(Duration::from_secs(5),stream.read(&mut tmp)).await.map_err(|_|"读取响应超时".to_string())?.map_err(|e|e.to_string())?; if n==0{break;} buf.extend_from_slice(&tmp[..n]); if buf.len()>256*1024{break;} }
     let text=String::from_utf8_lossy(&buf).to_string(); let status=text.lines().next().unwrap_or(""); if !status.contains(" 200 "){return Err(format!("渲染器返回错误：{status}"));} Ok(text.split_once("\r\n\r\n").map(|(_,b)|b.to_string()).unwrap_or_default())
 }
+fn parse_upnp_time(s:&str)->i64{ let parts:Vec<&str>=s.trim().split(':').collect(); if parts.len()==3 { let h=parts[0].trim_matches(|c:char|!c.is_ascii_digit()).parse::<i64>().unwrap_or(0); let m=parts[1].trim_matches(|c:char|!c.is_ascii_digit()).parse::<i64>().unwrap_or(0); let sec=parts[2].split('.').next().unwrap_or("0").trim_matches(|c:char|!c.is_ascii_digit()).parse::<i64>().unwrap_or(0); h*3600+m*60+sec } else { 0 } }
+async fn query_transport(control:&str)->Result<(String,i64,i64),String>{
+    let info=soap_post(control,"AVTransport","GetTransportInfo","<InstanceID>0</InstanceID>").await?;
+    let raw_state=xml_tag(&info,"CurrentTransportState").unwrap_or_else(||"UNKNOWN".into());
+    let mapped=match raw_state.as_str(){"PLAYING"=>"playing","PAUSED_PLAYBACK"=>"paused","STOPPED"=>"stopped","TRANSITIONING"=>"buffering",_=>"unknown"};
+    let (mut pos,mut dur)=(0i64,0i64);
+    if let Ok(p)=soap_post(control,"AVTransport","GetPositionInfo","<InstanceID>0</InstanceID>").await {
+        if let Some(v)=xml_tag(&p,"RelTime"){pos=parse_upnp_time(&v);} if let Some(v)=xml_tag(&p,"TrackDuration"){dur=parse_upnp_time(&v);}
+    }
+    Ok((mapped.to_string(),pos,dur))
+}
 fn server_base_url()->String{ std::env::var("LINAS_PUBLIC_URL").unwrap_or_else(|_| format!("http://{}:{}", std::env::var("LINAS_HOSTNAME").unwrap_or_else(|_|"linas.local".into()), std::env::var("LINAS_HTTP_PORT").ok().and_then(|v|v.parse::<u16>().ok()).unwrap_or(80))) }
+fn mime_for_path(path:&str)->&'static str{ match path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(){"mp4"|"m4v"=>"video/mp4","webm"=>"video/webm","mkv"=>"video/x-matroska","mov"=>"video/quicktime","mp3"=>"audio/mpeg","flac"=>"audio/flac","wav"=>"audio/wav","aac"|"m4a"=>"audio/mp4","ogg"|"oga"=>"audio/ogg","jpg"|"jpeg"=>"image/jpeg","png"=>"image/png","webp"=>"image/webp",_=>"application/octet-stream"} }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CastReq { pub renderer_id: String, pub media_path: String }
 pub async fn start_cast(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(b): NasJson<CastReq>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"media.use")?;
+    if !dlna_enabled(&state).await { return Err(ApiError::new(t,StatusCode::CONFLICT,"LINAS-DLNA-DISABLED","DLNA 服务未启用","请先在管理员设置中启用 DLNA")); }
     let r=sqlx::query("SELECT name,location,control_url FROM dlna_renderers WHERE id=?").bind(&b.renderer_id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"DLNA 渲染器"))?;
     if row_str(&r,"control_url").is_empty(){return Err(ApiError::new(t,axum::http::StatusCode::UNPROCESSABLE_ENTITY,"LINAS-DLNA-NO-CONTROL","渲染器缺少控制端点","重新发现渲染器后再试"));}
     if b.media_path.trim().is_empty()||b.media_path.contains("..")||b.media_path.contains('\0')||b.media_path.len()>1024{return Err(ApiError::field(t,"media_path","媒体路径不合法"));}
+    let canonical=allowed_media_path(&state,&b.media_path,t).await?; let media_path=canonical.to_string_lossy().to_string();
     let renderer_ip=row_str(&r,"location").split("://").nth(1).and_then(|s|s.split('/').next()).and_then(|s|s.split(':').next()).unwrap_or("0.0.0.0").to_string();
     let id=new_id(); let exp=(chrono::Utc::now()+chrono::Duration::hours(4)).timestamp_millis();
-    let token=state.master_key.seal(json!({"id":id,"media_path":b.media_path,"renderer_ip":renderer_ip,"exp":exp}).to_string().as_bytes()).map_err(|_|internal(t))?;
+    let token=state.master_key.seal(json!({"id":id,"media_path":media_path,"renderer_ip":renderer_ip,"exp":exp}).to_string().as_bytes()).map_err(|_|internal(t))?;
     let url=format!("{}/api/v1/public/dlna/stream/{}",server_base_url(),base64_url(&token));
-    let didl=format!("<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"{id}\" parentID=\"0\" restricted=\"1\"><dc:title xmlns:dc=\"http://purl.org/dc/elements/1.1/\">{}</dc:title><upnp:class xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">object.item.videoItem</upnp:class><res protocolInfo=\"http-get:*:video/mpeg:*\">{url}</res></item></DIDL-Lite>",b.media_path.rsplit('/').next().unwrap_or("media").replace('&',"&amp;").replace('<',"&lt;"));
-    let set_body=format!("<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",url.replace('&',"&amp;"),didl.replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;"));
+    let mime=mime_for_path(&media_path); let title=media_path.rsplit('/').next().unwrap_or("media").replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
+    let didl=format!("<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"{id}\" parentID=\"0\" restricted=\"1\"><dc:title xmlns:dc=\"http://purl.org/dc/elements/1.1/\">{title}</dc:title><upnp:class xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">{}</upnp:class><res protocolInfo=\"http-get:*:{mime}:*\">{url}</res></item></DIDL-Lite>",if mime.starts_with("audio/"){"object.item.audioItem.musicTrack"}else if mime.starts_with("image/"){"object.item.imageItem.photo"}else{"object.item.videoItem"});
+    let set_body=format!("<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",url.replace('&',"&amp;"),didl.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;"));
     soap_post(&row_str(&r,"control_url"),"AVTransport","SetAVTransportURI",&set_body).await.map_err(|e|ApiError::new(t,axum::http::StatusCode::BAD_GATEWAY,"LINAS-DLNA-CONTROL","渲染器控制失败",e))?;
     soap_post(&row_str(&r,"control_url"),"AVTransport","Play","<InstanceID>0</InstanceID><Speed>1</Speed>").await.map_err(|e|ApiError::new(t,axum::http::StatusCode::BAD_GATEWAY,"LINAS-DLNA-CONTROL","渲染器播放失败",e))?;
-    let sess=json!({"id":id,"renderer_id":b.renderer_id,"renderer_name":row_str(&r,"name"),"media_path":b.media_path,"url":url,"state":"playing","expires_at":exp,"started_by":ctx.user.id,"started_at":iso_now()});
+    // 同一渲染器只保留一个当前投送会话。
+    if let Ok(mut g)=cast_state().lock(){ let old:Vec<String>=g.iter().filter(|(_,v)|v["renderer_id"].as_str()==Some(b.renderer_id.as_str())&&v["state"].as_str()!=Some("stopped")&&v["state"].as_str()!=Some("ended")).map(|(k,_)|k.clone()).collect(); for k in old { if let Some(v)=g.get_mut(&k){v["state"]=json!("stopped");v["stopped_at"]=json!(chrono::Utc::now().timestamp_millis());} }; }
+    let sess=json!({"id":id,"renderer_id":b.renderer_id,"renderer_name":row_str(&r,"name"),"renderer_ip":renderer_ip,"media_path":media_path,"mime":mime,"url":url,"state":"playing","transport_state":"playing","position_seconds":0,"duration_seconds":0,"failures":0,"expires_at":exp,"started_by":ctx.user.id,"started_at":iso_now(),"updated_at":iso_now()});
     cast_state().lock().map_err(|_|internal(t))?.insert(id.clone(),sess.clone());
-    audit_action(&state,&headers,&ctx,"media.dlna.cast.start","dlna_cast",Some(&id),json!({"renderer_id":b.renderer_id,"media_path":b.media_path})).await;
+    let _=sqlx::query("UPDATE dlna_renderers SET last_seen_at=? WHERE id=?").bind(iso_now()).bind(&b.renderer_id).execute(&state.pool).await;
+    audit_action(&state,&headers,&ctx,"media.dlna.cast.start","dlna_cast",Some(&id),json!({"renderer_id":b.renderer_id,"media_path":media_path,"mime":mime})).await;
     Ok(Json(sess))
 }
 fn base64_url(s:&str)->String{ STANDARD_NO_PAD.encode(s) }
+async fn refresh_cast(state:&AppState,id:&str){
+    let sess={ let Ok(g)=cast_state().lock() else{return;}; let Some(v)=g.get(id) else{return;}; if matches!(v["state"].as_str(),Some("stopped"|"ended"|"error")){return;} v.clone() };
+    let rid=sess["renderer_id"].as_str().unwrap_or("").to_string();
+    let row=sqlx::query("SELECT control_url FROM dlna_renderers WHERE id=?").bind(&rid).fetch_optional(&state.pool).await.ok().flatten();
+    let ctrl=row.as_ref().map(|r|row_str(r,"control_url")).unwrap_or_default();
+    let result=if ctrl.is_empty(){Err("缺少控制端点".to_string())}else{match tokio::time::timeout(Duration::from_secs(2),query_transport(&ctrl)).await{Ok(r)=>r,Err(_)=>Err("状态查询超时（2 秒）".to_string())}};
+    match result {
+        Ok((st,pos,dur))=>{
+            let _=sqlx::query("UPDATE dlna_renderers SET last_seen_at=? WHERE id=?").bind(iso_now()).bind(&rid).execute(&state.pool).await;
+            if let Ok(mut g)=cast_state().lock(){ if let Some(v)=g.get_mut(id){
+                let mapped=if st=="stopped"{"stopped"}else{st.as_str()};
+                v["transport_state"]=json!(st); v["state"]=json!(mapped); v["position_seconds"]=json!(pos); v["duration_seconds"]=json!(dur); v["failures"]=json!(0); v["updated_at"]=json!(iso_now());
+                if mapped=="stopped" && v.get("stopped_at").is_none(){v["stopped_at"]=json!(chrono::Utc::now().timestamp_millis());}
+            } }
+        }
+        Err(e)=>{
+            let failures={ let Ok(mut g)=cast_state().lock() else{return;}; if let Some(v)=g.get_mut(id){
+                let f=v["failures"].as_i64().unwrap_or(0)+1; v["failures"]=json!(f); v["last_error"]=json!(e); v["updated_at"]=json!(iso_now());
+                if f>=3 { v["state"]=json!("error"); } f
+            } else { 0 } };
+            if failures>=3 { let _=sqlx::query("UPDATE dlna_renderers SET last_seen_at=? WHERE id=?").bind("1970-01-01T00:00:00Z").bind(&rid).execute(&state.pool).await; }
+        }
+    }
+}
 pub async fn list_casts(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"media.use")?;
-    let now=chrono::Utc::now().timestamp_millis(); let mut g=cast_state().lock().map_err(|_|internal(t))?; g.retain(|_,v|v["expires_at"].as_i64().unwrap_or(0)>now);
-    Ok(Json(json!({"items":g.values().cloned().collect::<Vec<_>>()})))
+    let ids:Vec<String>={ let g=cast_state().lock().map_err(|_|internal(t))?; g.keys().cloned().collect() };
+    for id in ids { refresh_cast(&state,&id).await; }
+    let now=chrono::Utc::now().timestamp_millis(); let mut g=cast_state().lock().map_err(|_|internal(t))?;
+    g.retain(|_,v|{ let exp=v["expires_at"].as_i64().unwrap_or(0); let stopped=v["stopped_at"].as_i64().unwrap_or(0); exp>now && !(stopped>0 && now-stopped>300_000) });
+    let mut items=g.values().cloned().collect::<Vec<_>>(); items.sort_by(|a,b|b["started_at"].as_str().unwrap_or("").cmp(a["started_at"].as_str().unwrap_or("")));
+    Ok(Json(json!({"items":items})))
+}
+pub async fn dlna_cast_tick(state:&AppState){
+    let now=chrono::Utc::now().timestamp_millis();
+    let ids:Vec<String>={ let Ok(g)=cast_state().lock() else{return;}; g.keys().cloned().collect() };
+    for id in ids { refresh_cast(state,&id).await; }
+    if let Ok(mut g)=cast_state().lock(){ g.retain(|_,v|{ let exp=v["expires_at"].as_i64().unwrap_or(0); let stopped=v["stopped_at"].as_i64().unwrap_or(0); exp>now && !(stopped>0 && now-stopped>300_000) }); }
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CastActionReq { pub action: String }
 pub async fn control_cast(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(b): NasJson<CastActionReq>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"media.use")?;
-    let renderer_id={ let g=cast_state().lock().map_err(|_|internal(t))?; g.get(&id).ok_or_else(||nf(t,"投送会话"))?.get("renderer_id").and_then(|v|v.as_str()).unwrap_or("").to_string() };
+    let sess={ let g=cast_state().lock().map_err(|_|internal(t))?; g.get(&id).cloned().ok_or_else(||nf(t,"投送会话"))? };
+    let renderer_id=sess["renderer_id"].as_str().unwrap_or("").to_string();
     let r=sqlx::query("SELECT control_url FROM dlna_renderers WHERE id=?").bind(&renderer_id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"DLNA 渲染器"))?; let ctrl=row_str(&r,"control_url");
-    let (action,state_name)=match b.action.as_str(){"play"=>("Play","playing"),"pause"=>("Pause","paused"),"stop"=>("Stop","stopped"),_=>return Err(ApiError::field(t,"action","action 允许 play、pause、stop"))};
+    if b.action=="status" || b.action=="refresh" { refresh_cast(&state,&id).await; let out=cast_state().lock().map_err(|_|internal(t))?.get(&id).cloned().unwrap_or(sess); return Ok(Json(json!({"id":id,"session":out}))); }
+    if sess["state"]=="stopped" || sess["state"]=="ended" { return Err(ApiError::new(t,StatusCode::GONE,"LINAS-DLNA-SESSION-ENDED","投送会话已结束","请重新开始投送")); }
+    let (action,state_name)=match b.action.as_str(){"play"=>( "Play","playing"),"pause"=>("Pause","paused"),"stop"=>("Stop","stopped"),_=>return Err(ApiError::field(t,"action","action 允许 play、pause、stop、status"))};
     if action=="Play" { soap_post(&ctrl,"AVTransport","Play","<InstanceID>0</InstanceID><Speed>1</Speed>").await.map_err(|e|ApiError::new(t,axum::http::StatusCode::BAD_GATEWAY,"LINAS-DLNA-CONTROL","渲染器控制失败",e))?; } else { soap_post(&ctrl,"AVTransport",action,"<InstanceID>0</InstanceID>").await.map_err(|e|ApiError::new(t,axum::http::StatusCode::BAD_GATEWAY,"LINAS-DLNA-CONTROL","渲染器控制失败",e))?; }
-    if b.action=="stop" { cast_state().lock().map_err(|_|internal(t))?.remove(&id); } else if let Ok(mut g)=cast_state().lock() { if let Some(sess)=g.get_mut(&id) { sess["state"]=json!(state_name); } }
+    if let Ok(mut g)=cast_state().lock() { if let Some(s)=g.get_mut(&id){ s["state"]=json!(state_name); s["transport_state"]=json!(state_name); s["updated_at"]=json!(iso_now()); if b.action=="stop"{ s["stopped_at"]=json!(chrono::Utc::now().timestamp_millis()); } else { s["failures"]=json!(0); } } }
+    if b.action!="stop" { refresh_cast(&state,&id).await; }
     audit_action(&state,&headers,&ctx,"media.dlna.cast.control","dlna_cast",Some(&id),json!({"action":b.action})).await;
-    Ok(Json(json!({"id":id,"action":b.action})))
+    Ok(Json(json!({"id":id,"action":b.action,"state":state_name})))
 }
-pub async fn cast_stream(State(state): State<AppState>, headers: HeaderMap, AxPath(token_b64): AxPath<String>) -> Result<Response,ApiError> {
+pub async fn cast_stream(State(state): State<AppState>, headers: HeaderMap, connect: axum::extract::ConnectInfo<std::net::SocketAddr>, AxPath(token_b64): AxPath<String>) -> Result<Response,ApiError> {
     let trace="dlna-stream";
     let sealed=String::from_utf8(STANDARD_NO_PAD.decode(&token_b64).map_err(|_|ApiError::new(trace,axum::http::StatusCode::BAD_REQUEST,"LINAS-DLNA-TOKEN","令牌无效",""))?).map_err(|_|ApiError::new(trace,axum::http::StatusCode::BAD_REQUEST,"LINAS-DLNA-TOKEN","令牌无效",""))?;
     let data=state.master_key.open(&sealed).map_err(|_|ApiError::new(trace,axum::http::StatusCode::BAD_REQUEST,"LINAS-DLNA-TOKEN","令牌无效",""))?;
     let v:Value=serde_json::from_slice(&data).map_err(|_|ApiError::new(trace,axum::http::StatusCode::BAD_REQUEST,"LINAS-DLNA-TOKEN","令牌无效",""))?;
+    let sid=v["id"].as_str().unwrap_or("");
+    { let g=cast_state().lock().map_err(|_|internal(trace))?; let Some(s)=g.get(sid) else { return Err(ApiError::new(trace,axum::http::StatusCode::GONE,"LINAS-DLNA-SESSION-ENDED","投送会话已结束","请重新开始投送")); }; if matches!(s["state"].as_str(),Some("stopped"|"ended")) { return Err(ApiError::new(trace,axum::http::StatusCode::GONE,"LINAS-DLNA-SESSION-ENDED","投送会话已结束","视频已停止，临时链接已释放")); } }
     if chrono::Utc::now().timestamp_millis()>v["exp"].as_i64().unwrap_or(0){return Err(ApiError::new(trace,axum::http::StatusCode::GONE,"LINAS-DLNA-EXPIRED","投送链接已过期","重新投送"));}
-    let peer=headers.get("x-forwarded-for").and_then(|x|x.to_str().ok()).and_then(|s|s.split(',').next()).map(str::trim).unwrap_or(""); if !peer.is_empty() && peer!=v["renderer_ip"].as_str().unwrap_or("") { return Err(ApiError::new(trace,axum::http::StatusCode::FORBIDDEN,"LINAS-DLNA-BIND","该投送链接绑定其他渲染器","")); }
+    let forwarded=headers.get("x-forwarded-for").and_then(|x|x.to_str().ok()).and_then(|s|s.split(',').next()).map(str::trim).unwrap_or("").to_string();
+    let peer=if !forwarded.is_empty(){forwarded}else{connect.0.ip().to_string()};
+    if !peer.is_empty() && peer!=v["renderer_ip"].as_str().unwrap_or("") { return Err(ApiError::new(trace,axum::http::StatusCode::FORBIDDEN,"LINAS-DLNA-BIND","该投送链接绑定其他渲染器","")); }
     let path=v["media_path"].as_str().unwrap_or(""); if !path.starts_with('/')||path.contains(".."){return Err(ApiError::new(trace,axum::http::StatusCode::FORBIDDEN,"LINAS-DLNA-PATH","媒体路径无效",""));}
     let data=tokio::fs::read(path).await.map_err(|_|ApiError::new(trace,axum::http::StatusCode::NOT_FOUND,"LINAS-NOT-FOUND","媒体不存在",""))?;
+    let mime=mime_for_path(path);
     let range=headers.get(header::RANGE).and_then(|x|x.to_str().ok()); let total=data.len();
-    if let Some(r)=range { if let Some(spec)=r.strip_prefix("bytes=") { let (a,b)=spec.split_once('-').unwrap_or((spec,"")); let start=a.parse::<usize>().ok().or_else(||b.parse::<usize>().ok().map(|_|0)).unwrap_or(0); let end=if b.is_empty(){total.saturating_sub(1)}else{b.parse::<usize>().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))}; if start>=total||start>end{return Ok(Response::builder().status(axum::http::StatusCode::RANGE_NOT_SATISFIABLE).header(header::CONTENT_RANGE,format!("bytes */{total}")).body(Body::empty()).unwrap());} let slice=data[start..=end].to_vec(); let len=slice.len(); return Ok(Response::builder().status(axum::http::StatusCode::PARTIAL_CONTENT).header(header::CONTENT_TYPE,"video/mp4").header(header::ACCEPT_RANGES,"bytes").header(header::CONTENT_RANGE,format!("bytes {start}-{end}/{total}")).header(header::CONTENT_LENGTH,len.to_string()).body(Body::from(slice)).unwrap()); } }
-    Ok(Response::builder().status(axum::http::StatusCode::OK).header(header::CONTENT_TYPE,"video/mp4").header(header::ACCEPT_RANGES,"bytes").header(header::CONTENT_LENGTH,total.to_string()).body(Body::from(data)).unwrap())
+    if let Some(r)=range { if let Some(spec)=r.strip_prefix("bytes=") { let (a,b)=spec.split_once('-').unwrap_or((spec,"")); let start=a.parse::<usize>().ok().or_else(||b.parse::<usize>().ok().map(|_|0)).unwrap_or(0); let end=if b.is_empty(){total.saturating_sub(1)}else{b.parse::<usize>().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))}; if start>=total||start>end{return Ok(Response::builder().status(axum::http::StatusCode::RANGE_NOT_SATISFIABLE).header(header::CONTENT_RANGE,format!("bytes */{total}")).body(Body::empty()).unwrap());} let slice=data[start..=end].to_vec(); let len=slice.len(); return Ok(Response::builder().status(axum::http::StatusCode::PARTIAL_CONTENT).header(header::CONTENT_TYPE,mime).header(header::ACCEPT_RANGES,"bytes").header(header::CONTENT_RANGE,format!("bytes {start}-{end}/{total}")).header(header::CONTENT_LENGTH,len.to_string()).body(Body::from(slice)).unwrap()); } }
+    Ok(Response::builder().status(axum::http::StatusCode::OK).header(header::CONTENT_TYPE,mime).header(header::ACCEPT_RANGES,"bytes").header(header::CONTENT_LENGTH,total.to_string()).body(Body::from(data)).unwrap())
 }
 
 // ---------- F-65 registries & images ----------
@@ -637,9 +724,18 @@ async fn dump_vm_xml(state:&AppState,domain:&str,t:&str)->ApiResult<String>{
 fn replace_or_insert_devices(xml:&str,device_xml:&str)->String{
     if let Some(pos)=xml.rfind("</devices>"){ let mut s=String::with_capacity(xml.len()+device_xml.len()); s.push_str(&xml[..pos]); s.push('\n'); s.push_str(device_xml); s.push_str(&xml[pos..]); s } else { xml.to_string() }
 }
+fn xml_escape(s:&str)->String{ s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('\'',"&apos;").replace('"',"&quot;") }
 fn strip_tag_blocks(xml:&str,tag:&str)->String{
     let open=format!("<{tag}"); let close=format!("</{tag}>"); let mut out=String::new(); let mut rest=xml;
-    while let Some(i)=rest.find(&open){ let before=&rest[..i]; let selfclosing=rest[i..].find("/>").map(|j|(j,false)); let paired=rest[i..].find('>').and_then(|gt| rest[i+gt..].find(&close).map(|j|(gt+j+close.len(),true))); match (selfclosing,paired){ (Some((j,sc)),p) if p.is_none()||j< p.unwrap().0 => { out.push_str(before); rest=&rest[i+j+2..]; let _=sc; }, (_,Some((end,_))) => { out.push_str(before); let _=end; rest=&rest[i+end..]; }, _=>{out.push_str(&rest[i..]);rest="";break;} } }
+    while let Some(i)=rest.find(&open){
+        let next=rest[i+open.len()..].chars().next();
+        if !matches!(next,Some(c) if c.is_whitespace()||c=='>'||c=='/') { out.push_str(&rest[..i+open.len()]); rest=&rest[i+open.len()..]; continue; }
+        let Some(gt_rel)=rest[i..].find('>') else { out.push_str(rest); return out; };
+        let gt=i+gt_rel;
+        out.push_str(&rest[..i]);
+        if rest[i..=gt].trim_end().ends_with("/>") { rest=&rest[gt+1..]; continue; }
+        if let Some(end_rel)=rest[gt+1..].find(&close) { rest=&rest[gt+1+end_rel+close.len()..]; } else { out.push_str(&rest[i..]); rest=""; }
+    }
     out.push_str(rest); out
 }
 async fn define_vm_xml(state:&AppState,domain:&str,xml:&str,t:&str)->ApiResult<()>{
@@ -648,15 +744,15 @@ async fn define_vm_xml(state:&AppState,domain:&str,xml:&str,t:&str)->ApiResult<(
 }
 fn rebuild_vm_devices(xml:&str,cfg:&Value,base_mac:&str)->String{
     let mut x=strip_tag_blocks(xml,"interface"); let mut nics:Vec<Value>=cfg["nics"].as_array().cloned().unwrap_or_default(); if nics.is_empty(){ nics.push(json!({"idx":0,"model":"virtio","bridge":"linas0","mac":base_mac,"ip":"","enabled":true})); }
-    for (i,n) in nics.iter().enumerate(){ if n["enabled"].as_bool()==Some(false){continue;} let mac=n["mac"].as_str().filter(|s|!s.is_empty()).map(str::to_string).unwrap_or_else(||derive_mac(base_mac,i)); let model=n["model"].as_str().unwrap_or("virtio"); let kind=n["kind"].as_str().unwrap_or("bridge"); let dev=if kind=="nat"{format!("<interface type='user'><model type='{model}'/></interface>")}else{let br=n["bridge"].as_str().unwrap_or("linas0"); format!("<interface type='bridge'><source bridge='{br}'/><mac address='{mac}'/><model type='{model}'/></interface>")}; x=replace_or_insert_devices(&x,&dev); }
+    for (i,n) in nics.iter().enumerate(){ if n["enabled"].as_bool()==Some(false){continue;} let mac=n["mac"].as_str().filter(|s|!s.is_empty()).map(str::to_string).unwrap_or_else(||derive_mac(base_mac,i)); let model=n["model"].as_str().unwrap_or("virtio"); let kind=n["kind"].as_str().unwrap_or("bridge"); let dev=if kind=="nat"{format!("<interface type='user'><model type='{}'/></interface>",xml_escape(model))}else{let br=n["bridge"].as_str().unwrap_or("linas0"); format!("<interface type='bridge'><source bridge='{}'/><mac address='{}'/><model type='{}'/></interface>",xml_escape(br),xml_escape(&mac),xml_escape(model))}; x=replace_or_insert_devices(&x,&dev); }
     // disks: keep root volume, append extra configs
     x=strip_tag_blocks(&x,"disk"); let root_path=format!("/var/lib/libvirt/images/{}.qcow2",xml_domain_name(xml).replace(' ',"")); let mut disks=vec![json!({"idx":0,"target":"vda","bus":"virtio","format":"qcow2","path":root_path,"readonly":false})];
     if let Some(extra)=cfg["disks"].as_array(){ for (i,d) in extra.iter().enumerate(){ let mut dd=d.clone(); if dd["target"].as_str().unwrap_or("").is_empty(){dd["target"]=json!(format!("vd{}",(b'a'+i as u8+1) as char));} if dd["bus"].as_str().unwrap_or("").is_empty(){dd["bus"]=json!("virtio");} if dd["format"].as_str().unwrap_or("").is_empty(){dd["format"]=json!("qcow2");} if dd["path"].as_str().unwrap_or("").is_empty(){dd["path"]=json!(format!("/var/lib/libvirt/images/{}-data-{}.qcow2",xml_domain_name(xml).replace(' ', ""),i+1));} disks.push(dd); } }
-    for d in &disks { let bus=d["bus"].as_str().unwrap_or("virtio"); let fmt=d["format"].as_str().unwrap_or("qcow2"); let ro=if d["readonly"].as_bool().unwrap_or(false){" readonly='yes'"}else{""}; let dev=format!("<disk type='file' device='disk'><driver name='qemu' type='{fmt}'/><source file='{}'/><target dev='{}' bus='{bus}'/>{ro}</disk>",d["path"].as_str().unwrap_or(""),d["target"].as_str().unwrap_or("vda")); x=replace_or_insert_devices(&x,&dev); }
+    for d in &disks { let bus=d["bus"].as_str().unwrap_or("virtio"); let fmt=d["format"].as_str().unwrap_or("qcow2"); let ro=if d["readonly"].as_bool().unwrap_or(false){" readonly='yes'"}else{""}; let dev=format!("<disk type='file' device='disk'><driver name='qemu' type='{}'/><source file='{}'/><target dev='{}' bus='{}'/>{ro}</disk>",xml_escape(fmt),xml_escape(d["path"].as_str().unwrap_or("")),xml_escape(d["target"].as_str().unwrap_or("vda")),xml_escape(bus)); x=replace_or_insert_devices(&x,&dev); }
     // passthrough hosts
     x=strip_tag_blocks(&x,"hostdev"); if let Some(pts)=cfg["passthrough"].as_array(){ for p in pts { if p["enabled"].as_bool()==Some(false){continue;} let addr=p["address"].as_str().unwrap_or(""); let (domain,bus,slot,func)=split_pci(addr); let dev=format!("<hostdev mode='subsystem' type='pci' managed='yes'><source><address domain='0x{domain}' bus='0x{bus}' slot='0x{slot}' function='0x{func}'/></source></hostdev>"); x=replace_or_insert_devices(&x,&dev); } }
     // machine/cpu mode edits
-    if let Some(m)=cfg["machine"].as_str(){ x=replace_attr(&x,"domain","machine",m); } if let Some(c)=cfg["cpu_mode"].as_str(){ if let Some(i)=x.find("<cpu"){ if let Some(gt)=x[i..].find('>'){ let end=i+gt; let tag=&x[i..=end]; let newtag=if tag.contains(" mode="){set_attr(tag,"mode",c)}else{tag.replacen("<cpu","<cpu mode='".to_string().as_str(),1).replace(">", &format!(" mode='{c}'>"))}; let mut y=x.clone(); y.replace_range(i..=end,&newtag); x=y; } } }
+    if let Some(m)=cfg["machine"].as_str(){ x=replace_attr(&x,"domain","machine",&xml_escape(m)); } if let Some(c)=cfg["cpu_mode"].as_str(){ if let Some(i)=x.find("<cpu"){ if let Some(gt)=x[i..].find('>'){ let end=i+gt; let tag=&x[i..=end]; let newtag=if tag.contains(" mode="){set_attr(tag,"mode",c)}else if tag.ends_with("/>"){format!("<cpu mode='{}'/>",xml_escape(c))}else{format!("{}{}>",tag.trim_end_matches('>'),format!(" mode='{}'",xml_escape(c)))}; let mut y=x.clone(); y.replace_range(i..=end,&newtag); x=y; } } }
     x
 }
 fn xml_domain_name(xml:&str)->String{ xml_tag(xml,"name").or_else(||xml_tag(xml,"domain")).unwrap_or_else(||"linas-vm".into()) }
@@ -689,7 +785,7 @@ pub async fn put_vm_ext_config(State(state): State<AppState>, Extension(req): Ex
     if let Some(v)=b.firmware { if !matches!(v.as_str(),"uefi"|"bios"){return Err(ApiError::field(t,"firmware","firmware 仅支持 uefi 或 bios"));} cfg.insert("firmware".into(),json!(v)); }
     if let Some(v)=b.cpu_mode { if !matches!(v.as_str(),"host-passthrough"|"host-model"){return Err(ApiError::field(t,"cpu_mode","cpu_mode 仅支持 host-model 或 host-passthrough"));} cfg.insert("cpu_mode".into(),json!(v)); }
     if let Some(nics)=b.nics { if nics.len()>8{return Err(ApiError::field(t,"nics","网卡最多 8 个"));} let mut seen=std::collections::HashSet::new(); for (i,n) in nics.iter().enumerate(){ let kind=n["kind"].as_str().unwrap_or("bridge"); let model=n["model"].as_str().unwrap_or("virtio"); if !matches!(kind,"bridge"|"nat"){return Err(ApiError::field(t,"nics","网卡模式仅支持 bridge 或 nat"));} if !["virtio","e1000","e1000e","rtl8139"].contains(&model){return Err(ApiError::field(t,"nics","网卡型号不支持"));} if kind=="bridge" { let br=n["bridge"].as_str().unwrap_or(""); if !linux_bridges().iter().any(|x|x==br){return Err(ApiError::field(t,"nics",format!("宿主桥不存在：{br}")));} } let mac=n["mac"].as_str().filter(|s|!s.is_empty()).map(str::to_string).unwrap_or_else(||derive_mac(&id,i)); if !valid_mac(&mac){return Err(ApiError::field(t,"nics","MAC 地址不合法"));} if !seen.insert(mac.to_ascii_lowercase()){return Err(ApiError::field(t,"nics","MAC 地址重复"));} } let arr:Vec<Value>=nics.into_iter().enumerate().map(|(i,mut n)|{ if n["mac"].as_str().unwrap_or("").is_empty(){n["mac"]=json!(derive_mac(&id,i));} n["idx"]=json!(i); n}).collect(); cfg.insert("nics".into(),json!(arr)); }
-    if let Some(disks)=b.disks { if disks.len()>8{return Err(ApiError::field(t,"disks","磁盘最多 8 个"));} for (i,d) in disks.iter().enumerate(){ let bus=d["bus"].as_str().unwrap_or("virtio"); let fmt=d["format"].as_str().unwrap_or("qcow2"); let size=d["size_gb"].as_u64().unwrap_or(0); if !matches!(bus,"virtio"|"sata"|"scsi")||!matches!(fmt,"qcow2"|"raw")||size>65536{return Err(ApiError::field(t,"disks","磁盘总线/格式/容量不合法"));} let _=(i,d); } cfg.insert("disks".into(),json!(disks)); }
+    if let Some(disks)=b.disks { if disks.len()>8{return Err(ApiError::field(t,"disks","磁盘最多 8 个"));} let mut targets=std::collections::HashSet::new(); for (i,d) in disks.iter().enumerate(){ let bus=d["bus"].as_str().unwrap_or("virtio"); let fmt=d["format"].as_str().unwrap_or("qcow2"); let size=d["size_gb"].as_u64().unwrap_or(0); if !matches!(bus,"virtio"|"sata"|"scsi")||!matches!(fmt,"qcow2"|"raw")||size>65536{return Err(ApiError::field(t,"disks","磁盘总线/格式/容量不合法"));} let target=d["target"].as_str().unwrap_or(""); if target.is_empty()||target.len()>16||!target.chars().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit())||!targets.insert(target.to_string()){return Err(ApiError::field(t,"disks","磁盘目标名不合法或重复"));} let path=d["path"].as_str().unwrap_or(""); if path.is_empty()||!path.starts_with("/var/lib/libvirt/images/")||path.contains("..")||path.contains(['\n','\r','\0'])||path.len()>512{return Err(ApiError::field(t,"disks","磁盘路径必须在 /var/lib/libvirt/images/ 下"));} let _=i; } cfg.insert("disks".into(),json!(disks)); }
     if let Some(pts)=b.passthrough { if !std::path::Path::new("/sys/kernel/iommu_groups").is_dir() && !pts.is_empty(){return Err(ApiError::new(t,axum::http::StatusCode::UNPROCESSABLE_ENTITY,"LINAS-VM-NO-IOMMU","IOMMU 未启用","BIOS/UEFI 未启用 IOMMU，无法直通 PCI 设备"));} let host=host_pci_devices(); let mut groups=std::collections::HashSet::new(); for p in &pts { let addr=p["address"].as_str().unwrap_or(""); let h=host.iter().find(|h|h["address"].as_str()==Some(addr)).ok_or_else(||ApiError::field(t,"passthrough",format!("PCI 设备不存在：{addr}")))?; let grp=h["iommu_group"].as_str().unwrap_or("").to_string(); if grp.is_empty(){return Err(ApiError::field(t,"passthrough",format!("设备 {addr} 没有独立 IOMMU 组")));} if !groups.insert(grp.clone()){return Err(ApiError::field(t,"passthrough",format!("同一 IOMMU 组 {grp} 仅可直通一个设备")));} } cfg.insert("passthrough".into(),json!(pts)); }
     let new=Value::Object(cfg.clone()); let live=row_str(&vm,"state")=="running"||row_str(&vm,"state")=="paused";
     if live && !b.confirm_recreate { return Err(ApiError::new(t,axum::http::StatusCode::CONFLICT,"LINAS-VM-LIVE","虚拟机正在运行","需要确认重建（confirm_recreate=true）后应用硬件配置")); }

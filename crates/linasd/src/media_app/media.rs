@@ -396,9 +396,18 @@ pub async fn delete_photo(State(state): State<AppState>, Extension(req): Extensi
     Ok(Json(json!({"deleted": true, "id": id, "original_preserved": true})))
 }
 
+async fn host_ai_index_paused(state: &AppState) -> bool {
+    if let Some(pool) = &state.host_pool {
+        if let Ok(Some(raw)) = sqlx::query_scalar::<_, String>("SELECT value FROM system_settings WHERE key = 'ai.index_paused'").fetch_optional(pool).await {
+            return serde_json::from_str::<Value>(&raw).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+        }
+    }
+    false
+}
 pub async fn ai_index(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
     if state.config.kind != AppKind::Photos { return Err(ApiError::not_found(trace)); }
+    if host_ai_index_paused(&state).await { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-AI-INDEX-PAUSED", "AI 索引已暂停", "请在模型与 AI 索引页面恢复索引后再试")); }
     let rows = sqlx::query("SELECT p.id, p.filename, p.path, p.width, p.height, l.mount_path FROM media_photos p JOIN media_libraries l ON l.id = p.library_id WHERE p.media_type = 'photo' ORDER BY p.created_at ASC")
         .fetch_all(&state.pool).await.map_err(|error| { tracing::error!(error = %error, "load app photos for ai index failed"); internal(trace) })?;
     let mut photo_rows: Vec<(String, String, String, Option<i64>, Option<i64>)> = Vec::new();
@@ -411,17 +420,15 @@ pub async fn ai_index(State(state): State<AppState>, Extension(req): Extension<R
         job_inputs.push_str(&full_str); job_inputs.push('\n');
         photo_rows.push((id, filename, full_str, r.try_get::<Option<i64>,_>("width").ok().flatten(), r.try_get::<Option<i64>,_>("height").ok().flatten()));
     }
-    let mut semantic_indexed = 0usize; let mut failed = 0usize; let mut total_faces = 0usize;
+    let mut semantic_indexed = 0usize; let mut failed = 0usize; let mut total_faces = 0usize; let mut paused_after = false;
     if !photo_rows.is_empty() {
-        let mut child = tokio::process::Command::new("/usr/bin/python3").arg("/usr/lib/linas/vision_index.py")
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true)
-            .spawn().map_err(|error| { tracing::error!(error = %error, "spawn app vision worker failed"); ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-VISION-UNAVAILABLE", "本地视觉推理组件不可用", "无法启动推理脚本") })?;
-        {
-            use tokio::io::AsyncWriteExt;
-            let mut stdin = child.stdin.take().ok_or_else(|| internal(trace))?;
-            stdin.write_all(job_inputs.as_bytes()).await.map_err(|_| internal(trace))?;
-        }
+        let mut cmd = tokio::process::Command::new("/usr/bin/python3"); cmd.arg("/usr/lib/linas/vision_index.py").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+        if let Some(db) = &state.config.host_db_path { cmd.env("LINAS_HOST_DB_PATH", db); }
+        let mut child = cmd.spawn().map_err(|error| { tracing::error!(error = %error, "spawn app vision worker failed"); ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-VISION-UNAVAILABLE", "本地视觉推理组件不可用", "无法启动推理脚本") })?;
+        let mut stdin = child.stdin.take().ok_or_else(|| internal(trace))?;
+        let writer = tokio::spawn(async move { use tokio::io::AsyncWriteExt; if let Err(e) = stdin.write_all(job_inputs.as_bytes()).await { tracing::debug!(error = %e, "app vision worker input closed early"); } });
         let output = child.wait_with_output().await.map_err(|error| { tracing::error!(error = %error, "wait app vision worker failed"); internal(trace) })?;
+        let _ = writer.await;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             tracing::error!(stderr = %err, "app vision worker exited with failure");
@@ -468,8 +475,10 @@ pub async fn ai_index(State(state): State<AppState>, Extension(req): Extension<R
                 .bind(json!(tags).to_string()).bind(json!(people_names).to_string()).bind(&now).bind(&now).bind(pid).execute(&state.pool).await;
             semantic_indexed += 1;
         }
+        paused_after = host_ai_index_paused(&state).await;
+        if paused_after { tracing::info!(app = state.config.kind.key(), processed = semantic_indexed, total = photo_rows.len(), "app AI index paused after current photo"); }
     }
-    Ok(Json(json!({"indexed": rows.len(), "semantic_indexed": semantic_indexed, "technical_only": 0, "faces_indexed": total_faces, "failed": failed, "model": "mobilenetv2-7+yunet+sface", "indexed_at": iso_now(), "originals_modified": false})))
+    Ok(Json(json!({"indexed": rows.len(), "semantic_indexed": semantic_indexed, "technical_only": 0, "faces_indexed": total_faces, "failed": failed, "paused": paused_after, "remaining": if paused_after { photo_rows.len().saturating_sub(semantic_indexed + failed) } else { 0 }, "model": "mobilenetv2-7+yunet+sface", "indexed_at": iso_now(), "originals_modified": false})))
 }
 
 // ---------------- Albums (Photos) ----------------

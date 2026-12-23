@@ -340,15 +340,13 @@ pub async fn ai_index(State(state): State<AppState>, Extension(req): Extension<R
         let _ = sqlx::query("UPDATE media_photos SET ai_tags_json = ?, indexed_at = ?, updated_at = ? WHERE id = ?").bind(json!(tags).to_string()).bind(iso_now()).bind(iso_now()).bind(&id).execute(&state.pool).await;
         technical_only += 1;
     }
-    let mut semantic_indexed = 0usize; let mut failed = 0usize; let mut total_faces = 0usize;
+    let mut semantic_indexed = 0usize; let mut failed = 0usize; let mut total_faces = 0usize; let mut paused_after = false;
     if !photo_rows.is_empty() {
-        let mut child = tokio::process::Command::new("/usr/bin/python3").arg("/usr/lib/linas/vision_index.py").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn().map_err(|e| { tracing::error!(error=%e,"spawn vision worker failed"); internal(trace) })?;
-        {
-            use tokio::io::AsyncWriteExt;
-            let mut stdin = child.stdin.take().ok_or_else(|| internal(trace))?;
-            stdin.write_all(job_inputs.as_bytes()).await.map_err(|_| internal(trace))?;
-        }
+        let mut child = tokio::process::Command::new("/usr/bin/python3").arg("/usr/lib/linas/vision_index.py").env("LINAS_HOST_DB_PATH", state.config.db_path()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn().map_err(|e| { tracing::error!(error=%e,"spawn vision worker failed"); internal(trace) })?;
+        let mut stdin = child.stdin.take().ok_or_else(|| internal(trace))?;
+        let writer = tokio::spawn(async move { use tokio::io::AsyncWriteExt; if let Err(e) = stdin.write_all(job_inputs.as_bytes()).await { tracing::debug!(error=%e, "vision worker input closed early"); } });
         let output = child.wait_with_output().await.map_err(|_| internal(trace))?;
+        let _ = writer.await;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             tracing::error!(stderr=%err, "vision worker exited with failure");
@@ -386,8 +384,10 @@ pub async fn ai_index(State(state): State<AppState>, Extension(req): Extension<R
             let _ = sqlx::query("UPDATE media_photos SET ai_tags_json = ?, people_json = ?, ai_model = 'mobilenetv2-7+yunet+sface', indexed_at = ?, updated_at = ? WHERE id = ?").bind(json!(tags).to_string()).bind(json!(people_names).to_string()).bind(&now).bind(&now).bind(pid).execute(&state.pool).await;
             semantic_indexed += 1;
         }
+        paused_after = get_setting(&state.pool, "ai.index_paused").await.and_then(|v| v.as_bool()).unwrap_or(false);
+        if paused_after { tracing::info!(processed = semantic_indexed, total = photo_rows.len(), "AI index paused after current photo"); }
     }
-    Ok(Json(json!({"indexed": rows.len(), "semantic_indexed": semantic_indexed, "technical_only": technical_only, "faces_indexed": total_faces, "failed": failed, "model": "mobilenetv2-7+yunet+sface", "indexed_at": iso_now(), "originals_modified": false})))
+    Ok(Json(json!({"indexed": rows.len(), "semantic_indexed": semantic_indexed, "technical_only": technical_only, "faces_indexed": total_faces, "failed": failed, "paused": paused_after, "remaining": if paused_after { photo_rows.len().saturating_sub(semantic_indexed + failed) } else { 0 }, "model": "mobilenetv2-7+yunet+sface", "indexed_at": iso_now(), "originals_modified": false})))
 }
 
 pub async fn list_albums(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
@@ -471,7 +471,7 @@ pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<
     if body.enabled {
         if body.library_ids.is_empty() || body.user_groups.is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DLNA-CONFIG", "DLNA 配置不完整", "启用 DLNA 前必须配置媒体库与用户组映射")); }
         for gid in &body.user_groups { let exists: Option<String> = sqlx::query_scalar("SELECT id FROM groups WHERE id = ? OR name = ?").bind(gid).bind(gid).fetch_optional(&state.pool).await.unwrap_or(None); if exists.is_none() { return Err(ApiError::field(trace, "user_groups", format!("用户组不存在: {gid}"))); } }
-        let mut lines = String::from("# Managed by LINAS\nfriendly_name=LINAS NAS\nexpand_wide=yes\ninotify=yes\nnotify_interval=60\n");
+        let mut lines = format!("# Managed by LINAS\nfriendly_name=LINAS Media ({})\nexpand_wide=yes\ninotify=yes\nnotify_interval=60\n", state.config.hostname.replace(['\n','\r'], ""));
         lines.push_str(&format!("port={}\n", body.port));
         let mut seen = 0usize;
         for lib in &body.library_ids {
