@@ -313,12 +313,14 @@ def extract_packages(overlay: Path, profile: dict) -> None:
 
 
 def build_release() -> None:
-    env = {
-        "CARGO_HOME": "/home/user/.cargo",
-        "RUSTUP_HOME": "/home/user/.rustup",
-        "PATH": "/home/user/.cargo/bin:" + os.environ.get("PATH", ""),
-    }
-    run(["cargo", "build", "--release", "-p", "linasd", "-p", "linasd-priv"], env=env)
+    env = {}
+    if Path("/home/user/.cargo/bin/cargo").exists():
+        env = {
+            "CARGO_HOME": "/home/user/.cargo",
+            "RUSTUP_HOME": "/home/user/.rustup",
+            "PATH": "/home/user/.cargo/bin:" + os.environ.get("PATH", ""),
+        }
+    run(["cargo", "build", "--release", "-p", "linasd", "-p", "linasd-priv"], env=env or None)
     for binary in ["linasd", "linas-appsd", "linasd-priv"]:
         if not (ROOT / "target/release" / binary).exists():
             raise RuntimeError(f"release binary missing: {binary}")
