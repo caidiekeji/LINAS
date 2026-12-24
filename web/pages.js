@@ -1,0 +1,556 @@
+/* LINAS 管理页面：按单个功能拆分页面与菜单；全部数据来自真实 API */
+(function(){
+  if (typeof VIEWS === 'undefined') return;
+  const P = { tab:{}, defs:{}, cur:null };
+  const val = id => $('#'+id)?.value?.trim() ?? '';
+  const chk = id => !!$('#'+id)?.checked;
+  window.val = val; window.chk = chk;
+  window.run = window.run || (async (fn, okMsg='') => { try { await fn(); if (okMsg) toast(okMsg,'ok'); } catch(e) { showErr(e); } });
+  const S = async (p, fallback) => { try { return await api(p); } catch (e) { return fallback === undefined ? {} : fallback; } };
+  const R = (r, extra=[]) => Array.isArray(r) ? r : (r && (r.items || r.events || r.runs || r.jobs || r.sites || r.devices || r.members || r.records || r.packages || r.folders || r.plans || r.providers || r.reports || r.entries || r.results || extra.find(k=>Array.isArray(r[k])) || [])) || [];
+  const B = (label, onclick, cls='sm') => `<button class="btn ${cls}" onclick="${onclick}">${label}</button>`;
+  const E = (s) => esc(s == null ? '' : String(s));
+  const J = (o) => esc(JSON.stringify(o == null ? {} : o, null, 2));
+  const KV = (obj) => `<div class="kv">${Object.entries(obj || {}).filter(([k,v])=>typeof v !== 'object' || v === null).slice(0, 24).map(([k,v])=>`<div class="k">${E(k)}</div><div>${E(v===null||v===undefined?'—':String(v))}</div>`).join('')}</div>`;
+  const PRE = (title, obj) => `<details style="margin-top:10px"><summary><b>${E(title)}</b></summary><pre class="code" style="white-space:pre-wrap;max-height:320px;overflow:auto;margin-top:8px">${J(obj)}</pre></details>`;
+  const refreshBtn = '<button class="btn sm" onclick="pgReload()">刷新</button>';
+  window.pgReload = () => { if (P.cur && P.defs[P.cur]) return pgRender(P.cur); if (typeof REFRESH === 'function') REFRESH(); };
+  window.pgSwitch = (id, i) => { P.tab[id] = i; return pgRender(id); };
+  window.pgAct = (method, path, body, confirmText, okMsg) => run(async () => {
+    if (confirmText && !confirm(confirmText)) return;
+    await api(path, { method, body: (method === 'GET' || method === 'DELETE' && body === null) ? undefined : (body === null ? undefined : body) });
+    toast(okMsg || '操作成功', 'ok'); pgReload();
+  });
+  window.pgJsonModal = async (title, path, method='PUT', initial) => {
+    try { if (initial === undefined || initial === null) initial = await api(path); } catch (e) { initial = {}; }
+    modal(title, `<p class="sub">直接编辑 <span class="code">${E(path)}</span> 的请求体；保存后由后端校验并持久化。</p><textarea id="pg-json" rows="16" spellcheck="false">${J(initial)}</textarea><div class="form-actions"><button class="btn primary" onclick="pgSaveJson(${js(method)},${js(path)})">保存</button></div>`);
+  };
+  window.pgSaveJson = (method, path) => run(async () => {
+    let v; try { v = JSON.parse($('#pg-json').value || '{}'); } catch (_) { throw new Error('必须是合法 JSON'); }
+    await api(path, { method, body: v }); closeModal(); toast('已保存', 'ok'); pgReload();
+  });
+  window.pgBind = async () => {
+    const list = (await api('/network/interfaces')).items || [];
+    const sel = $('#pg-bw-if'); if (sel) sel.innerHTML = list.map(i=>`<option value="${E(i.name)}">${E(i.name)}</option>`).join('');
+  };
+  window.pgOpenLogs = (path, title) => run(async () => { const r = await api(path); modal(title, `<pre class="code" style="white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(typeof r === 'string' ? r : JSON.stringify(r, null, 2))}</pre>`); });
+  window.pgUploadAvatar = () => run(async () => {
+    const f = $('#pg-avatar-file')?.files?.[0]; if (!f) throw new Error('请选择 PNG / JPEG / WebP 头像');
+    const res = await fetch('/api/v1/account/avatar', { method:'PUT', credentials:'same-origin', headers:{'Content-Type': f.type}, body: f });
+    const d = await res.json().catch(()=>({})); if (!res.ok) throw new Error(errText(d));
+    toast('头像已更新', 'ok'); pgReload();
+  });
+  window.pgPasskeyRegister = async () => {
+    try {
+      if (!window.PublicKeyCredential) return toast('当前浏览器不支持通行密钥', 'err');
+      const st = await api('/account/passkeys/registration/start', { method:'POST', body:{} });
+      const pk = st.publicKey || st.options || st;
+      const dec = s => { const b = atob(String(s).replace(/-/g,'+').replace(/_/g,'/')); const u = new Uint8Array(b.length); for (let i=0;i<b.length;i++) u[i]=b.charCodeAt(i); return u.buffer; };
+      if (pk.challenge) pk.challenge = dec(pk.challenge);
+      if (pk.user && pk.user.id) pk.user.id = dec(pk.user.id);
+      (pk.excludeCredentials||[]).forEach(c => { if (c.id) c.id = dec(c.id); });
+      const cred = await navigator.credentials.create({ publicKey: pk });
+      const enc = buf => { const b = new Uint8Array(buf); let s=''; for (let i=0;i<b.length;i++) s += String.fromCharCode(b[i]); return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); };
+      const body = { id: cred.id, rawId: enc(cred.rawId), type: cred.type, response: { clientDataJSON: enc(cred.response.clientDataJSON), attestationObject: enc(cred.response.attestationObject) } };
+      await api('/account/passkeys/registration/finish', { method:'POST', body });
+      toast('通行密钥已注册', 'ok'); pgReload();
+    } catch (e) { toast(e.message || '通行密钥注册已取消', 'err'); }
+  };
+  window.pgChangePassword = () => run(async () => {
+    const cur = val('pg-cur-pass'), nw = val('pg-new-pass');
+    if (!cur || !nw) throw new Error('请填写当前口令与新口令');
+    if (nw !== val('pg-new-pass2')) throw new Error('两次输入的新口令不一致');
+    await api('/account/password', { method:'POST', body:{ current_password: cur, new_password: nw } });
+    toast('口令已修改', 'ok'); closeModal();
+  });
+  window.pgSaveProfile = (version) => run(async () => {
+    const res = await fetch('/api/v1/account/profile', { method:'PATCH', credentials:'same-origin', headers:{'Content-Type':'application/json','If-Match':String(version)}, body:JSON.stringify({display_name:val('pg-display')}) });
+    const d = await res.json().catch(()=>({})); if (!res.ok) throw new Error(errText(d));
+    toast('资料已保存', 'ok'); if (ME && ME.user) ME.user.display_name = val('pg-display'); pgReload();
+  });
+  window.pgDisableTotp = () => run(async () => {
+    await api('/account/mfa/totp/disable', { method:'POST', body:{ current_password: val('pg-totp-pass') || null, code: val('pg-totp-code') || null } });
+    toast('TOTP 已停用', 'ok'); pgReload();
+  });
+
+  async function pgRender(id) {
+    const def = P.defs[id]; if (!def) return;
+    P.cur = id; const idx = Math.min(P.tab[id] || 0, def.tabs.length - 1); P.tab[id] = idx;
+    const tabs = def.tabs.map((t,i)=>`<button class="tab${i===idx?' active':''}" role="tab" aria-selected="${i===idx}" onclick="pgSwitch('${id}',${i})">${E(t.label)}</button>`).join('');
+    setView(header(def.title, (def.actions || '') + refreshBtn) + `<p class="sub" style="margin:-4px 0 12px">${def.sub || ''}</p><div class="tabs" role="tablist" aria-label="${E(def.title)}">${tabs}</div><div id="pg-body"><div class="empty">加载中…</div></div>`);
+    const body = $('#pg-body'); if (!body) return;
+    try { await def.tabs[idx].render(body); }
+    catch (e) { body.innerHTML = `<div class="card"><div class="empty">加载失败：${E(e.message)}</div></div>`; }
+  }
+  function define(id, title, sub, tabs, actions='') {
+    P.defs[id] = { title, sub, tabs, actions };
+    VIEWS[id] = () => pgRender(id);
+  }
+
+  // ================= 个人账户：资料 / 安全 / 偏好 / 用量 =================
+  define('account', '个人账户', '账户资料、登录安全、MFA 与个人行为记录按功能分页管理。', [
+    { label:'资料与头像', render: async el => {
+      const [pr, pf] = await Promise.all([S('/account/profile'), S('/account/preferences')]);
+      el.innerHTML = `<div class="card"><h3>账户资料</h3>${KV(pr)}<div class="toolbar" style="margin-top:10px"><input id="pg-display" value="${E(pr.display_name||'')}" placeholder="显示名称"><button class="btn sm primary" onclick="pgSaveProfile(${Number(pr.version||0)})">保存显示名称</button></div><div class="toolbar"><input id="pg-avatar-file" type="file" accept="image/png,image/jpeg,image/webp"><button class="btn sm" onclick="pgUploadAvatar()">上传头像</button><a class="btn sm" href="/api/v1/account/avatar" target="_blank">查看头像</a></div></div>
+        <div class="card" style="margin-top:14px"><div class="toolbar"><h3>界面偏好</h3>${B('编辑偏好 JSON','pgJsonModal(\'个人偏好\',\'/account/preferences\',\'PUT\')')}</div><pre class="code" style="white-space:pre-wrap">${J(pf)}</pre></div>`;
+    }},
+    { label:'登录会话', render: async el => {
+      const s = await S('/account/sessions', {items:[]}); const rows = R(s).map(x=>[E(x.device_name||x.user_agent||'-'),E(x.ip_address||x.ip||'-'),fmtDate(x.last_seen_at||x.created_at),x.current?tag('当前会话','ok'):'-',x.current?'':B('注销','pgAct(\'DELETE\',\'/account/sessions/'+encodeURIComponent(x.id)+'\',null,\'注销该会话？\',\'会话已注销\')','sm danger')]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>登录会话</h3><button class="btn sm danger" onclick="pgAct('POST','/account/sessions/revoke-others',{},'注销其他所有会话？','其他会话已注销')">注销其他全部会话</button></div>${table(['设备','IP','最近活动','状态','操作'],rows,'暂无登录会话')}</div>`;
+    }},
+    { label:'通行密钥与 MFA', render: async el => {
+      const pk = await S('/account/passkeys',{items:[]}); const mfa = { methods: (ME?.user?.mfa_methods || []), totp_enabled: !!ME?.user?.totp_enabled, passkey_count: R(pk).length };
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>通行密钥（WebAuthn）</h3><button class="btn sm primary" onclick="pgPasskeyRegister()">注册新通行密钥</button></div>${table(['名称','添加时间','最近使用','操作'],R(pk).map(k=>[E(k.name||'-'),fmtDate(k.created_at),k.last_used_at?fmtDate(k.last_used_at):'从未',B('移除','pgAct(\'POST\',\'/account/passkeys/'+encodeURIComponent(k.id)+'/remove\',{},\'移除该通行密钥？\',\'已移除\')','sm danger')]),'尚未注册通行密钥')}${PRE('MFA 状态原始返回',mfa)}</div>
+        <div class="card" style="margin-top:14px"><h3>TOTP 动态口令</h3><p class="sub">已启用时可在注册新设备或恢复配置前重验；停用需要当前口令与 6 位动态码。</p><div class="form-row"><div><label>当前账户口令</label><input id="pg-totp-pass" type="password" autocomplete="current-password"></div><div><label>6 位动态码</label><input id="pg-totp-code" inputmode="numeric" autocomplete="one-time-code"></div></div><div class="form-actions"><button class="btn danger" onclick="pgDisableTotp()">停用 TOTP</button></div></div>`;
+    }},
+    { label:'口令与恢复码', render: async el => {
+      el.innerHTML = `<div class="card"><h3>修改登录口令</h3><div class="form-row"><div><label>当前口令</label><input id="pg-cur-pass" type="password" autocomplete="current-password"></div><div><label>新口令</label><input id="pg-new-pass" type="password" autocomplete="new-password"></div><div><label>确认新口令</label><input id="pg-new-pass2" type="password" autocomplete="new-password"></div></div><div class="form-actions"><button class="btn primary" onclick="pgChangePassword()">修改口令</button></div></div>
+        <div class="card" style="margin-top:14px"><h3>恢复码</h3><p class="sub">恢复码仅展示一次，请离线保存。重新生成会立即使旧恢复码失效。</p><button class="btn danger" onclick="pgRegenerateRecovery()">重新生成恢复码</button></div>`;
+    }},
+    { label:'用量与活动', render: async el => {
+      const [usage, act] = await Promise.all([S('/account/usage'), S('/account/activity',{items:[]})]);
+      el.innerHTML = `<div class="card"><h3>存储与资源用量</h3>${KV(usage)}${PRE('完整用量数据',usage)}</div><div class="card" style="margin-top:14px"><h3>最近活动</h3>${table(['时间','动作','对象','结果'],R(act).slice(0,100).map(a=>[fmtDate(a.created_at||a.at),E(a.action||a.event||'-'),E(a.resource||a.target||'-'),a.outcome||a.result||'-']),'暂无活动记录')}</div>`;
+    }}
+  ]);
+
+  window.pgRegenerateRecovery = () => {
+    const pw = prompt('输入当前账户口令以重新生成恢复码'); if (pw === null) return;
+    run(async () => { const r = await api('/account/recovery-codes/regenerate', { method:'POST', body:{ current_password: pw } }); modal('新恢复码', `<p class="sub">请立即离线保存，关闭后不再显示。</p><pre class="code" style="white-space:pre-wrap">${esc((r.codes || r.recovery_codes || []).join('\n') || JSON.stringify(r,null,2))}</pre>`); });
+  };
+
+  // ================= 用户与群组 =================
+  define('users', '用户与群组', '用户、群组、成员与角色分别管理；创建用户和群组不会混在同一张表单里。', [
+    { label:'用户', render: async el => {
+      const [u, g] = await Promise.all([S('/users?page_size=200',{items:[]}), S('/groups',{items:[]})]);
+      const rows = R(u).map(x=>[E(x.username),E(x.display_name||'-'),tag(x.role||'user',x.role==='owner'?'warn':'info'),x.enabled===false?tag('停用','warn'):tag('启用','ok'),x.quota_bytes?fmtBytes(x.quota_bytes):'不限',fmtDate(x.created_at),`<div class="row-actions">${B(x.enabled===false?'启用':'停用','pgAct(\'POST\',\'/users/'+encodeURIComponent(x.id)+(x.enabled===false?'/enable':'/disable')+'\',{},\'确认切换该用户状态？\',\'状态已更新\')')}${B('重置口令','pgResetUser('+js(String(x.id))+')')}${B('强制下线','pgAct(\'POST\',\'/users/'+encodeURIComponent(x.id)+'/revoke-sessions\',{},\'强制该用户全部会话下线？\',\'已下线\')')}${B('删除','pgAct(\'DELETE\',\'/users/'+encodeURIComponent(x.id)+'\',null,\'删除该用户？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>创建用户</h3><button class="btn sm primary" onclick="pgCreateUser()">新建用户</button></div>${table(['用户名','显示名','角色','状态','配额','创建时间','操作'],rows,'暂无用户')}</div>${PRE('群组概览',g)}`;
+    }},
+    { label:'群组与成员', render: async el => {
+      const g = await S('/groups',{items:[]}); const users = R(await S('/users?page_size=200',{items:[]}));
+      const rows = R(g).map(x=>[E(x.name),E(x.description||'-'),x.member_count??x.members_count??'-',fmtDate(x.created_at),`<div class="row-actions">${B('成员','pgGroupMembers('+js(String(x.id))+','+js(x.name||'')+')')}${B('删除','pgAct(\'DELETE\',\'/groups/'+encodeURIComponent(x.id)+'\',null,\'删除该群组？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>创建群组</h3><input id="pg-gr-name" placeholder="群组名称"><input id="pg-gr-desc" placeholder="描述"></div><div class="toolbar">${B('创建群组','pgAct(\'POST\',\'/groups\',{name:val(\'pg-gr-name\'),description:val(\'pg-gr-desc\')},null,\'群组已创建\')','primary')}<span class="sub">创建后可在“成员”中选择用户加入</span></div>${table(['群组','描述','成员数','创建时间','操作'],rows,'暂无群组')}</div><input type="hidden" id="pg-users-json" value="${J(users)}">`;
+    }}
+  ]);
+  window.pgCreateUser = () => {
+    modal('新建用户', `<div class="form-row"><div><label>用户名</label><input id="pg-u-name" autocomplete="off"></div><div><label>显示名称</label><input id="pg-u-display"></div><div><label>角色</label><select id="pg-u-role"><option value="user">普通用户</option><option value="admin">管理员</option><option value="operator">运维</option></select></div><div><label>初始口令（留空由系统邀请）</label><input id="pg-u-pass" type="password" autocomplete="new-password"></div><div><label>配额（字节，留空不限）</label><input id="pg-u-quota" type="number"></div></div><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const q=val('pg-u-quota'); await api('/users',{method:'POST',body:{username:val('pg-u-name'),display_name:val('pg-u-display'),role:val('pg-u-role'),password:val('pg-u-pass')||null,quota_bytes:q?Number(q):null,create_home:true}}); closeModal(); toast('用户已创建','ok'); pgReload(); })">创建</button></div>`);
+  };
+  window.pgResetUser = id => { if (!confirm('为该用户生成新的临时口令？旧口令立即失效，用户下次登录必须修改。')) return; run(async()=>{ const r = await api('/users/'+encodeURIComponent(id)+'/reset-password',{method:'POST'}); modal('临时口令已重置', `<p class="sub">仅显示一次，请通过安全渠道交给用户。</p><pre class="code" style="white-space:pre-wrap">${J({temp_password:r.temp_password||r.password||r})}</pre>`); }); };
+  window.pgGroupMembers = async (id,name) => {
+    const [g, users] = await Promise.all([S('/groups/'+encodeURIComponent(id)), S('/users?page_size=200',{items:[]})]);
+    const all = R(users).map(u=>`<option value="${E(u.id)}">${E(u.display_name||u.username)}（${E(u.username)}）</option>`).join('');
+    modal('群组成员 · '+name, `<p class="sub">当前成员：${E((R(g).map(x=>x.username||x.user_id||x)).join('、'))||'无'}</p><label>添加成员</label><select id="pg-gm-user">${all}</select><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const uid=val('pg-gm-user'); await api('/groups/${encodeURIComponent(id)}/members',{method:'POST',body:{user_id:uid}}); closeModal(); toast('成员已添加','ok'); pgReload(); })">添加</button></div>`);
+  };
+
+  // ================= 目录与单点登录 =================
+  define('directory', '目录与单点登录', '外部目录接入与 SSO 身份源分开配置、测试与同步。', [
+    { label:'LDAP / AD 目录', render: async el => {
+      const d = await S('/directory', {});
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>目录连接</h3>${B('测试连接','pgAct(\'POST\',\'/directory/test\',{},\'使用当前配置测试目录连接？\',\'连接测试通过\')')}${B('立即同步','pgAct(\'POST\',\'/directory/sync\',{},\'从目录同步用户与群组？\',\'同步已触发\')')}${B('停用目录','pgAct(\'POST\',\'/directory/disable\',{},\'停用外部目录登录？\',\'已停用\')','danger')}${B('保存 JSON','pgJsonModal(\'保存目录配置\',\'/directory\',\'PUT\')')}</div><pre class="code" style="white-space:pre-wrap">${J(d)}</pre></div>`;
+    }},
+    { label:'SSO 身份源', render: async el => {
+      const r = await S('/sso/providers',{items:[]}); const rows = R(r).map(p=>[E(p.name||p.id),E(p.type||p.kind||'-'),p.enabled===false?tag('停用','warn'):tag('启用','ok'),fmtDate(p.created_at),`<div class="row-actions">${B('测试','pgAct(\'POST\',\'/sso/providers/'+encodeURIComponent(p.id)+'/test\',{},\'测试该身份源？\',\'测试通过\')')}${B('删除','pgAct(\'DELETE\',\'/sso/providers/'+encodeURIComponent(p.id)+'\',null,\'删除该身份源？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>SSO 身份源</h3>${B('新建身份源','pgJsonModal(\'新建 SSO 身份源\',\'/sso/providers\',\'POST\',{name:\'\',type:\'oidc\',enabled:true,config:{}})','primary')}</div>${table(['名称','类型','状态','创建时间','操作'],rows,'暂无 SSO 身份源')}</div>`;
+    }}
+  ]);
+
+  // ================= 安全中心 =================
+  define('security', '安全中心', '入侵事件、病毒扫描、隔离区、令牌、Webhook 与系统日志逐页管理。', [
+    { label:'总览', render: async el => { const o = await S('/security/overview'); el.innerHTML = `<div class="card"><h3>安全总览</h3>${KV(o)}${PRE('完整概览',o)}</div>`; }},
+    { label:'入侵与封禁', render: async el => {
+      const r = await S('/security/incidents',{items:[]}); const rows = R(r).map(x=>[fmtDate(x.created_at),E(x.kind||x.type||'-'),E(x.severity||'-'),E(x.source_ip||x.ip||'-'),E(x.summary||x.message||'-'),tag(x.state||x.status||'open',(x.state||x.status)==='resolved'?'ok':'warn'),`<div class="row-actions">${B('确认','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/ack\',{},\'确认该事件？\',\'已确认\')')}${B('解决','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/resolve\',{},\'标记为已解决？\',\'已解决\')')}${B('封禁 IP','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/ban\',{},\'封禁关联来源 IP？\',\'已封禁\')','sm danger')}${B('注销用户会话','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/revoke-user\',{},\'注销关联用户的全部会话？\',\'已注销\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><h3>安全事件</h3>${table(['时间','类型','级别','来源','摘要','状态','操作'],rows,'暂无安全事件')}</div>`;
+    }},
+    { label:'病毒扫描', render: async el => {
+      const r = await S('/security/scans',{}); const rows = R(r).map(x=>[fmtDate(x.created_at||x.started_at),E(x.path||x.target||'-'),stateTag(x.state||x.status),E(x.infected??x.threats??0),fmtDate(x.finished_at)]);
+      el.innerHTML = `<div class="card"><h3>发起扫描</h3><div class="toolbar"><input id="pg-scan-path" placeholder="数据集内扫描路径（如 /photos 或 /）"><select id="pg-scan-type"><option value="quick">快速扫描</option><option value="full">全量扫描</option></select>${B('开始扫描','pgAct(\'POST\',\'/security/scans\',{path:val(\'pg-scan-path\')||\'/\',type:val(\'pg-scan-type\')},null,\'扫描已开始\')','primary')}</div></div><div class="card" style="margin-top:14px"><h3>扫描记录</h3>${table(['开始时间','路径','状态','威胁数','完成时间'],rows,'暂无扫描记录')}</div>`;
+    }},
+    { label:'ClamAV 与隔离区', render: async el => {
+      const c = await S('/security/clamav',{}); const q = R(c.quarantine || await S('/security/clamav',{})).length ? R(c.quarantine) : [];
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>ClamAV 引擎</h3>${B('更新病毒库','pgAct(\'POST\',\'/security/clamav/update\',{},\'立即更新 ClamAV 病毒库？\',\'病毒库已更新\')')}</div>${KV(c)}${PRE('引擎详情',c)}</div><div class="card" style="margin-top:14px"><h3>隔离文件</h3>${table(['时间','原路径','威胁','操作'],q.map(x=>[fmtDate(x.quarantined_at||x.created_at),E(x.original_path||x.path||'-'),E(x.threat_name||x.signature||'-'),`<div class="row-actions">${B('恢复','pgAct(\'POST\',\'/security/quarantine/'+encodeURIComponent(x.id)+'/restore\',{},\'恢复该隔离文件？\',\'已恢复\')')}${B('删除','pgAct(\'DELETE\',\'/security/quarantine/'+encodeURIComponent(x.id)+'\',null,\'永久删除该隔离文件？\',\'已删除\')','sm danger')}</div>`]),'暂无隔离文件')}</div>`;
+    }},
+    { label:'API 令牌', render: async el => {
+      const r = await S('/security/tokens',{items:[]}); const rows = R(r).map(t=>[E(t.name),E((t.scopes||[]).join(', ')||t.scope||'-'),fmtDate(t.created_at),t.last_used_at?fmtDate(t.last_used_at):'从未',fmtDate(t.expires_at),B('吊销','pgAct(\'DELETE\',\'/security/tokens/'+encodeURIComponent(t.id)+'\',null,\'吊销该 API 令牌？该操作不可恢复。\',\'令牌已吊销\')','sm danger')]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>API 令牌</h3>${B('新建令牌','pgJsonModal(\'新建 API 令牌\',\'/security/tokens\',\'POST\',{name:\'\',scopes:[\'files.read\']})','primary')}</div>${table(['名称','权限','创建时间','最近使用','过期时间','操作'],rows,'暂无 API 令牌')}</div>`;
+    }},
+    { label:'Webhook', render: async el => {
+      const r = await S('/security/webhooks',{items:[]}); const rows = R(r).map(w=>[E(w.name||'-'),E(w.url||'-'),p2tag(w.enabled),fmtDate(w.created_at),`<div class="row-actions">${B('测试','pgAct(\'POST\',\'/security/webhooks/'+encodeURIComponent(w.id)+'/test\',{},\'发送测试事件？\',\'测试已发送\')')}${B('删除','pgAct(\'DELETE\',\'/security/webhooks/'+encodeURIComponent(w.id)+'\',null,\'删除该 Webhook？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>安全事件 Webhook</h3>${B('新建 Webhook','pgJsonModal(\'新建 Webhook\',\'/security/webhooks\',\'POST\',{name:\'\',url:\'https://\',events:[\'security.incident\']})','primary')}</div>${table(['名称','URL','状态','创建时间','操作'],rows,'暂无 Webhook')}</div>`;
+    }},
+    { label:'SSH 服务', render: async el => {
+      const s = await S('/security/ssh',{}); el.innerHTML = `<div class="card"><div class="toolbar"><h3>SSH 服务配置</h3>${B('编辑 JSON','pgJsonModal(\'编辑 SSH 配置\',\'/security/ssh\',\'PUT\')')}</div><pre class="code" style="white-space:pre-wrap">${J(s)}</pre></div>`;
+    }},
+    { label:'远程 Syslog', render: async el => {
+      const s = await S('/security/syslog',{}); el.innerHTML = `<div class="card"><div class="toolbar"><h3>Syslog 外发</h3>${B('发送测试日志','pgAct(\'POST\',\'/security/syslog/test\',{},\'向远端 Syslog 发送测试消息？\',\'测试日志已发送\')')}${B('编辑 JSON','pgJsonModal(\'编辑 Syslog 配置\',\'/security/syslog\',\'PUT\')')}</div><pre class="code" style="white-space:pre-wrap">${J(s)}</pre></div>`;
+    }}
+  ]);
+  const p2tag = (en) => en === false ? tag('停用','warn') : tag('启用','ok');
+
+  // ================= 审计 =================
+  define('audit', '审计中心', '审计事件检索、链式校验与导出；保留期限与基线检查在“能力与治理 → 审计导出与保留”。', [
+    { label:'审计事件', render: async el => {
+      const r = await S('/audit/events?limit=200',{items:[]}); const rows = R(r).map(e=>[fmtDate(e.created_at||e.at),E(e.actor_name||e.username||e.user_id||'-'),E(e.action),E(e.resource_type||e.resource||'-'),E(e.resource_id||e.target||'-'),e.outcome==='success'?tag('成功','ok'):(e.outcome?tag(e.outcome,'warn'):'-')]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>审计事件</h3><a class="btn sm" href="/api/v1/audit/export?format=csv&limit=100000" target="_blank">导出 CSV</a><a class="btn sm" href="/api/v1/audit/export?format=json&limit=100000" target="_blank">导出 JSON</a></div>${table(['时间','操作者','动作','资源类型','资源 ID','结果'],rows,'暂无审计事件')}</div>`;
+    }},
+    { label:'完整性校验', render: async el => {
+      const v = await S('/audit/verify',{}); el.innerHTML = `<div class="card"><h3>审计链校验</h3>${KV(v)}${PRE('完整校验结果',v)}</div>`;
+    }}
+  ]);
+
+  // ================= 硬件 =================
+  define('hardware', '硬件监控', '温度传感器、GPU、UPS 与磁盘电源策略逐页查看与控制，避免把不同硬件能力堆到同一屏。', [
+    { label:'传感器', render: async el => { const s = await S('/system/sensors',{}); el.innerHTML = `<div class="card"><h3>温度与风扇传感器</h3>${KV(s)}${PRE('传感器原始数据',s)}</div>`; }},
+    { label:'GPU 设备', render: async el => { const g = await S('/system/gpus',{}); el.innerHTML = `<div class="card"><div class="toolbar"><h3>GPU 概览</h3>${B('进入加速器管理','openView(\'gaps\',\'accelerators\')')}</div>${KV(g)}${PRE('GPU 详情',g)}</div>`; }},
+    { label:'UPS', render: async el => {
+      const u = await S('/system/ups',{}); const rows = R(u).map(x=>[E(x.id||x.name),E(x.name||'-'),E(x.status||x.state||'-'),x.battery_percent!=null?x.battery_percent+'%':'-',E(x.load_percent!=null?x.load_percent+'%':'-'),`<div class="row-actions">${B('测试','pgAct(\'POST\',\'/system/ups/'+encodeURIComponent(x.id)+'/test\',{simulate_on_battery:true},\'模拟断电测试 UPS 联动？\',\'测试已触发\')')}${B('编辑策略','pgJsonModal(\'UPS 策略 · '+E(x.name||x.id)+'\',\'/system/ups/'+encodeURIComponent(x.id)+'\',\'PUT\')')}</div>`]);
+      el.innerHTML = `<div class="card"><h3>UPS 状态</h3>${table(['ID','名称','状态','电量','负载','操作'],rows,'未检测到 UPS')}${PRE('完整 UPS 数据',u)}</div>`;
+    }},
+    { label:'磁盘电源与休眠', render: async el => {
+      const p = await S('/storage/disk-power',{}); const rows = R(p).map(d=>[E(d.disk||d.device||d.name),E(d.state||d.power_mode||'ACTIVE'),E(d.spindown_minutes??'-'),E(d.apm_level??'-'),`<div class="row-actions">${B('编辑','pgDiskPower('+js(String(d.disk||d.device||d.name))+')')}${B('立即休眠','pgAct(\'POST\',\'/storage/disk-power/'+encodeURIComponent(d.disk||d.device||d.name)+'/sleep\',{},\'让该磁盘立即休眠？\',\'已发送休眠指令\')')}${B('唤醒','pgAct(\'POST\',\'/storage/disk-power/'+encodeURIComponent(d.disk||d.device||d.name)+'/wake\',{},\'唤醒该磁盘？\',\'已唤醒\')')}</div>`]);
+      el.innerHTML = `<div class="card"><h3>磁盘电源管理</h3>${table(['磁盘','电源状态','空闲休眠分钟','APM','操作'],rows,'暂无磁盘电源数据')}</div>`;
+    }},
+    { label:'电源操作', render: async el => {
+      el.innerHTML = `<div class="card"><h3>重启 / 关机</h3><p class="sub">仅 Owner 可执行；操作会立即影响所有服务，请先确认无进行中的备份、校验或虚拟机任务。</p><div class="form-row"><div><label>操作</label><select id="pg-pw-act"><option value="reboot">重启</option><option value="poweroff">关机</option></select></div><div><label>确认文本（输入 REBOOT 或 POWEROFF）</label><input id="pg-pw-confirm" autocomplete="off"></div></div><div class="form-actions"><button class="btn danger" onclick="run(async()=>{ const a=val('pg-pw-act'); await api('/system/power',{method:'POST',body:{action:a,confirm:val('pg-pw-confirm')}}); toast(a==='reboot'?'已请求重启':'已请求关机','ok'); })">执行</button></div></div>`;
+    }}
+  ]);
+  window.pgDiskPower = disk => pgJsonModal('磁盘电源策略 · '+disk, '/storage/disk-power/'+encodeURIComponent(disk), 'PUT', {spindown_minutes:20,apm_level:128});
+  window.openView = (v, gapPage) => {
+    if (gapPage && typeof window.gapSetInitial === 'function') gapSetInitial(gapPage);
+    if (APP_MODE) { const u = new URL(location.href); u.searchParams.set('app', v); u.hash = '#/'+v; location.href = u.toString(); return; }
+    go(v);
+  };
+
+  // ================= 挂载管理 =================
+  define('mounts', '挂载管理', '外接存储热插拔挂载与远程挂载（SMB/NFS/WebDAV）分页管理。', [
+    { label:'外接存储', render: async el => {
+      const r = await S('/storage/external',{items:[]}); const rows = R(r).map(x=>[E(x.device||x.source||x.name),E(x.label||x.name||'-'),E(x.fstype||x.fs_type||'-'),x.mounted?tag('已挂载','ok'):tag('未挂载','warn'),E(x.mount_path||x.path||'-'),`<div class="row-actions">${B('挂载','pgAct(\'POST\',\'/storage/external/mount\',{device:x.device||x.source},null,\'已挂载\')')}${B('卸载','pgAct(\'POST\',\'/storage/external/unmount\',{device:x.device||x.source},\'卸载该外接设备？\',\'已卸载\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>外接存储</h3><button class="btn sm" onclick="pgScanExternal()">重新扫描</button><span class="sub">自动挂载策略：${B('设置','pgJsonModal(\'自动挂载策略\',\'/storage/external/auto-mount\',\'PUT\')')}</span></div>${table(['设备','标签','文件系统','状态','挂载点','操作'],rows,'未发现外接存储')}</div>`;
+    }},
+    { label:'远程挂载', render: async el => {
+      const r = await S('/storage/remote-mounts',{items:[]}); const rows = R(r).map(x=>[E(x.name),E(x.protocol),`<span class="code">${E(x.source)}</span>`,E(x.mount_path||'-'),x.mounted?tag('已挂载','ok'):tag('未挂载','warn'),`<div class="row-actions">${B(x.mounted?'卸载':'挂载','pgAct(\'POST\',\'/storage/remote-mounts/'+encodeURIComponent(x.id)+(x.mounted?'/unmount':'/mount')+'\',{},\'确认切换该远程挂载？\',\'操作完成\')')}${B('删除','pgAct(\'DELETE\',\'/storage/remote-mounts/'+encodeURIComponent(x.id)+'\',null,\'删除该远程挂载配置？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>远程挂载</h3>${B('新增远程挂载','pgCreateRemoteMount()','primary')}</div>${table(['名称','协议','来源','挂载点','状态','操作'],rows,'暂无远程挂载')}</div>`;
+    }}
+  ]);
+  window.pgScanExternal = () => run(async()=>{ await api('/storage/external'); toast('扫描完成','ok'); pgReload(); });
+  window.pgCreateRemoteMount = () => modal('新增远程挂载', `<div class="form-row"><div><label>名称</label><input id="pg-rm-name" placeholder="nas-share"></div><div><label>协议</label><select id="pg-rm-proto"><option value="smb">SMB / CIFS</option><option value="nfs">NFS</option><option value="webdav">WebDAV</option></select></div><div><label>来源</label><input id="pg-rm-src" placeholder="//192.168.1.10/share 或 192.168.1.10:/export"></div><div><label>用户名（可空）</label><input id="pg-rm-user" autocomplete="off"></div><div><label>密码（可空）</label><input id="pg-rm-pass" type="password" autocomplete="new-password"></div><div><label>挂载选项（可空）</label><input id="pg-rm-opts" placeholder="vers=3.0"></div></div><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/storage/remote-mounts',{method:'POST',body:{name:val('pg-rm-name'),protocol:val('pg-rm-proto'),source:val('pg-rm-src'),username:val('pg-rm-user'),password:val('pg-rm-pass')||null,options:val('pg-rm-opts'),mount_now:true}}); closeModal(); toast('远程挂载已创建','ok'); pgReload(); })">创建并挂载</button></div>`);
+
+  // ================= 文件版本与同步 =================
+  define('versions', '文件版本与同步任务', '文件历史版本与本地目录同步任务分别管理。', [
+    { label:'文件历史版本', render: async el => {
+      const r = await S('/files/versions',{items:[]}); const rows = R(r).slice(0,200).map(v=>[fmtDate(v.created_at),E(v.path),fmtBytes(v.size_bytes||0),E(v.dataset_id||'-'),`<div class="row-actions">${B('恢复','pgAct(\'POST\',\'/files/versions/'+encodeURIComponent(v.id)+'/restore\',{},\'用该历史版本覆盖当前文件？\',\'版本已恢复\')')}${B('删除','pgAct(\'DELETE\',\'/files/versions/'+encodeURIComponent(v.id)+'\',null,\'永久删除该历史版本？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>历史版本</h3>${B('为文件创建版本','pgCreateFileVersion()','primary')}</div>${table(['时间','路径','大小','数据集','操作'],rows,'暂无文件历史版本')}</div>`;
+    }},
+    { label:'本地同步任务', render: async el => {
+      const r = await S('/sync/jobs',{items:[]}); const rows = R(r).map(j=>[E(j.name),E(j.mode||'-'),`<span class="code">${E(j.source_path||'')}</span>`,`<span class="code">${E(j.target_path||'')}</span>`,j.enabled?tag('启用','ok'):tag('停用','warn'),j.last_run_at?fmtDate(j.last_run_at):'从未',`<div class="row-actions">${B('立即运行','pgAct(\'POST\',\'/sync/jobs/'+encodeURIComponent(j.id)+'/run\',{},\'立即运行该同步任务？\',\'同步已启动\')')}${B('删除','pgAct(\'DELETE\',\'/sync/jobs/'+encodeURIComponent(j.id)+'\',null,\'删除该同步任务？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>本地目录同步</h3>${B('新建同步任务','pgCreateSyncJob()','primary')}</div>${table(['名称','模式','源路径','目标路径','状态','最近运行','操作'],rows,'暂无本地同步任务')}</div>`;
+    }}
+  ]);
+  window.pgCreateFileVersion = () => modal('为文件创建版本', `<label>数据集</label><input id="pg-fv-ds" placeholder="数据集 ID"><label>文件相对路径</label><input id="pg-fv-path" placeholder="docs/report.docx"><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/files/versions',{method:'POST',body:{dataset_id:val('pg-fv-ds'),path:val('pg-fv-path')}}); closeModal(); toast('历史版本已创建','ok'); pgReload(); })">创建版本</button></div>`);
+  window.pgCreateSyncJob = () => modal('新建本地同步任务', `<div class="form-row"><div><label>名称</label><input id="pg-sj-name"></div><div><label>模式</label><select id="pg-sj-mode"><option value="manual">手动</option><option value="hourly">每小时</option><option value="daily">每天</option></select></div></div><label>源目录（服务器绝对路径）</label><input id="pg-sj-src" placeholder="/mnt/pool/docs"><label>目标目录（服务器绝对路径）</label><input id="pg-sj-dst" placeholder="/mnt/pool/backup/docs"><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/sync/jobs',{method:'POST',body:{name:val('pg-sj-name'),mode:val('pg-sj-mode'),source_path:val('pg-sj-src'),target_path:val('pg-sj-dst'),enabled:true,delete_extra:false}}); closeModal(); toast('同步任务已创建','ok'); pgReload(); })">创建</button></div>`);
+
+  // ================= 远程复制 =================
+  define('replication', '远程复制', '远端站点、复制任务与运行记录分开管理；支持 SSH 密钥扫描与连通性测试。', [
+    { label:'远端站点', render: async el => {
+      const r = await S('/replication/sites',{items:[]}); const rows = R(r).map(s=>[E(s.name),E(s.kind||'-'),E(s.host)+':'+E(s.port||22),E(s.username),s.last_test_ok?tag('连通','ok'):tag('未验证','warn'),`<div class="row-actions">${B('测试','pgAct(\'POST\',\'/replication/sites/'+encodeURIComponent(s.id)+'/test\',{},\'测试远端站点连通性？\',\'连通性测试通过\')')}${B('删除','pgAct(\'DELETE\',\'/replication/sites/'+encodeURIComponent(s.id)+'\',null,\'删除该远端站点？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>远端站点</h3>${B('扫描 SSH 主机密钥','pgAct(\'POST\',\'/replication/sites/scan\',{},\'扫描目标主机 SSH 密钥？\',\'扫描完成\')')}${B('新增站点','pgCreateRepSite()','primary')}</div>${table(['名称','类型','主机','用户','状态','操作'],rows,'暂无远端站点')}</div>`;
+    }},
+    { label:'复制任务', render: async el => {
+      const [j, s] = await Promise.all([S('/replication/jobs',{items:[]}), S('/replication/sites',{items:[]})]);
+      const rows = R(j).map(x=>[E(x.name),E(x.direction||'push'),E(x.dataset_id),E(x.site_id),E(x.remote_dataset||'-'),E(x.schedule||'手动'),x.enabled?tag('启用','ok'):tag('停用','warn'),`<div class="row-actions">${B('立即运行','pgAct(\'POST\',\'/replication/jobs/'+encodeURIComponent(x.id)+'/run\',{},\'立即运行该复制任务？\',\'复制已启动\')')}${B('运行记录','pgRepRuns('+js(String(x.id))+','+js(x.name||'')+')')}${B('删除','pgAct(\'DELETE\',\'/replication/jobs/'+encodeURIComponent(x.id)+'\',null,\'删除该复制任务？\',\'已删除\')','sm danger')}</div>`]);
+      window._pgRepSites = R(s);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>复制任务</h3>${B('新建复制任务','pgCreateRepJob()','primary')}</div>${table(['名称','方向','数据集','站点','远端数据集','计划','状态','操作'],rows,'暂无复制任务')}</div>`;
+    }}
+  ]);
+  window.pgCreateRepSite = () => modal('新增复制站点', `<div class="form-row"><div><label>名称</label><input id="pg-rs-name"></div><div><label>主机</label><input id="pg-rs-host" placeholder="192.168.1.20"></div><div><label>端口</label><input id="pg-rs-port" type="number" value="22"></div><div><label>用户名</label><input id="pg-rs-user" value="root"></div></div><label>SSH 主机密钥指纹（ed25519 / RSA SHA256）</label><input id="pg-rs-fp" placeholder="SHA256:..."><label>远端根目录（可空）</label><input id="pg-rs-root" placeholder="/mnt/pool"><label class="sub"><input id="pg-rs-gen" type="checkbox" style="width:auto"> 生成新的专用密钥对</label><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/replication/sites',{method:'POST',body:{name:val('pg-rs-name'),kind:'ssh',host:val('pg-rs-host'),port:Number(val('pg-rs-port')||22),username:val('pg-rs-user'),host_key_fingerprint:val('pg-rs-fp'),remote_root:val('pg-rs-root'),generate_key:chk('pg-rs-gen')}}); closeModal(); toast('站点已创建','ok'); pgReload(); })">创建</button></div>`);
+  window.pgCreateRepJob = () => modal('新建复制任务', `<label>名称</label><input id="pg-rj-name"><label>数据集 ID</label><input id="pg-rj-ds"><label>站点</label><select id="pg-rj-site">${(window._pgRepSites||[]).map(s=>`<option value="${E(s.id)}">${E(s.name)}</option>`).join('')}</select><label>远端数据集</label><input id="pg-rj-remote" placeholder="backup/docs"><div class="form-row"><div><label>方向</label><select id="pg-rj-dir"><option value="push">推送</option><option value="pull">拉取</option></select></div><div><label>计划（可空）</label><input id="pg-rj-sched" placeholder="0 2 * * *"></div></div><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/replication/jobs',{method:'POST',body:{name:val('pg-rj-name'),dataset_id:val('pg-rj-ds'),site_id:val('pg-rj-site'),remote_dataset:val('pg-rj-remote'),direction:val('pg-rj-dir'),schedule:val('pg-rj-sched')||null,enabled:true}}); closeModal(); toast('复制任务已创建','ok'); pgReload(); })">创建</button></div>`);
+  window.pgRepRuns = (id,name) => run(async()=>{ const r=await api('/replication/jobs/'+encodeURIComponent(id)+'/runs'); modal('运行记录 · '+name, table(['开始时间','状态','结束时间','摘要'],R(r).map(x=>[fmtDate(x.started_at),stateTag(x.state||x.status),fmtDate(x.finished_at),E(x.summary||x.error||'-')]),'暂无运行记录')); });
+
+  // ================= DDNS 与 ACME =================
+  define('ddns', '动态域名与证书', 'DDNS 更新与 ACME 自动证书分开管理。', [
+    { label:'DDNS', render: async el => {
+      const r = await S('/ddns',{items:[]}); const rows = R(r).map(d=>[E(d.provider),E(d.domain),E(d.username||'-'),d.enabled?tag('启用','ok'):tag('停用','warn'),d.last_run_at?fmtDate(d.last_run_at):'从未',d.last_status||d.last_error||'-',`<div class="row-actions">${B('立即更新','pgAct(\'POST\',\'/ddns/'+encodeURIComponent(d.id)+'/run\',{},\'立即执行 DDNS 更新？\',\'更新指令已执行\')')}${B('删除','pgAct(\'DELETE\',\'/ddns/'+encodeURIComponent(d.id)+'\',null,\'删除该 DDNS 配置？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>DDNS 配置</h3>${B('新增 DDNS','pgCreateDdns()','primary')}</div>${table(['服务商','域名','用户名','状态','最近更新','结果','操作'],rows,'暂无 DDNS 配置')}</div>`;
+    }},
+    { label:'Let\'s Encrypt 证书', render: async el => {
+      const r = await S('/acme',{items:[]}); const rows = R(r).map(a=>[E(a.domain),E(a.email),a.auto_renew?tag('自动续期','ok'):tag('手动','warn'),E(a.status||'-'),a.expires_at?fmtDate(a.expires_at):'-',B('续期','pgAct(\'POST\',\'/acme/'+encodeURIComponent(a.id)+'/renew\',{},\'立即续期该证书？\',\'续期请求已提交\')')]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>ACME 证书</h3>${B('申请证书','pgCreateAcme()','primary')}</div>${table(['域名','邮箱','续期','状态','到期时间','操作'],rows,'暂无 ACME 证书记录')}</div>`;
+    }}
+  ]);
+  window.pgCreateDdns = () => modal('新增 DDNS', `<div class="form-row"><div><label>服务商</label><select id="pg-dd-p"><option value="duckdns">DuckDNS</option><option value="dynv6">dynv6</option><option value="noip">No-IP</option><option value="cloudflare">Cloudflare</option><option value="custom">Custom</option></select></div><div><label>域名</label><input id="pg-dd-d"></div><div><label>用户名</label><input id="pg-dd-u"></div><div><label>令牌 / 密码</label><input id="pg-dd-pw" type="password"></div></div><label>Custom 更新 URL（仅 custom 必填）</label><input id="pg-dd-url"><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/ddns',{method:'POST',body:{provider:val('pg-dd-p'),domain:val('pg-dd-d'),username:val('pg-dd-u'),password:val('pg-dd-pw')||null,update_url:val('pg-dd-url'),enabled:true}}); closeModal(); toast('DDNS 已创建','ok'); pgReload(); })">创建</button></div>`);
+  window.pgCreateAcme = () => modal('申请 ACME 证书', `<label>域名</label><input id="pg-ac-d" placeholder="nas.example.com"><label>联系邮箱</label><input id="pg-ac-e" type="email" placeholder="admin@example.com"><label class="sub"><input id="pg-ac-auto" type="checkbox" checked style="width:auto"> 自动续期</label><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/acme',{method:'POST',body:{domain:val('pg-ac-d'),email:val('pg-ac-e'),auto_renew:chk('pg-ac-auto')}}); closeModal(); toast('证书申请已提交','ok'); pgReload(); })">申请</button></div>`);
+
+  // ================= 组合应用 =================
+  define('compose', '组合应用与模板', '应用仓库、目录、模板与 Docker Compose 项目逐页管理。', [
+    { label:'应用仓库', render: async el => {
+      const r = await S('/apps/repositories',{items:[]}); const rows = R(r).map(x=>[E(x.name||x.url),E(x.url||'-'),fmtDate(x.last_refreshed_at||x.last_sync_at),`<div class="row-actions">${B('刷新','pgAct(\'POST\',\'/apps/repositories/'+encodeURIComponent(x.id)+'/refresh\',{},\'刷新该应用仓库？\',\'刷新完成\')')}${B('删除','pgAct(\'DELETE\',\'/apps/repositories/'+encodeURIComponent(x.id)+'\',null,\'删除该应用仓库？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>应用仓库</h3>${B('新增仓库','pgJsonModal(\'新增应用仓库\',\'/apps/repositories\',\'POST\',{name:\'\',url:\'\'})','primary')}</div>${table(['名称','地址','最近刷新','操作'],rows,'暂无应用仓库')}</div>`;
+    }},
+    { label:'应用目录', render: async el => {
+      const r = await S('/apps/catalog',{items:[]}); const rows = R(r).map(a=>[E(a.name),E(a.version||'-'),E(a.description||'-'),a.installed?tag('已安装','ok'):B('安装','pgAct(\'POST\',\'/apps/catalog/'+encodeURIComponent(a.id)+'/install\',{},\'从目录安装该应用？\',\'安装任务已创建\')','sm primary')]);
+      el.innerHTML = `<div class="card"><h3>目录应用</h3>${table(['应用','版本','说明','操作'],rows,'目录为空')}</div>`;
+    }},
+    { label:'模板', render: async el => {
+      const r = await S('/apps/templates',{items:[]}); const rows = R(r).map(t=>[E(t.name||t.id),E(t.description||'-'),B('部署','pgAct(\'POST\',\'/apps/templates/'+encodeURIComponent(t.id)+'/deploy\',{},\'使用该模板部署应用？\',\'部署已开始\')','sm primary')]);
+      el.innerHTML = `<div class="card"><h3>应用模板</h3>${table(['模板','说明','操作'],rows,'暂无应用模板')}</div>`;
+    }},
+    { label:'Compose 项目', render: async el => {
+      const r = await S('/apps/compose',{items:[]}); const rows = R(r).map(c=>[E(c.name),stateTag(c.status||c.state),fmtDate(c.created_at),`<div class="row-actions">${['up','down','restart'].map(a=>B(a==='up'?'启动':a==='down'?'停止':'重启','pgAct(\'POST\',\'/apps/compose/'+encodeURIComponent(c.id)+'/'+a+'\',{},\'确认对该 Compose 项目执行 '+a+'？\',\'操作已执行\')')).join('')}${B('日志','pgOpenLogs(\'/apps/compose/'+encodeURIComponent(c.id)+'/logs\',\'Compose 日志 · '+E(c.name)+'\')')}${B('删除','pgAct(\'DELETE\',\'/apps/compose/'+encodeURIComponent(c.id)+'\',null,\'删除该 Compose 项目？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>Compose 项目</h3>${B('新建项目','pgCreateCompose()','primary')}</div>${table(['名称','状态','创建时间','操作'],rows,'暂无 Compose 项目')}</div>`;
+    }}
+  ]);
+  window.pgCreateCompose = () => modal('新建 Compose 项目', `<div class="form-row"><div><label>项目名称</label><input id="pg-cp-name" placeholder="wordpress"></div><div><label>Compose YAML 文件路径（服务器上）</label><input id="pg-cp-path" placeholder="/mnt/pool/compose/app/compose.yml"></div></div><label>项目说明（可空）</label><input id="pg-cp-desc"><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/apps/compose',{method:'POST',body:{name:val('pg-cp-name'),compose_path:val('pg-cp-path'),description:val('pg-cp-desc')}}); closeModal(); toast('Compose 项目已创建','ok'); pgReload(); })">创建</button></div>`);
+
+  // ================= 计划任务 =================
+  define('tasks', '计划任务', '定时任务的创建、编辑、运行与输出清理；Shell 任务入口见“能力与治理 → 计划任务（Shell）”。', [
+    { label:'任务列表', render: async el => {
+      const r = await S('/system/tasks',{items:[]}); const rows = R(r).map(t=>[E(t.name),E(t.action||'-'),`<span class="code">${E(t.schedule||t.cron||'-')}</span>`,t.enabled?tag('启用','ok'):tag('停用','warn'),t.last_run_at?fmtDate(t.last_run_at):'从未',`<div class="row-actions">${B('立即运行','pgAct(\'POST\',\'/system/tasks/'+encodeURIComponent(t.id)+'/run\',{},\'立即在后台运行该任务？\',\'任务已启动\')')}${B('删除','pgAct(\'DELETE\',\'/system/tasks/'+encodeURIComponent(t.id)+'\',null,\'删除该计划任务？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>计划任务</h3>${B('新建任务','pgCreateTask()','primary')}${B('打开 Shell 任务页','openView(\'gaps\',\'shell-tasks\')')}</div>${table(['名称','动作','Cron','状态','最近运行','操作'],rows,'暂无计划任务')}</div>`;
+    }}
+  ]);
+  window.pgCreateTask = () => modal('新建计划任务', `<div class="form-row"><div><label>名称</label><input id="pg-tk-name"></div><div><label>Cron（5 段）</label><input id="pg-tk-cron" placeholder="0 3 * * *"></div><div><label>动作</label><select id="pg-tk-act"><option value="backup_job">运行备份任务</option><option value="snapshot">创建快照</option><option value="scrub">存储池校验</option></select></div></div><label>负载 JSON（如 {"job_id":"..."} / {"dataset_id":"...","name":"..."} / {"pool":"..."}）</label><textarea id="pg-tk-payload" rows="4" placeholder='{"job_id":"..."}'></textarea><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ let p; try{p=JSON.parse(val('pg-tk-payload')||'{}')}catch(_){ throw new Error('负载必须是合法 JSON'); } await api('/system/tasks',{method:'POST',body:{name:val('pg-tk-name'),schedule:val('pg-tk-cron'),action:val('pg-tk-act'),payload:p,enabled:true}}); closeModal(); toast('任务已创建','ok'); pgReload(); })">创建</button></div>`);
+
+  // ================= 系统日志与诊断 =================
+  define('logs', '系统日志与诊断', '系统日志查看与诊断包生成/下载分开管理。', [
+    { label:'系统日志', render: async el => {
+      const r = await S('/system/logs?limit=300',{}); el.innerHTML = `<div class="card"><div class="toolbar"><h3>最近系统日志</h3>${B('打开原始日志','pgOpenLogs(\'/system/logs?limit=500\',\'系统日志\')')}</div><pre class="code" style="white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(typeof r === 'string' ? r : (r.logs || r.lines || JSON.stringify(r,null,2)))}</pre></div>`;
+    }},
+    { label:'诊断包', render: async el => {
+      const r = await S('/system/diagnostics/packages',{items:[]}); const rows = R(r).map(p=>[E(p.id),E(p.kind||p.status||'-'),fmtBytes(p.size_bytes||0),fmtDate(p.created_at),`<div class="row-actions"><a class="btn sm" href="/api/v1/system/diagnostics/packages/${encodeURIComponent(p.id)}/download">下载</a>${B('删除','pgAct(\'DELETE\',\'/system/diagnostics/packages/'+encodeURIComponent(p.id)+'\',null,\'删除该诊断包？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>诊断包</h3><button class="btn sm primary" onclick="pgMakeDiag()">生成诊断包</button></div>${table(['ID','类型','大小','创建时间','操作'],rows,'暂无诊断包')}</div>`;
+    }}
+  ]);
+  window.pgMakeDiag = () => run(async()=>{ const res = await fetch('/api/v1/system/diagnostics',{method:'POST',credentials:'same-origin'}); if(!res.ok){ const d=await res.json().catch(()=>({})); throw new Error(errText(d)); } const blob=await res.blob(); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='linas-diagnostics.tar.gz'; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),4000); toast('诊断包已生成并开始下载','ok'); pgReload(); });
+
+  // ================= 系统更新与生命周期 =================
+  define('ops', '系统更新与运行模式', '更新检查、预检/应用/确认/回滚、自动更新与系统模式按单功能分页。', [
+    { label:'更新状态与检查', render: async el => {
+      const [st, auto] = await Promise.all([S('/updates/status'), S('/updates/auto')]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>当前系统版本</h3>${B('检查更新','pgAct(\'POST\',\'/updates/check\',{},\'立即检查可用更新？\',\'检查完成\')')}${B('确认新版本','pgAct(\'POST\',\'/updates/confirm\',{},\'确认当前新系统槽位健康并完成更新？\',\'新版本已确认\')')}${B('刷新状态','pgReload()')}</div>${KV(st)}${PRE('更新状态原始数据',st)}</div><div class="card" style="margin-top:14px"><div class="toolbar"><h3>自动更新策略</h3>${B('编辑自动更新','pgJsonModal(\'自动更新策略\',\'/updates/auto\',\'PUT\',auto)')}</div><pre class="code" style="white-space:pre-wrap">${J(auto)}</pre></div>`;
+    }},
+    { label:'更新预检与应用', render: async el => {
+      const [active, pre] = await Promise.all([S('/updates/install-jobs/active', {}), Promise.resolve({})]);
+      el.innerHTML = `<div class="card"><h3>预检安装包</h3><div class="form-row"><div><label>更新包目录（/system-data/updates/… 或 /mnt/…）</label><input id="pg-up-dir" placeholder="/system-data/updates/1.2.3"></div><div><label>当前账户口令</label><input id="pg-up-pass" type="password" autocomplete="current-password"></div></div><div class="form-actions"><button class="btn primary" onclick="pgPreflightUpdate()">执行预检</button></div></div>
+        <div class="card" style="margin-top:14px"><h3>应用更新</h3><p class="sub">应用更新会写入非活动系统槽并重启切换；需先通过预检，确认文本为 APPLY UPDATE。</p><div class="form-row"><div><label>更新包目录（可空，使用预检目录）</label><input id="pg-ua-dir" placeholder="/system-data/updates/..."></div><div><label>预检令牌</label><input id="pg-ua-token" autocomplete="off"></div><div><label>确认文本（APPLY UPDATE）</label><input id="pg-ua-confirm" autocomplete="off"></div></div><div class="form-actions"><button class="btn danger" onclick="pgApplyUpdate()">应用更新</button></div></div>
+        <div class="card" style="margin-top:14px"><h3>活动安装任务与回滚</h3><div class="toolbar"><button class="btn sm" onclick="pgAct('POST','/updates/install-jobs/active/cancel',{},'取消正在进行的安装写槽？','已请求取消')">取消活动安装</button><button class="btn sm danger" onclick="pgAct('POST','/updates/rollback',{confirm:prompt('回滚到上一系统槽，输入 ROLLBACK 确认')||''},null,'回滚请求已提交')">回滚上一版本</button></div><pre class="code" style="white-space:pre-wrap">${J(active)}</pre></div>`;
+    }},
+    { label:'系统模式与离线', render: async el => {
+      const [m, off] = await Promise.all([S('/system/modes'), S('/system/privacy/outbound',{})]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>运行模式</h3>${B('打开离线与预约安装','openView(\'gaps\',\'install-schedules\')')}</div><pre class="code" style="white-space:pre-wrap">${J(m)}</pre></div><div class="card" style="margin-top:14px"><h3>出站隐私</h3><pre class="code" style="white-space:pre-wrap">${J(off)}</pre></div>`;
+    }},
+    { label:'设备、时间与认证策略', render: async el => {
+      const [loc, tz, ntp, name, idn, auth] = await Promise.all([S('/settings/locale'), S('/settings/timezone'), S('/settings/ntp'), S('/settings/device-name'), S('/system/identity'), S('/settings/auth-policy')]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>设备标识</h3><button class="btn sm" onclick="pgJsonModal('修改设备名称','/settings/device-name','PATCH',null)">修改名称</button></div>${KV(name)}${PRE('系统身份',idn)}</div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>区域与语言</h3><button class="btn sm" onclick="pgJsonModal('修改区域与语言','/settings/locale','PUT')">编辑</button></div><pre class="code" style="white-space:pre-wrap">${J(loc)}</pre></div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>时区与系统时间</h3><button class="btn sm" onclick="pgJsonModal('修改时区','/settings/timezone','PUT')">修改时区</button><button class="btn sm" onclick="pgJsonModal('设置系统时间','/system/time','PUT')">设置时间</button><button class="btn sm" onclick="pgAct('POST','/system/ntp/sync',{},\'立即与 NTP 服务器同步时间？\',\'时间已同步\')">立即 NTP 同步</button></div>${KV(tz)}</div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>NTP 服务</h3><button class="btn sm" onclick="pgJsonModal('修改 NTP 配置','/settings/ntp','PUT')">编辑 NTP</button></div><pre class="code" style="white-space:pre-wrap">${J(ntp)}</pre></div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>认证策略</h3><button class="btn sm" onclick="pgJsonModal('修改认证策略','/settings/auth-policy','PUT')">编辑认证策略</button></div><pre class="code" style="white-space:pre-wrap">${J(auth)}</pre></div>`;
+    }}
+  ]);
+  window.pgPreflightUpdate = () => run(async()=>{
+    const r = await api('/updates/preflight',{method:'POST',body:{bundle_dir:val('pg-up-dir'),current_password:val('pg-up-pass')}});
+    modal('更新预检结果', `<pre class="code" style="white-space:pre-wrap;max-height:50vh;overflow:auto">${J(r)}</pre><p class="sub">预检令牌仅短期有效；应用更新时需带上 preflight_token。请复制上方 token。</p>`);
+  });
+  window.pgApplyUpdate = () => run(async()=>{
+    const dir = val('pg-ua-dir') || null;
+    await api('/updates/apply',{method:'POST',body:{bundle_dir:dir,preflight_token:val('pg-ua-token')||null,confirm:val('pg-ua-confirm'),reboot:true}});
+    toast('更新已应用并请求重启，重启后请在有效期内在“更新与回滚”确认新版本','ok');
+  });
+
+  // ================= 网络带宽 =================
+  define('bandwidth', '带宽管理', '按网络接口设置上下行限速；列表与编辑分开。', [
+    { label:'接口限速', render: async el => {
+      const r = await S('/network/bandwidth',{}); const items = R(r, ['items','interfaces','limits']);
+      const rows = items.map(x=>[E(x.iface||x.interface||x.name),E(x.download_kbps!=null?x.download_kbps+' kbps':'-'),E(x.upload_kbps!=null?x.upload_kbps+' kbps':'-'),E(x.download_burst?'启用':'-'),E(x.upload_burst?'启用':'-'),B('编辑','pgBwEdit('+js(String(x.iface||x.interface||x.name))+','+js(x)+')')]);
+      el.innerHTML = `<div class="card"><h3>接口带宽限制</h3>${table(['接口','下行','上行','突发','操作'],rows,'尚未设置接口限速')}${PRE('原始带宽数据',r)}</div>`;
+    }}
+  ]);
+  window.pgBwEdit = (iface, cur) => modal('接口限速 · '+iface, `<div class="form-row"><div><label>下行限速（kbps，0 表示不限）</label><input id="pg-bw-down" type="number" min="0" value="${E(cur.download_kbps??cur.download_limit_kbps??0)}"></div><div><label>上行限速（kbps，0 表示不限）</label><input id="pg-bw-up" type="number" min="0" value="${E(cur.upload_kbps??cur.upload_limit_kbps??0)}"></div></div><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/network/bandwidth/${encodeURIComponent(iface)}',{method:'PUT',body:{download_kbps:Number(val('pg-bw-down')||0),upload_kbps:Number(val('pg-bw-up')||0)}}); closeModal(); toast('限速已保存','ok'); pgReload(); })">保存</button></div>`);
+
+  // ================= 远程访问 =================
+  define('remote', '远程访问与云同步', '远程访问状态与云端远端/传输任务分开管理。', [
+    { label:'远程访问', render: async el => { const r = await S('/remote-access/status',{}); el.innerHTML = `<div class="card"><h3>远程访问状态</h3>${KV(r)}${PRE('完整状态',r)}</div>`; }},
+    { label:'云端存储', render: async el => {
+      const r = await S('/cloud/remotes',{items:[]}); const rows = R(r).map(x=>[E(x.name||x.id),E(x.kind||x.provider||x.type||'-'),E(x.remote_path||x.path||'-'),x.last_test_ok?tag('可用','ok'):tag('未验证','warn'),`<div class="row-actions">${B('测试','pgAct(\'POST\',\'/cloud/remotes/'+encodeURIComponent(x.id)+'/test\',{},\'测试云端远端连通性？\',\'连接测试通过\')')}${B('删除','pgAct(\'DELETE\',\'/cloud/remotes/'+encodeURIComponent(x.id)+'\',null,\'删除该云端远端？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>云端远端</h3>${B('新增远端','pgJsonModal(\'新增云端远端\',\'/cloud/remotes\',\'POST\',{name:\'\',kind:\'s3\',config:{}})','primary')}</div>${table(['名称','类型','路径','状态','操作'],rows,'暂无云端远端')}</div>`;
+    }},
+    { label:'云端传输任务', render: async el => {
+      const r = await S('/cloud/jobs',{items:[]}); const rows = R(r).map(j=>[E(j.name||j.id),E(j.direction||'-'),E(j.remote_id||'-'),E(j.local_path||'-'),E(j.remote_path||'-'),stateTag(j.state||j.status||'idle'),`<div class="row-actions">${B('运行','pgAct(\'POST\',\'/cloud/jobs/'+encodeURIComponent(j.id)+'/run\',{},\'立即运行该云端传输任务？\',\'任务已启动\')')}${B('删除','pgAct(\'DELETE\',\'/cloud/jobs/'+encodeURIComponent(j.id)+'\',null,\'删除该云端传输任务？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>云端传输任务</h3>${B('新建任务','pgJsonModal(\'新建云端传输任务\',\'/cloud/jobs\',\'POST\',{name:\'\',direction:\'upload\',remote_id:\'\',local_path:\'\',remote_path:\'\'})','primary')}</div>${table(['名称','方向','远端','本地路径','远端路径','状态','操作'],rows,'暂无云端传输任务')}</div>`;
+    }}
+  ]);
+
+  // ================= 客户端同步 =================
+  define('sync', '客户端同步', '多端设备、同步文件夹、配对与 PC/移动端备份计划分开管理。', [
+    { label:'同步文件夹', render: async el => {
+      const r = await S('/client-sync',{}); const folders = R(r, ['folders']);
+      const rows = folders.map(f=>[E(f.name||f.path||f.id),E(f.path||f.dataset_id||'-'),fmtDate(f.created_at),`<div class="row-actions">${B('配对设备','pgPairSync('+js(String(f.id))+')')}${B('删除','pgAct(\'DELETE\',\'/client-sync/folders/'+encodeURIComponent(f.id)+'\',null,\'删除该同步文件夹？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>同步文件夹</h3>${B('新建文件夹','pgJsonModal(\'新建同步文件夹\',\'/client-sync/folders\',\'POST\',{name:\'\',path:\'\'})','primary')}</div>${table(['文件夹','路径','创建时间','操作'],rows,'暂无同步文件夹')}${PRE('客户端同步概览',r)}</div>`;
+    }},
+    { label:'设备与配对', render: async el => {
+      const r = await S('/client-sync',{}); const devs = R(r, ['devices']);
+      const rows = devs.map(d=>[E(d.name||d.device_name||d.id),E(d.kind||d.platform||'-'),fmtDate(d.last_seen_at||d.paired_at||d.created_at),B('撤销设备','pgAct(\'DELETE\',\'/client-sync/devices/'+encodeURIComponent(d.id)+'\',null,\'撤销该设备同步权限？\',\'设备已撤销\')','sm danger')]);
+      el.innerHTML = `<div class="card"><h3>已配对设备</h3>${table(['设备','平台','最近活动','操作'],rows,'暂无配对设备')}${PRE('设备原始数据',devs)}</div>`;
+    }},
+    { label:'PC 备份计划', render: async el => {
+      const r = await S('/client-backup/pc/plans',{items:[]}); const rows = R(r).map(p=>[E(p.name||p.id),E(p.schedule||'-'),E(p.target||p.path||'-'),fmtDate(p.created_at),`<div class="row-actions">${B('删除','pgAct(\'DELETE\',\'/client-backup/pc/plans/'+encodeURIComponent(p.id)+'\',null,\'删除该 PC 备份计划？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>PC 备份计划</h3>${B('新建计划','pgJsonModal(\'新建 PC 备份计划\',\'/client-backup/pc/plans\',\'POST\',{name:\'\',os:\'windows\'})','primary')}</div>${table(['名称','计划','目标','创建时间','操作'],rows,'暂无 PC 备份计划')}</div>`;
+    }},
+    { label:'移动端备份', render: async el => {
+      const r = await S('/client-backup/mobile',{items:[]}); const rows = R(r).map(m=>[E(m.name||m.id),E(m.platform||'-'),E(m.status||'-'),fmtDate(m.created_at),B('删除','pgAct(\'DELETE\',\'/client-backup/mobile/'+encodeURIComponent(m.id)+'\',null,\'删除该移动端备份记录？\',\'已删除\')','sm danger')]);
+      el.innerHTML = `<div class="card"><h3>移动端备份</h3>${table(['设备','平台','状态','创建时间','操作'],rows,'暂无移动端备份')}</div>`;
+    }}
+  ]);
+  window.pgPairSync = id => run(async()=>{ const r = await api('/client-sync/folders/'+encodeURIComponent(id)+'/pairings',{method:'POST',body:{}}); modal('设备配对码', `<pre class="code" style="white-space:pre-wrap">${J(r)}</pre>`); });
+
+  // ================= K8s 服务 =================
+  define('k8s', 'K8s 轻量编排', '集群服务状态、Deployment 与 Pod 日志分开管理。', [
+    { label:'服务与部署', render: async el => {
+      const r = await S('/k8s/status',{}); const deps = R(r, ['deployments']);
+      const rows = deps.map(d=>[E(d.namespace||'default'),E(d.name),E(d.replicas??d.ready_replicas??'-'),E(d.image||'-'),`<div class="row-actions">${B('扩缩容','pgScaleK8s('+js(String(d.namespace||'default'))+','+js(String(d.name))+','+js(Number(d.replicas||1))+')')}${B('日志','pgK8sLogs('+js(String(d.namespace||'default'))+','+js(String(d.name))+')')}${B('删除','pgAct(\'DELETE\',\'/k8s/deployments/'+encodeURIComponent(d.namespace||'default')+'/'+encodeURIComponent(d.name)+'\',null,\'删除该 Deployment？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>K3s 服务</h3>${['start','stop','restart'].map(a=>B(a==='start'?'启动':a==='stop'?'停止':'重启','pgAct(\'POST\',\'/k8s/service\',{action:'+js(a)+'},\'确认对 K3s 服务执行 '+a+'？\',\'操作已执行\')')).join('')}${B('创建 Deployment','pgJsonModal(\'创建 Deployment\',\'/k8s/deployments\',\'POST\',{name:\'\',namespace:\'default\',image:\'\',replicas:1})','primary')}</div>${KV(r)}${table(['命名空间','名称','副本','镜像','操作'],rows,'暂无 Deployment')}</div>`;
+    }}
+  ]);
+  window.pgScaleK8s = (ns,name,cur) => { const n = prompt('目标副本数', String(cur)); if (n===null) return; pgAct('POST','/k8s/deployments/'+encodeURIComponent(ns)+'/'+encodeURIComponent(name)+'/scale',{replicas:Number(n)},null,'副本数已更新'); };
+  window.pgK8sLogs = (ns,name) => run(async()=>{ const r=await api('/k8s/logs?namespace='+encodeURIComponent(ns)+'&deployment='+encodeURIComponent(name)); modal('K8s 日志 · '+name, `<pre class="code" style="white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(typeof r==='string'?r:(r.logs||JSON.stringify(r,null,2)))}</pre>`); });
+
+  // ================= AI 与检索 =================
+  define('ai', 'AI 助手与检索', '模型对话、OCR 搜索与向量语义检索分开使用。', [
+    { label:'AI 助手', render: async el => {
+      const r = await S('/ai/assistant',{}); const hist = R(r, ['messages','history']);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>AI 助手</h3><button class="btn sm danger" onclick="pgAct('POST','/ai/assistant/clear',{},'清空全部助手对话历史？','历史已清空')">清空历史</button></div><div id="pg-ai-hist" style="max-height:44vh;overflow:auto">${hist.length?hist.map(m=>`<div class="card" style="margin:6px 0;padding:10px"><b>${E(m.role||m.role_name||'-')}</b><p style="white-space:pre-wrap">${E(m.content||m.text||m.message||'')}</p></div>`).join(''):'<div class="empty">暂无对话记录</div>'}</div><label style="margin-top:10px">提问</label><textarea id="pg-ai-q" rows="3" placeholder="输入问题，例如：整理最近备份失败的告警原因"></textarea><div class="form-actions"><button class="btn primary" onclick="pgAskAi()">发送</button></div></div>`;
+    }},
+    { label:'OCR 文本搜索', render: async el => {
+      el.innerHTML = `<div class="card"><h3>搜索图片中的文字</h3><div class="toolbar"><input id="pg-ocr-q" placeholder="输入关键字"><button class="btn sm primary" onclick="pgOcrSearch()">搜索</button><button class="btn sm" onclick="pgAct('POST','/ai/ocr',{},'对尚未识别的图片执行 OCR？','OCR 任务已启动')">运行 OCR 索引</button></div><div id="pg-ocr-res" class="sub">输入关键字后开始搜索</div><div id="pg-ocr-all" class="sub"></div></div>`;
+      const r = await S('/ai/ocr',{items:[]}); const el2 = $('#pg-ocr-all'); if(el2) el2.innerHTML = `<h3 style="margin-top:12px">最近 OCR 记录</h3>` + table(['媒体','文本摘要','时间'],R(r).slice(0,50).map(o=>[E(o.media_path||o.path||'-'),E((o.text||o.ocr_text||'').slice(0,120)),fmtDate(o.updated_at||o.created_at)]),'暂无 OCR 记录');
+    }},
+    { label:'向量语义检索', render: async el => {
+      const st = await S('/ai/vectors',{}); el.innerHTML = `<div class="card"><h3>向量索引</h3>${KV(st)}<div class="toolbar"><button class="btn sm primary" onclick="pgAct('POST','/ai/vectors/index',{},'启动向量索引构建？','索引任务已启动')">构建/更新索引</button><button class="btn sm danger" onclick="pgAct('POST','/ai/vectors/clear',{},'清空全部向量索引？','向量索引已清空')">清空索引</button></div></div><div class="card" style="margin-top:14px"><h3>语义搜索</h3><div class="toolbar"><input id="pg-vec-q" placeholder="例如：海边日落照片"><button class="btn sm primary" onclick="pgVecSearch()">搜索</button></div><div id="pg-vec-res" class="sub">输入描述后开始搜索</div></div>`;
+    }}
+  ]);
+  window.pgAskAi = () => run(async()=>{ const q=val('pg-ai-q'); if(!q) throw new Error('请输入问题'); const r=await api('/ai/assistant',{method:'POST',body:{message:q}}); toast('已回答','ok'); pgReload(); return r; });
+  window.pgOcrSearch = () => run(async()=>{ const q=val('pg-ocr-q'); const r=await api('/ai/ocr/search?q='+encodeURIComponent(q)); const items=R(r); $('#pg-ocr-res').innerHTML=table(['媒体','匹配文本'],items.slice(0,50).map(o=>[E(o.media_path||o.path||'-'),E(o.text||o.snippet||o.ocr_text||'')]),'没有匹配的 OCR 记录'); });
+  window.pgVecSearch = () => run(async()=>{ const q=val('pg-vec-q'); const r=await api('/ai/vectors/search?q='+encodeURIComponent(q)); const items=R(r); $('#pg-vec-res').innerHTML=table(['媒体','相似度'],items.slice(0,50).map(o=>[E(o.media_path||o.path||o.name||'-'),E(o.score!=null?Number(o.score).toFixed(3):'-')]),'没有匹配结果'); });
+
+  // ================= 个人空间 =================
+  define('seek', '我的空间（Seek）', '个人空间项目与成员管理分开；成员只在项目详情中维护。', [
+    { label:'项目列表', render: async el => {
+      const r = await S('/seek/projects',{items:[]}); const rows = R(r).map(p=>[E(p.name),E(p.description||'-'),E(p.role||'-'),fmtDate(p.created_at),`<div class="row-actions">${B('成员','pgSeekMembers('+js(String(p.id))+','+js(p.name||'')+')')}${B('浏览','pgSeekBrowse('+js(String(p.id))+','+js(p.name||'')+')')}${B('删除','pgAct(\'DELETE\',\'/seek/projects/'+encodeURIComponent(p.id)+'\',null,\'删除该项目？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>个人空间项目</h3>${B('新建项目','pgJsonModal(\'新建个人空间\',\'/seek/projects\',\'POST\',{name:\'\',description:\'\'})','primary')}</div>${table(['项目','说明','角色','创建时间','操作'],rows,'暂无个人空间项目')}</div>`;
+    }}
+  ]);
+  window.pgSeekMembers = (id,name) => run(async()=>{ const [m,u] = await Promise.all([api('/seek/projects/'+encodeURIComponent(id)+'/members'), api('/users?page_size=200').catch(()=>({items:[]}))]); modal('项目成员 · '+name, `<p class="sub">当前成员：${m.items&&m.items.length?esc(m.items.map(x=>x.username||x.display_name||x.user_id).join('、')):'无'}</p><label>添加成员</label><select id="pg-sm-user">${R(u).map(x=>`<option value="${E(x.id)}">${E(x.display_name||x.username)}</option>`).join('')}</select><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/seek/projects/${encodeURIComponent(id)}/members',{method:'POST',body:{user_id:val('pg-sm-user')}}); closeModal(); toast('成员已添加','ok'); })">添加</button></div>`); });
+  window.pgSeekBrowse = (id,name) => run(async()=>{ const r=await api('/seek/projects/'+encodeURIComponent(id)+'/browse'); modal('浏览 · '+name, table(['名称','类型','大小','修改时间'],R(r).map(x=>[E(x.name),x.is_dir?'目录':'文件',x.is_dir?'-':fmtBytes(x.size||0),fmtDate(x.modified_at||x.updated_at)]),'目录为空')); });
+
+  // ================= 网络页扩展：逻辑接口 / 无线 / 配置试用 / UPnP =================
+  window.loadNetworkExtras = async (ifaces=[]) => {
+    const log = $('#net-logical'), wifi = $('#net-wifi'), trial = $('#net-trial');
+    if (log) {
+      try {
+        const r = await api('/network/interfaces/logical'); const items = R(r);
+        log.innerHTML = `<div class="toolbar"><h3>逻辑接口（VLAN / Bond / Bridge）</h3>${B('新建逻辑接口','pgCreateLogical()','primary')}</div>${table(['名称','类型','父接口/成员','VLAN','状态','操作'],items.map(x=>[E(x.name||'-'),E(x.kind||'-'),E(x.parent||(x.members||[]).join(', ')||'-'),E(x.vlan_id??'-'),x.up===false?tag('未启用','warn'):tag('可用','ok'),B('删除','pgAct(\'DELETE\',\'/network/interfaces/'+encodeURIComponent(x.name||'')+'\',null,\'删除该逻辑接口？\',\'已删除\')','sm danger')]),'暂无逻辑接口')}`;
+      } catch(e) { log.innerHTML = `<div class="empty">逻辑接口加载失败：${E(e.message)}</div>`; }
+    }
+    if (trial) {
+      try {
+        const tr = await api('/network/trials/active');
+        trial.innerHTML = tr.active ? `<div class="card" style="border-color:#b45309"><h3>网络配置试用中 ${tag('待确认','warn')}</h3><p class="sub">动作：${E(tr.action||'-')} · 目标：${E(tr.target||'-')} · 到期：${fmtDate(tr.expires_at)}</p><div class="toolbar"><button class="btn sm primary" onclick="pgAct('POST','/network/trials/${encodeURIComponent(tr.trial_token)}/commit',{},'提交并保留本次网络配置？','网络配置已提交')">提交并保留</button><button class="btn sm danger" onclick="pgAct('POST','/network/trials/${encodeURIComponent(tr.trial_token)}/rollback',{},'回滚到修改前的网络配置？','已回滚')">回滚</button></div></div>` : '';
+      } catch(_) { trial.innerHTML = ''; }
+    }
+    if (wifi) {
+      wifi.innerHTML = `<div class="toolbar"><h3>无线网络</h3>${B('扫描附近 Wi-Fi','pgWifiScan()')}<span class="sub">无线配置保存后进入试用期，需在顶部提示条提交</span></div><div id="pg-wifi-list" class="sub">点击“扫描附近 Wi-Fi”发现网络</div>`;
+    }
+    if (!window._pgNetIfaces || !window._pgNetIfaces.length) window._pgNetIfaces = ifaces.map(i=>i.name).filter(Boolean);
+  };
+  window.pgCreateLogical = () => modal('新建逻辑接口', `<div class="form-row"><div><label>类型</label><select id="pg-li-kind"><option value="vlan">VLAN</option><option value="bond">Bond</option><option value="bridge">Bridge</option></select></div><div><label>名称（可空自动生成）</label><input id="pg-li-name" placeholder="br0"></div><div><label>父接口（VLAN 必填）</label><input id="pg-li-parent" placeholder="eth0"></div><div><label>VLAN ID（VLAN 必填）</label><input id="pg-li-vlan" type="number" min="1" max="4094"></div></div><label>成员接口（Bond / Bridge，逗号分隔）</label><input id="pg-li-members" placeholder="eth0,eth1"><label>Bond 模式（可空，默认 802.3ad）</label><input id="pg-li-mode" placeholder="active-backup"></div><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/network/interfaces/logical',{method:'POST',body:{kind:val('pg-li-kind'),name:val('pg-li-name')||null,parent:val('pg-li-parent')||null,vlan_id:val('pg-li-vlan')?Number(val('pg-li-vlan')):null,members:val('pg-li-members').split(',').map(x=>x.trim()).filter(Boolean),mode:val('pg-li-mode')||null}}); closeModal(); toast('逻辑接口已创建','ok'); go('network'); })">创建</button></div>`);
+  window.pgWifiScan = () => run(async()=>{ const box=$('#pg-wifi-list'); box.textContent='扫描中…'; const r=await api('/network/wifi/scan'); const ifs=R(r, ['interfaces']), nets=R(r, ['networks']); window._pgWifi = {ifs, nets, raw:r}; if(!r.supported && !nets.length){ box.innerHTML=`<div class="empty">${E(r.message||'未发现受支持的无线网卡')}</div>`; return; } box.innerHTML = table(['网络名称（SSID）','接口','信号','加密','操作'],nets.map(n=>[E(n.ssid||'(隐藏网络)'),E(n.interface||n.iface||'-'),n.signal!=null?E(n.signal)+' dBm':'-',E((n.security||[]).join('/')||'开放'),B('连接','pgWifiConnect('+js(String(n.ssid||''))+','+js(String(n.interface||n.iface||(ifs[0]||'')))+','+js((n.security||[]).join(','))+')','sm primary')]),'未扫描到无线网络'); });
+  window.pgWifiConnect = (ssid,iface,sec) => modal('连接 Wi-Fi · '+ssid, `<label>无线接口</label><input id="pg-wc-if" value="${E(iface)}"><label>SSID</label><input id="pg-wc-ssid" value="${E(ssid)}"><label>加密方式</label><input id="pg-wc-sec" value="${E(sec||'WPA2')}"><label>密码</label><input id="pg-wc-pass" type="password" autocomplete="new-password"><label class="sub"><input id="pg-wc-hidden" type="checkbox" style="width:auto"> 隐藏网络</label><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/network/wifi/connect',{method:'POST',body:{interface:val('pg-wc-if'),ssid:val('pg-wc-ssid'),security:val('pg-wc-sec'),password:val('pg-wc-pass'),hidden:chk('pg-wc-hidden')}}); closeModal(); toast('无线配置已保存，请在提示条确认试用','ok'); go('network'); })">连接</button></div>`);
+  window.showUpnp = () => run(async()=>{
+    const r = await api('/network/upnp'); const rows = R(r).map(x=>[E(x.protocol),E(x.external_port),E(x.internal_ip)+':'+E(x.internal_port),E(x.description||'-'),x.enabled===false?tag('停用','warn'):tag('启用','ok'),B('删除','pgAct(\'DELETE\',\'/network/upnp/'+encodeURIComponent(x.id)+'\',null,\'删除该 UPnP 映射？\',\'已删除\')','sm danger')]);
+    modal('UPnP 端口映射', `<div class="toolbar"><select id="pg-upnp-proto"><option value="tcp">TCP</option><option value="udp">UDP</option></select><input id="pg-upnp-ext" type="number" placeholder="外部端口" style="max-width:120px"><input id="pg-upnp-ip" placeholder="内网 IPv4" style="max-width:150px"><input id="pg-upnp-int" type="number" placeholder="内部端口" style="max-width:120px"><input id="pg-upnp-desc" placeholder="描述"></div><div class="toolbar"><button class="btn sm primary" onclick="run(async()=>{ await api('/network/upnp',{method:'POST',body:{protocol:val('pg-upnp-proto'),external_port:Number(val('pg-upnp-ext')),internal_ip:val('pg-upnp-ip'),internal_port:Number(val('pg-upnp-int')),description:val('pg-upnp-desc')}}); closeModal(); toast('UPnP 映射已添加','ok'); showUpnp(); })">添加映射</button></div>${table(['协议','外部端口','内网目标','描述','状态','操作'],rows,'暂无 UPnP 映射')}`);
+  });
+
+
+  // ================= 补齐既有页面缺失的交互回调 =================
+  window.delBackupTarget = id => { if (!confirm('删除该备份目标？已有仓库文件不会被删除。')) return; run(async()=>{ await api('/backup/targets/'+encodeURIComponent(id),{method:'DELETE'}); toast('备份目标已删除','ok'); loadBackup(); }); };
+  window.delBackupJob = id => { if (!confirm('删除该备份任务？已生成的恢复点仍保留在目标仓库中。')) return; run(async()=>{ await api('/backup/jobs/'+encodeURIComponent(id),{method:'DELETE'}); toast('备份任务已删除','ok'); loadBackup(); }); };
+  window.showTargetSnaps = (id,name) => run(async()=>{ const r=await api('/backup/targets/'+encodeURIComponent(id)+'/snapshots'); const items=R(r); modal('仓库快照 · '+name, table(['快照 ID','时间','大小'],items.map(x=>[`<span class="code">${E(x.id||x.snapshot_id||'-')}</span>`,fmtDate(x.time||x.created_at),x.size_bytes!=null?fmtBytes(x.size_bytes):'-']),'暂无仓库快照')); });
+  window.saveManagementPorts = () => run(async()=>{ const http=Number($('#mp-http')?.value), https=Number($('#mp-https')?.value); if(!http||!https) throw new Error('请输入 HTTP 与 HTTPS 端口'); await api('/network/management-ports',{method:'PUT',body:{http_port:http,https_port:https}}); toast('管理端口已保存','ok'); netTab(0); });
+  window.refreshPackages = async () => { await api('/system/packages/refresh',{method:'POST',body:{}}); toast('组件仓库索引已刷新','ok'); };
+  window.showAppSandbox = a => { a = a || {}; modal('应用沙箱 · '+(a.name||a.id), `<div class="form-row"><div><label>沙箱</label><select id="pg-sb-en"><option value="true" ${a.sandbox_enabled?'selected':''}>开启</option><option value="false" ${a.sandbox_enabled?'':'selected'}>关闭</option></select></div><div><label>根文件系统</label><select id="pg-sb-ro"><option value="false" ${a.read_only?'':'selected'}>可写</option><option value="true" ${a.read_only?'selected':''}>只读</option></select></div><div><label>PID 上限</label><input id="pg-sb-pids" type="number" min="16" value="${E(a.pids_limit||256)}"></div><div><label>内存上限（MiB，0 不限）</label><input id="pg-sb-mem" type="number" min="0" value="${E(a.memory_mb||0)}"></div><div><label>CPU 核数（可空）</label><input id="pg-sb-cpu" value="${E(a.cpu_limit||'')}"></div></div><p class="sub">修改沙箱参数会重建容器，请确认应用可短暂中断。</p><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/apps/${encodeURIComponent(a.id||'')}/sandbox',{method:'PUT',body:{sandbox_enabled:val('pg-sb-en')==='true',read_only:val('pg-sb-ro')==='true',pids_limit:Number(val('pg-sb-pids')),memory_mb:Number(val('pg-sb-mem')||0),cpu_limit:val('pg-sb-cpu')}}); closeModal(); toast('沙箱设置已保存','ok'); loadApps(); })">保存</button></div>`); };
+  window.addPoolCache = pool => run(async()=>{ const disk=$('#pc-disk')?.value, tier=$('#pc-tier')?.value; if(!disk) throw new Error('请选择 SSD 磁盘'); await api('/storage/ssd-cache/'+encodeURIComponent(pool),{method:'POST',body:{disk,tier}}); closeModal(); toast('缓存设备已添加','ok'); if(typeof loadStorage==='function') await loadStorage({force:true}); });
+  window.showNewFileRequest = () => run(async()=>{
+    const ds = R(await api('/files/datasets').catch(()=>({items:[]})));
+    modal('新建文件收集请求', `<div class="form-row"><div><label>数据集</label><select id="pg-fr-ds">${ds.map(d=>`<option value="${E(d.id)}">${E(d.name)}</option>`).join('')}</select></div><div><label>收件目录（可空）</label><input id="pg-fr-sub" placeholder="uploads/2026"></div><div><label>标题</label><input id="pg-fr-title" placeholder="请上传活动照片"></div></div><label>说明（可空）</label><textarea id="pg-fr-desc" rows="2"></textarea><div class="form-row"><div><label>有效期（天 1–90）</label><input id="pg-fr-days" type="number" value="7" min="1" max="90"></div><div><label>最多文件数</label><input id="pg-fr-max" type="number" value="100" min="1" max="10000"></div><div><label>最大总容量（MiB）</label><input id="pg-fr-total" type="number" value="1024" min="1"></div><div><label>单文件上限（MiB，可空）</label><input id="pg-fr-one" type="number" min="1"></div></div><label>访问口令（可空）</label><input id="pg-fr-pass" type="password" autocomplete="new-password"><label>允许扩展名（逗号分隔，可空）</label><input id="pg-fr-exts" placeholder="jpg,png,pdf"><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const one=val('pg-fr-one'); const r=await api('/file-requests',{method:'POST',body:{dataset_id:val('pg-fr-ds'),subpath:val('pg-fr-sub'),title:val('pg-fr-title'),description:val('pg-fr-desc'),password:val('pg-fr-pass')||null,expires_in_days:Number(val('pg-fr-days')||7),max_files:Number(val('pg-fr-max')||100),max_total_bytes:Number(val('pg-fr-total')||1024)*1024*1024,max_file_bytes:one?Number(one)*1024*1024:null,allowed_extensions:val('pg-fr-exts').split(',').map(x=>x.trim()).filter(Boolean)}}); closeModal(); toast('文件请求已创建','ok'); FILE.view='requests'; renderFileArea(); })">创建</button></div>`);
+  });
+  window.copyFileRequestUrl = slug => { const u = location.origin + '/r/' + encodeURIComponent(slug); if (navigator.clipboard) navigator.clipboard.writeText(u).then(()=>toast('公开上传链接已复制','ok')).catch(()=>prompt('复制公开上传链接',u)); else prompt('复制公开上传链接',u); };
+  window.revokeFileRequest = id => { if (!confirm('撤销该文件收集请求？撤销后公开链接立即失效。')) return; run(async()=>{ await api('/file-requests/'+encodeURIComponent(id)+'/revoke',{method:'POST',body:{}}); toast('请求已撤销','ok'); renderFileArea(); }); };
+  window.doPasskeyLogin = async () => {
+    try {
+      if (!window.PublicKeyCredential) return toast('当前浏览器不支持通行密钥', 'err');
+      const st = await api('/auth/mfa/passkey/start',{method:'POST',body:{}});
+      const pk = st.publicKey || st.options || st;
+      const dec = s => { const b = atob(String(s).replace(/-/g,'+').replace(/_/g,'/')); const u = new Uint8Array(b.length); for (let i=0;i<b.length;i++) u[i]=b.charCodeAt(i); return u.buffer; };
+      if (pk.challenge) pk.challenge = dec(pk.challenge);
+      (pk.allowCredentials||[]).forEach(c => { if (c.id) c.id = dec(c.id); });
+      const cred = await navigator.credentials.get({ publicKey: pk });
+      const enc = buf => { const b = new Uint8Array(buf); let s=''; for (let i=0;i<b.length;i++) s += String.fromCharCode(b[i]); return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); };
+      const body = { id: cred.id, rawId: enc(cred.rawId), type: cred.type, response: { clientDataJSON: enc(cred.response.clientDataJSON), authenticatorData: enc(cred.response.authenticatorData), signature: enc(cred.response.signature), userHandle: cred.response.userHandle ? enc(cred.response.userHandle) : null } };
+      await api('/auth/mfa/passkey/finish',{method:'POST',body});
+      toast('通行密钥登录成功','ok'); location.reload();
+    } catch (e) { toast(e.message || '通行密钥登录已取消', 'err'); }
+  };
+  // ================= 快捷跳转到“能力与治理”的单功能页 =================
+  if (typeof window.gapSetInitial !== 'function') { /* gap_ext 未加载时保留独立页 */ }
+  ['iscsi'].forEach(id => { if (!VIEWS[id]) VIEWS[id] = () => { if (window.gapSetInitial) { gapSetInitial(id); return VIEWS.gaps(); } $('#page').innerHTML = '<div class="empty">能力与治理模块未加载</div>'; }; });
+  if (!VIEWS.taskcenter) VIEWS.taskcenter = VIEWS.tasks;
+  // ================= 公开分享 / 文件收集页面与启动偏好 =================
+  window.initAccountPreferences = window.initAccountPreferences || (() => { try { if (localStorage.getItem('linas.reduce_motion') === '1') document.documentElement.dataset.reduceMotion = '1'; } catch (_) {} });
+  window.renderPublic = async token => {
+    $('#app').innerHTML = '<div class="auth-wrap"><div class="auth-card"><h1>LINAS 分享</h1><p class="sub">正在加载分享内容…</p></div></div>';
+    try {
+      const info = await api('/public/links/' + encodeURIComponent(token), { noAuthRedirect:true });
+      const needPw = !!info.requires_password;
+      const base = '/api/v1/public/links/' + encodeURIComponent(token);
+      $('#app').innerHTML = `<div class="auth-wrap"><div class="auth-card"><h1>LINAS 分享</h1><h2>${E(info.name || '共享文件')}</h2><p class="sub">${info.kind === 'directory' ? '目录' : '文件'}${info.size ? ' · ' + fmtBytes(info.size) : ''}${info.expires_at ? ' · 有效期至 ' + fmtDate(info.expires_at) : ''}</p>${needPw ? '<label for="pub-pw">访问密码</label><input id="pub-pw" type="password" autocomplete="off">' : ''}${info.kind === 'file' ? `<div class="form-actions"><button class="btn primary" onclick="pubDownload('${E(token)}',${needPw})">下载文件</button></div>` : ''}${info.allow_upload ? `<hr><h3>上传文件</h3><label for="pub-file">选择文件</label><input id="pub-file" type="file"><div class="form-actions"><button class="btn primary" onclick="pubUpload('${E(token)}',${needPw})">上传</button></div><div id="pub-msg" class="sub"></div>` : ''}</div></div>`;
+      if (needPw) { const pw = info.requires_password ? '' : ''; }
+    } catch (e) { $('#app').innerHTML = `<div class="auth-wrap"><div class="auth-card"><h1>LINAS 分享</h1><p class="sub">${E(e.message)}</p></div></div>`; }
+  };
+  window.pubDownload = async (token, needPw) => {
+    const pw = needPw ? ($('#pub-pw')?.value || '') : '';
+    try {
+      const res = await fetch('/api/v1/public/links/' + encodeURIComponent(token) + '/download' + (pw ? '?password=' + encodeURIComponent(pw) : ''), { credentials:'same-origin' });
+      if (!res.ok) { let d = {}; try { d = await res.json(); } catch (_) {} throw new Error(errText(d || { title:'下载失败' })); }
+      const blob = await res.blob(); const cd = res.headers.get('content-disposition') || ''; const m = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = m ? decodeURIComponent(m[1]) : 'download'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+    } catch (e) { toast(e.message || '下载失败', 'err'); }
+  };
+  window.pubUpload = async (token, needPw) => {
+    const f = $('#pub-file')?.files?.[0], msg = $('#pub-msg'); if (!f) return toast('请选择文件', 'err');
+    const pw = needPw ? ($('#pub-pw')?.value || '') : '';
+    try { if (msg) msg.textContent = '正在上传…'; const res = await fetch('/api/v1/public/links/' + encodeURIComponent(token) + '/upload?name=' + encodeURIComponent(f.name) + (pw ? '&password=' + encodeURIComponent(pw) : ''), { method:'POST', credentials:'same-origin', headers:{ 'Content-Type':'application/octet-stream' }, body:f }); let d = {}; try { d = await res.json(); } catch (_) {} if (!res.ok) throw new Error(errText(d || { title:'上传失败' })); if (msg) msg.textContent = '上传成功'; toast('上传成功', 'ok'); } catch (e) { if (msg) msg.textContent = e.message || '上传失败'; toast(e.message || '上传失败', 'err'); }
+  };
+  window.renderFileRequest = async slug => {
+    $('#app').innerHTML = '<div class="auth-wrap"><div class="auth-card"><h1>LINAS 文件收集</h1><p class="sub">正在加载…</p></div></div>';
+    try {
+      const r = await api('/public/file-requests/' + encodeURIComponent(slug), { noAuthRedirect:true }); const info = r.item || r;
+      if (!r.active && info.state !== 'active') { $('#app').innerHTML = `<div class="auth-wrap"><div class="auth-card"><h1>${E(info.title || '文件收集')}</h1><p class="sub">该文件收集请求已失效（${E(info.state || '')}）。</p></div></div>`; return; }
+      $('#app').innerHTML = `<div class="auth-wrap"><div class="auth-card"><h1>${E(info.title || '文件收集')}</h1><p class="sub">${E(info.description || '')}</p><div class="kv"><div class="k">有效期至</div><div>${fmtDate(info.expires_at)}</div><div class="k">剩余份额</div><div>${E(info.remaining_files)} 个文件 / ${fmtBytes(info.remaining_bytes)}</div>${(info.allowed_extensions || []).length ? `<div class="k">允许类型</div><div>${E(info.allowed_extensions.join(', '))}</div>` : ''}<div class="k">单文件上限</div><div>${fmtBytes(info.max_file_bytes)}</div></div>${info.requires_password ? '<label for="fr-pw">访问密码</label><input id="fr-pw" type="password" autocomplete="off">' : ''}<label for="fr-files">选择文件</label><input id="fr-files" type="file" multiple><div class="form-actions"><button class="btn primary" onclick="pubFileRequestUpload('${E(slug)}',${!!info.requires_password})">上传</button></div><div id="fr-msg" class="sub"></div></div></div>`;
+    } catch (e) { $('#app').innerHTML = `<div class="auth-wrap"><div class="auth-card"><h1>LINAS 文件收集</h1><p class="sub">${E(e.message)}</p></div></div>`; }
+  };
+  window.pubFileRequestUpload = async (slug, needPw) => {
+    const fs = [...($('#fr-files')?.files || [])], msg = $('#fr-msg'); if (!fs.length) return toast('请选择文件', 'err');
+    const pw = needPw ? ($('#fr-pw')?.value || '') : '';
+    try {
+      let ok = 0;
+      for (const f of fs) { if (msg) msg.textContent = `正在上传 ${f.name}（${ok + 1}/${fs.length}）…`; const res = await fetch('/api/v1/public/file-requests/' + encodeURIComponent(slug) + '/files?name=' + encodeURIComponent(f.name), { method:'POST', credentials:'same-origin', headers: needPw ? { 'Content-Type':'application/octet-stream', 'x-request-password': pw } : { 'Content-Type':'application/octet-stream' }, body:f }); let d = {}; try { d = await res.json(); } catch (_) {} if (!res.ok) throw new Error(errText(d || { title:'上传失败' })); ok++; }
+      if (msg) msg.textContent = `已上传 ${ok} 个文件`; toast('上传成功', 'ok');
+    } catch (e) { if (msg) msg.textContent = e.message || '上传失败'; toast(e.message || '上传失败', 'err'); }
+  };
+
+
+  // ================= 文件管理补充操作：复制 / 解压 / 属性 / 容量 =================
+  window.showCopyPath = () => { if (!FILE.ds) return toast('请先选择数据集','err'); modal('复制文件或目录', `<div class="form-row"><div><label for="cp-from">源路径（相对数据集根）</label><input id="cp-from" value="${E(FILE.path||'')}" placeholder="例如 photos/2026"></div><div><label for="cp-to">目标路径</label><input id="cp-to" placeholder="例如 photos/备份"></div></div><label class="acc-check"><input id="cp-over" type="checkbox"><span>目标已存在时覆盖</span></label><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/files/copy',{method:'POST',body:{dataset_id:FILE.ds,from:val('cp-from'),to:val('cp-to'),overwrite:chk('cp-over')}}); closeModal(); toast('复制完成','ok'); renderFileArea(); })">开始复制</button></div>`); };
+  window.showExtractArchive = () => { if (!FILE.ds) return toast('请先选择数据集','err'); modal('解压归档', `<p class="sub">支持后端可识别的 zip/tar 等归档；解压后的路径不得越出数据集。</p><div><label for="ex-path">归档路径</label><input id="ex-path" value="${E(FILE.path||'')}" placeholder="例如 backups/data.zip"></div><div><label for="ex-dest">解压到（可空，默认同目录）</label><input id="ex-dest" placeholder="例如 backups/extracted"></div><label class="acc-check"><input id="ex-over" type="checkbox"><span>目标文件已存在时覆盖</span></label><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const d=val('ex-dest'); await api('/files/extract',{method:'POST',body:{dataset_id:FILE.ds,path:val('ex-path'),dest:d||null,overwrite:chk('ex-over')}}); closeModal(); toast('已开始解压','ok'); renderFileArea(); })">开始解压</button></div>`); };
+  window.showPathStat = () => run(async()=>{ if(!FILE.ds) throw new Error('请先选择数据集'); const r=await api('/files/stat?dataset_id='+encodeURIComponent(FILE.ds)+'&path='+encodeURIComponent(FILE.path||'')); modal('路径属性 · /'+(FILE.path||''), `<div class="kv">${Object.entries(r).filter(([,v])=>typeof v!=='object').map(([k,v])=>`<div class="k">${E(k)}</div><div>${E(v==null?'—':v)}</div>`).join('')}</div>${PRE('完整属性',r)}`); });
+  window.showStorageUsage = () => run(async()=>{ if(!FILE.ds) throw new Error('请先选择数据集'); const r=await api('/files/usage?dataset_id='+encodeURIComponent(FILE.ds)); modal('数据集容量统计', `<div class="kv">${Object.entries(r).filter(([,v])=>typeof v!=='object').map(([k,v])=>`<div class="k">${E(k)}</div><div>${E(v==null?'—':v)}</div>`).join('')}</div>${PRE('完整用量数据',r)}`); });
+
+})();

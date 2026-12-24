@@ -571,9 +571,53 @@ async function osLoadWidgets() {
     html.push(`<article class="os-widget os-widget--backup"><div class="os-widget-head"><span class="left"><span class="os-widget-ico">${osIcon('i-archive')}</span><span><b>最近备份</b><small>权限</small></span></span></div><div class="os-widget-sub">当前账户没有备份管理权限</div></article>`);
   }
   host.innerHTML = html.join('');
+  const collapsed = new Set(Array.isArray(OSK.settings.widgetsCollapsed) ? OSK.settings.widgetsCollapsed : []);
+  const keys = [];
+  host.querySelectorAll('.os-widget').forEach(el => {
+    const key = ['storage','health','net','backup','error'].find(k => el.classList.contains('os-widget--' + k)) || 'widget';
+    if (!keys.includes(key)) keys.push(key);
+    el.dataset.widget = key;
+    const head = el.querySelector('.os-widget-head'); if (!head) return;
+    if (!head.querySelector('.os-widget-toggle')) {
+      const toggle = document.createElement('button');
+      toggle.className = 'os-widget-toggle'; toggle.type = 'button';
+      toggle.setAttribute('aria-label', '收起或展开小组件'); toggle.title = '收起 / 展开';
+      toggle.innerHTML = osIcon('i-chevron-up');
+      toggle.onclick = () => window.osToggleWidget(key);
+      head.appendChild(toggle);
+    }
+    const off = collapsed.has(key);
+    el.classList.toggle('collapsed', off);
+    el.querySelector('.os-widget-toggle')?.setAttribute('aria-expanded', String(!off));
+  });
+  const allCollapsed = keys.length > 0 && keys.every(k => collapsed.has(k));
+  const bar = document.createElement('div'); bar.className = 'os-widgets-bar';
+  bar.innerHTML = `<span>桌面小组件</span><button type="button" class="os-widget-all" onclick="osToggleAllWidgets(${allCollapsed ? 'false' : 'true'})">${osIcon(allCollapsed ? 'i-chevron-down' : 'i-chevron-up')}<span>${allCollapsed ? '全部展开' : '全部收起'}</span></button>`;
+  host.prepend(bar);
   osRenderWelcome();
 }
 window.osLoadWidgets = osLoadWidgets;
+window.osToggleWidget = key => {
+  const cur = new Set(Array.isArray(OSK.settings.widgetsCollapsed) ? OSK.settings.widgetsCollapsed : []);
+  if (cur.has(key)) cur.delete(key); else cur.add(key);
+  OSK.settings.widgetsCollapsed = [...cur]; osSaveSettings(); osApplyWidgetCollapse();
+};
+window.osToggleAllWidgets = collapse => {
+  OSK.settings.widgetsCollapsed = collapse ? [...document.querySelectorAll('#os-widgets .os-widget')].map(el => el.dataset.widget).filter(Boolean) : [];
+  osSaveSettings(); osApplyWidgetCollapse();
+};
+function osApplyWidgetCollapse() {
+  const collapsed = new Set(OSK.settings.widgetsCollapsed || []);
+  document.querySelectorAll('#os-widgets .os-widget').forEach(el => {
+    const off = collapsed.has(el.dataset.widget);
+    el.classList.toggle('collapsed', off);
+    el.querySelector('.os-widget-toggle')?.setAttribute('aria-expanded', String(!off));
+  });
+  const widgets = [...document.querySelectorAll('#os-widgets .os-widget')].filter(el => el.dataset.widget);
+  const all = widgets.length > 0 && widgets.every(el => collapsed.has(el.dataset.widget));
+  const btn = document.querySelector('#os-widgets .os-widget-all');
+  if (btn) { btn.innerHTML = osIcon(all ? 'i-chevron-down' : 'i-chevron-up') + `<span>${all ? '全部展开' : '全部收起'}</span>`; btn.onclick = () => window.osToggleAllWidgets(!all); }
+}
 function osRenderWelcome() {
   const host = $('#os-welcome'); if (!host) return;
   const d = _widgetData;
@@ -633,9 +677,9 @@ function osOpen(id, opts={}) {
       <div class="os-win-title">${osIcon(app.icon)}<span>${esc(app.name)}</span></div>
       <div class="os-win-meta"></div>
       <div class="os-win-controls" role="group" aria-label="窗口控制">
-        <button class="os-win-action min" title="隐藏到 Dock" aria-label="隐藏窗口到 Dock" onclick="osMinimizeWindow(${js(id)})">${osIcon('i-minimize')}<span>隐藏</span></button>
-        <button class="os-win-action max" title="放大窗口" aria-label="放大窗口" onclick="osToggleMax(${js(id)})">${osIcon('i-maximize')}<span>放大</span></button>
-        <button class="os-win-action close" title="关闭窗口" aria-label="关闭窗口" onclick="osCloseWindow(${js(id)})">${osIcon('i-close')}<span>关闭</span></button>
+        <button class="os-win-action min" title="隐藏到 Dock" aria-label="隐藏窗口到 Dock" onclick="osMinimizeWindow(${js(id)})">${osIcon('i-minus')}</button>
+        <button class="os-win-action max" title="放大窗口" aria-label="放大窗口" onclick="osToggleMax(${js(id)})">${osIcon('i-square')}</button>
+        <button class="os-win-action close" title="关闭窗口" aria-label="关闭窗口" onclick="osCloseWindow(${js(id)})">${osIcon('i-close')}</button>
       </div>
     </div>
     <div class="os-win-body">${app.native ? `<div class="os-win-native${id === 'settings' ? ' os-settings-native' : ''}" id="os-native-${id}">${osRenderNative(id)}</div>` : `<div class="os-win-loading">正在打开 ${esc(app.name)}…</div><iframe title="${esc(app.name)}" src="${OS_APP_ENTRIES[id] || `/desktop?app=${encodeURIComponent(id)}#/${encodeURIComponent(id)}`}" allow="clipboard-read; clipboard-write; fullscreen"></iframe>`}</div>
@@ -678,8 +722,7 @@ function osApplyGeom(win, g, animate=false) {
   const btn = el.querySelector('.os-win-action.max'); if (btn) {
     btn.title = win.max ? '还原窗口' : '放大窗口';
     btn.setAttribute('aria-label', win.max ? '还原窗口' : '放大窗口');
-    const label = btn.querySelector('span'); if (label) label.textContent = win.max ? '还原' : '放大';
-    btn.querySelector('use')?.setAttribute('href', win.max ? '/icons.svg#i-minimize' : '/icons.svg#i-maximize');
+    btn.querySelector('use')?.setAttribute('href', win.max ? '/icons.svg#i-restore' : '/icons.svg#i-square');
   }
 }
 function osFocus(id, moveFocus=false) {
@@ -898,7 +941,7 @@ function osDesktopContext(e) {
 function osModal(title, html) {
   const b = $('#os-modal'), c = $('#os-modal-card'); if (!b || !c) return;
   if (b.classList.contains('hidden')) OSK._modalPrev = document.activeElement;
-  c.innerHTML = `<h3>${esc(title)}</h3>${html}`; b.classList.remove('hidden');
+  c.innerHTML = `<div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn" type="button" aria-label="关闭" title="关闭" onclick="osCloseModal()"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#i-close"></use></svg></button></div>${html}`; b.classList.remove('hidden');
   const first = c.querySelector('input,select,textarea,button'); setTimeout(() => first?.focus(), 30);
 }
 function osCloseModal() {

@@ -1160,3 +1160,19 @@ html[data-theme="dark"] .os-desktop-icon .label{color:var(--c-f2f7f4);text-shado
 .os-maint-banner{position:absolute;top:calc(var(--os-bar-h) + 8px);left:50%;transform:translateX(-50%);z-index:95;display:inline-flex;align-items:center;gap:8px;max-width:min(92vw,640px);padding:8px 14px;border-radius:12px;background:#b45309;color:#fff;font-size:13px;font-weight:650;box-shadow:0 8px 24px rgba(0,0,0,.22);pointer-events:none}
 .maint-banner{display:flex;align-items:center;gap:8px;padding:9px 14px;margin:0 0 10px;border-radius:10px;background:#b45309;color:#fff;font-size:13px;font-weight:650}
 .os-maint-banner.hidden,.maint-banner.hidden{display:none}
+
+.os-widgets-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 4px;font-size:11px;font-weight:650;color:var(--os-muted)}
+.os-widget-all{display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:0 8px;border-radius:8px;border:1px solid var(--c-white-a52);background:rgba(var(--glass-rgb),.42);color:var(--os-ink);font:inherit;cursor:pointer}
+.os-widget-all:hover{background:rgba(var(--glass-rgb),.7)}
+.os-widget-all .os-icon{width:12px;height:12px}
+.os-widget-toggle{width:26px;height:26px;min-width:26px;flex:0 0 26px;border:0;border-radius:8px;background:transparent;color:var(--os-muted);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background .14s ease,color .14s ease}
+.os-widget-toggle:hover{background:rgba(var(--glass-rgb),.55);color:var(--os-ink)}
+.os-widget-toggle .os-icon{width:14px;height:14px;transition:transform .18s ease}
+.os-widget.collapsed .os-widget-toggle .os-icon{transform:rotate(180deg)}
+.os-widget.collapsed{padding-bottom:12px}
+.os-widget.collapsed>.os-widget-head{margin-bottom:0}
+.os-widget.collapsed>:not(.os-widget-head){display:none}
+.os-widget-head .os-widget-toggle{margin-left:2px}
+.os-win-action{width:32px;padding:0}
+.os-win-action .os-icon{width:15px;height:15px}
+@media (max-width:760px){.os-widget-toggle{width:44px;height:44px;min-width:44px}.os-widget-all{min-height:44px}}

@@ -2,13 +2,69 @@
 /* LINAS P0-P5 capability governance frontend: real endpoints only, no placeholders. */
 (function(){
   if (typeof VIEWS === 'undefined') return;
-  const GAP_TAB_ICONS = {storage:'i-hard-drive',protocol:'i-globe',search:'i-search',cfgbackup:'i-archive',security:'i-shield',network:'i-router',apps:'i-container',media:'i-film',vms:'i-monitor',monitor:'i-activity',tasks:'i-wind',lifecycle:'i-history',accelerators:'i-cpu'};
-  const GAP_TABS = [
-    ['storage','存储运维'],['protocol','协议与 iSCSI'],['search','搜索与传输'],['cfgbackup','配置备份'],
-    ['security','安全扩展'],['network','网络扩展'],['apps','应用与容器'],['media','媒体与识别'],
-    ['vms','虚拟机扩展'],['accelerators','加速器'],['monitor','监控与告警'],['tasks','任务与风扇'],['lifecycle','生命周期与隐私']
+  const GAP_PAGES = [
+    // 存储与磁盘
+    {group:'存储与磁盘',id:'disk-erase',label:'磁盘定位与擦除',icon:'i-hard-drive',tab:'storage',keep:['磁盘定位与擦除']},
+    {group:'存储与磁盘',id:'pool-retire',label:'存储池成员盘退役',icon:'i-hard-drive',tab:'storage',keep:['存储池成员盘退役']},
+    {group:'存储与磁盘',id:'external-format',label:'外部盘格式化',icon:'i-server',tab:'storage',keep:['外部盘格式化']},
+    // 协议与 iSCSI
+    {group:'共享与协议',id:'proto-services',label:'文件协议服务、参数与会话',icon:'i-globe',tab:'protocol',keep:['文件协议服务启停','协议全局参数','协议会话']},
+    {group:'共享与协议',id:'iscsi',label:'iSCSI 服务与 Target',icon:'i-database',tab:'protocol',keep:['iSCSI 服务与 Target']},
+    // 搜索、上传与压缩
+    {group:'搜索与文件',id:'file-search',label:'文件搜索与索引',icon:'i-search',tab:'search',keep:['文件搜索（文件名 / 内容 / 筛选排序）','索引状态与任务','已保存搜索']},
+    {group:'搜索与文件',id:'upload-sessions',label:'分段上传会话',icon:'i-cloud-upload',tab:'search',keep:['分段上传会话']},
+    {group:'搜索与文件',id:'archive-compress',label:'压缩文件',icon:'i-archive',tab:'search',keep:['压缩']},
+    {group:'搜索与文件',id:'archive-extract',label:'预览与解压',icon:'i-folder-open',tab:'search',keep:['解压']},
+    {group:'搜索与文件',id:'archive-jobs',label:'压缩解压任务',icon:'i-clock',tab:'search',keep:['压缩/解压任务']},
+    // 配置备份
+    {group:'配置与恢复',id:'config-export',label:'配置备份导出',icon:'i-archive',tab:'cfgbackup',keep:['系统配置备份']},
+    {group:'配置与恢复',id:'config-restore',label:'配置恢复任务',icon:'i-replay',tab:'cfgbackup',keep:['配置恢复任务']},
+    {group:'配置与恢复',id:'config-verify',label:'完整性校验计划与处置',icon:'i-shield-check',tab:'cfgbackup',keep:['完整性校验计划','校验报告与完整性处置']},
+    // 加速器
+    {group:'硬件与加速',id:'accel-devices',label:'加速器设备与自检',icon:'i-cpu',tab:'accelerators',keep:['加速器概览']},
+    {group:'硬件与加速',id:'accel-policy',label:'硬件转码策略',icon:'i-sliders',tab:'accelerators',keep:['转码策略']},
+    {group:'硬件与加速',id:'accel-assignments',label:'设备分配与占用历史',icon:'i-clock',tab:'accelerators',keep:['设备分配','占用历史']},
+    // 安全
+    {group:'安全与访问',id:'security-baseline',label:'安全基线',icon:'i-shield-check',tab:'security',keep:['安全基线（A-82）']},
+    {group:'安全与访问',id:'audit-retention',label:'审计导出与保留',icon:'i-audit',tab:'security',keep:['审计导出与保留（A-83）']},
+    {group:'安全与访问',id:'sftp-groups',label:'SFTP 组策略',icon:'i-server',tab:'security',keep:['SFTP 组策略（A-84）']},
+    {group:'安全与访问',id:'ssh-keys',label:'个人 SSH 公钥',icon:'i-key',tab:'security',keep:['个人 SSH 公钥']},
+    {group:'安全与访问',id:'ssh-access',label:'SSH 访问控制与会话',icon:'i-terminal',tab:'security',keep:['SSH 访问控制与会话']},
+    // 网络
+    {group:'网络扩展',id:'network-core',label:'主机名、DNS 与静态路由',icon:'i-router',tab:'network',keep:['主机、DNS 与静态路由（A-35）']},
+    {group:'网络扩展',id:'firewall',label:'防火墙规则管理',icon:'i-shield',tab:'network',keep:['防火墙规则编辑、排序与启停（A-36）']},
+    {group:'网络扩展',id:'reverse-proxy',label:'反向代理管理',icon:'i-globe',tab:'network',keep:['反向代理测试、激活与访问控制（A-38）']},
+    // 应用与容器
+    {group:'应用与容器',id:'app-upgrades',label:'应用升级治理',icon:'i-container',tab:'apps',keep:['应用升级治理（A-51 / A-52）']},
+    {group:'应用与容器',id:'container-runtime',label:'容器运行时治理',icon:'i-layers',tab:'apps',keep:['容器运行时治理（A-53）']},
+    {group:'应用与容器',id:'registries',label:'镜像仓库凭据与清理',icon:'i-database',tab:'apps',keep:['镜像仓库凭据与镜像清理（F-65）']},
+    {group:'应用与容器',id:'downloads-policy',label:'下载服务治理',icon:'i-download',tab:'apps',keep:['下载服务治理（A-57）']},
+    // 媒体
+    {group:'媒体与识别',id:'media-models',label:'模型包与 AI 索引',icon:'i-sparkles',tab:'media',keep:['模型包与 AI 索引（F-42）']},
+    {group:'媒体与识别',id:'subtitles',label:'字幕管理',icon:'i-film',tab:'media',keep:['字幕管理（F-45）']},
+    {group:'媒体与识别',id:'lyrics',label:'歌词管理',icon:'i-music',tab:'media',keep:['歌词管理（F-47）']},
+    {group:'媒体与识别',id:'dlna-service',label:'DLNA 服务与暴露范围',icon:'i-cast',tab:'media',keep:['DLNA 服务与暴露范围（F-48）']},
+    {group:'媒体与识别',id:'dlna-cast',label:'DLNA 发现与投送',icon:'i-play',tab:'media',keep:['DLNA 渲染器发现与投送（F-48）']},
+    // 虚拟化
+    {group:'虚拟化',id:'vm-config',label:'虚拟机硬件、网络与直通',icon:'i-monitor',tab:'vms',keep:['虚拟机硬件、网络与直通配置（F-67）']},
+    {group:'虚拟化',id:'vm-bridges',label:'宿主网络桥',icon:'i-network',tab:'vms',keep:['宿主网络桥']},
+    {group:'虚拟化',id:'vm-pci',label:'PCI 直通设备',icon:'i-cpu',tab:'vms',keep:['PCI 直通设备']},
+    // 监控与通知
+    {group:'监控与通知',id:'realtime-monitor',label:'实时监控与指标保留',icon:'i-activity',tab:'monitor',keep:['实时监控与指标（A-90 / A-91）']},
+    {group:'监控与通知',id:'alert-rules',label:'告警规则与静音',icon:'i-bell',tab:'monitor',keep:['告警规则编辑与静音（A-92）']},
+    {group:'监控与通知',id:'notification-channels',label:'通知渠道与测试',icon:'i-bell',tab:'monitor',keep:['通知渠道、测试、限频与清理（A-93）']},
+    {group:'监控与通知',id:'notification-logs',label:'通知投递日志',icon:'i-list',tab:'monitor',keep:['通知投递日志']},
+    {group:'监控与通知',id:'maintenance',label:'维护窗口与紧急静音',icon:'i-clock',tab:'monitor',keep:['维护窗口与紧急静音（A-93）']},
+    // 任务与风扇
+    {group:'任务与硬件',id:'shell-tasks',label:'计划任务（Shell）',icon:'i-clock',tab:'tasks',keep:['计划任务扩展：Shell、编辑、复制、取消与输出清理（A-94）']},
+    {group:'任务与硬件',id:'fan-policy',label:'风扇策略与测试',icon:'i-wind',tab:'tasks',keep:['风扇策略与手动测试（A-96）']},
+    // 生命周期
+    {group:'系统生命周期',id:'install-schedules',label:'预约安装',icon:'i-history',tab:'lifecycle',keep:['预约安装（A-98）']},
+    {group:'系统生命周期',id:'offline-privacy',label:'离线模式与出站隐私',icon:'i-eye-off',tab:'lifecycle',keep:['离线模式与出站隐私（A-101）']},
+    {group:'系统生命周期',id:'recovery-console',label:'恢复模式与紧急口令',icon:'i-shield',tab:'lifecycle',keep:['恢复模式与紧急口令重置']}
   ];
-  const GE = { tab:'storage', data:{} };
+  const GAP_ALIAS = {storage:'disk-erase',protocol:'proto-services',search:'file-search',cfgbackup:'config-export',security:'security-baseline',network:'network-core',apps:'app-upgrades',media:'media-models',vms:'vm-config',accelerators:'accel-devices',monitor:'realtime-monitor',tasks:'shell-tasks',lifecycle:'install-schedules'};
+  const GE = { page:'disk-erase', tab:'storage', data:{} };
   const val = id => $('#'+id)?.value?.trim() ?? '';
   const num = id => Number(val(id)||0);
   const chk = id => !!$('#'+id)?.checked;
@@ -23,12 +79,22 @@
 
   function gapTabs(){
     const el=$('#gap-tabs'); if(!el) return;
-    el.innerHTML = GAP_TABS.map(([k,l])=>`<button class="tab ${GE.tab===k?'active':''}" data-icon-label="${esc(l)}" onclick="gapGo('${k}')"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#${GAP_TAB_ICONS[k]||'i-grid'}"></use></svg>${esc(l)}</button>`).join('');
+    let html='', last='';
+    GAP_PAGES.forEach(p=>{
+      if(p.group!==last){ last=p.group; html+=`<div class="gap-menu-group">${esc(p.group)}</div>`; }
+      html+=`<button class="gap-menu-item${GE.page===p.id?' active':''}" onclick="gapGo('${p.id}')" aria-current="${GE.page===p.id?'page':'false'}"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#${p.icon||'i-grid'}"></use></svg><span>${esc(p.label)}</span></button>`;
+    });
+    el.innerHTML=html;
   }
-  window.gapGo = t => { GE.tab=t; gapTabs(); loadGapTab(); };
+  window.gapSetInitial = id => { if (GAP_PAGES.some(p=>p.id===id)) GE.page=id; };
+  window.gapGo = t => {
+    const key=GAP_ALIAS[t]||t;
+    const page=GAP_PAGES.find(p=>p.id===key);
+    GE.page=page?key:GAP_PAGES[0].id;
+    gapTabs(); loadGapTab();
+  };
   window.gapRefresh = () => loadGapTab();
   window.geOpen = tab => {
-    GE.tab = tab;
     if (APP_MODE === 'gaps') { gapGo(tab); return; }
     if (!APP_MODE && typeof window.osOpen === 'function' && location.pathname.replace(/\/+$/,'').endsWith('/desktop')) { window.osOpen('gaps', {message:{type:'linas-gap-tab', tab}}); return; }
     if (typeof window.go === 'function') { window.go('gaps'); setTimeout(()=>gapGo(tab), 60); return; }
@@ -322,8 +388,8 @@
     const rRows=list(reports,'reports').map(r=>[fmtDate(r.created_at),stateTag(r.status),esc(r.checked_objects),esc(r.summary)]);
     const html=section('系统配置备份',`<div class="toolbar"><input id="ge-cb-name" placeholder="备份名称"><label class="sub"><input id="ge-cb-sens" type="checkbox" style="width:auto"><span>包含敏感项（需 ≥12 位口令）</span></label><input id="ge-cb-pass" type="password" placeholder="敏感项加密口令"><input id="ge-cb-cur" type="password" placeholder="当前账户口令"><button class="btn sm primary" onclick="geExportConfig()">导出配置备份</button>${btn('导入预检','geShowImportPreflight()')}<a class="btn sm" href="/api/v1/backup/health-report" target="_blank">健康报告 JSON</a><a class="btn sm" href="/api/v1/backup/health-report?format=html" target="_blank">HTML</a></div>`+table(['名称','状态','大小','创建时间','操作'],bRows,'暂无配置备份'))+
       section('配置恢复任务',table(['任务','状态','备份版本/敏感项','创建时间','操作'],jRows,'暂无恢复任务'),'应用恢复会重启系统并进入 10 分钟确认期：恢复后请在提示条点击“保留新配置”，超时将自动回滚到导入前配置并再次重启')+
-      section('完整性校验计划',`<div class="toolbar"><input id="ge-vp-name" placeholder="计划名称"><input id="ge-vp-sched" value="0 4 * * *" placeholder="Cron 5 段" style="max-width:150px"><label class="sub"><input id="ge-vp-ignore" type="checkbox" style="width:auto"><span>忽略保护标记</span></label><button class="btn sm primary" onclick="geCreatePlan()">新增计划</button></div>`+table(['名称','计划','目标','保护','状态','上次运行','结果','操作'],pRows,'暂无校验计划')+
-      `<h3 style="margin-top:14px">校验报告</h3>`+table(['时间','状态','检查项','摘要'],rRows,'暂无报告')+
+      section('完整性校验计划',`<div class="toolbar"><input id="ge-vp-name" placeholder="计划名称"><input id="ge-vp-sched" value="0 4 * * *" placeholder="Cron 5 段" style="max-width:150px"><label class="sub"><input id="ge-vp-ignore" type="checkbox" style="width:auto"><span>忽略保护标记</span></label><button class="btn sm primary" onclick="geCreatePlan()">新增计划</button></div>`+table(['名称','计划','目标','保护','状态','上次运行','结果','操作'],pRows,'暂无校验计划'))+
+      section('校验报告与完整性处置',`<h3>校验报告</h3>`+table(['时间','状态','检查项','摘要'],rRows,'暂无报告')+
       `<div class="toolbar" style="margin-top:10px"><select id="ge-int-act"><option value="mark_corrupt">标记损坏</option><option value="quarantine">隔离</option><option value="repair">修复</option><option value="restore_from_snapshot">从快照恢复</option></select><input id="ge-int-target" placeholder="目标配置备份 ID（可选）"><input id="ge-int-note" placeholder="备注"><button class="btn sm" onclick="geIntegrityAction()">记录完整性处置</button></div>`);
     $('#gap-body').innerHTML=html;
     geCfgTick();
@@ -518,7 +584,8 @@
     const rr=ret.retention||{};
     const html=section('实时监控与指标（A-90 / A-91）',`<div class="toolbar"><span id="ge-ws-state" class="sub">WebSocket 未连接</span><button class="btn sm" onclick="geStartWs()">连接实时监控</button><button class="btn sm" onclick="geStopWs()">断开</button><button class="btn sm" onclick="geExportMetrics('csv')">导出 CSV</button><button class="btn sm" onclick="geExportMetrics('json')">导出 JSON</button><button class="btn sm" onclick="geDownsample()">手动降采样（近 30 天）</button></div><div id="ge-ws-box" class="card" style="margin-top:8px">尚未连接</div><div class="toolbar"><label class="sub">原始样本保留天数</label><input id="ge-mr-raw" type="number" min="1" max="3650" value="${esc(rr.raw_days??7)}" style="max-width:120px"><label class="sub">聚合保留天数</label><input id="ge-mr-roll" type="number" min="7" max="3650" value="${esc(rr.rollup_days??90)}" style="max-width:120px"><button class="btn sm primary" onclick="geSaveMetricsRetention()">保存保留策略</button></div>`)+
       section('告警规则编辑与静音（A-92）',table(['名称','指标','比较','阈值','状态','静音','操作'],rRows,'暂无告警规则'))+
-      section('通知渠道、测试、限频与清理（A-93）',`<div class="toolbar"><button class="btn sm primary" onclick="geShowCreateChan()">新增通知渠道</button><button class="btn sm" onclick="geCleanupNotifs()">立即清理通知与投递日志</button><span class="sub">桌面与站内通知为固定内置渠道不可删除；同渠道同级别每小时最多 30 条，超出合并为摘要，critical 不限；测试同一渠道 1 分钟一次</span></div>`+table(['名称','类型','最低级别','最近测试','启用','操作'],cRows,'暂无通知渠道')+`<h3 style="margin-top:12px">最近投递日志（保留 30 天）</h3>`+table(['时间','级别','标题','状态 / 重试','错误'],lRows,'暂无投递日志'),'清理策略：已读超过 30 天或任意超过 180 天的站内通知，以及 30 天前投递日志；每日 04:10 自动执行，也可管理员手动触发')+
+      section('通知渠道、测试、限频与清理（A-93）',`<div class="toolbar"><button class="btn sm primary" onclick="geShowCreateChan()">新增通知渠道</button><button class="btn sm" onclick="geCleanupNotifs()">立即清理通知与投递日志</button><span class="sub">桌面与站内通知为固定内置渠道不可删除；同渠道同级别每小时最多 30 条，超出合并为摘要，critical 不限；测试同一渠道 1 分钟一次</span></div>`+table(['名称','类型','最低级别','最近测试','启用','操作'],cRows,'暂无通知渠道'),'清理策略：已读超过 30 天或任意超过 180 天的站内通知，以及 30 天前投递日志；每日 04:10 自动执行，也可管理员手动触发')+
+      section('通知投递日志',table(['时间','级别','标题','状态 / 重试','错误'],lRows,'暂无投递日志'),'保留 30 天；同一渠道首次失败 30 秒后自动重试 1 次')+
       section('维护窗口与紧急静音（A-93）',`<div class="toolbar"><input id="ge-mw-name" placeholder="窗口名称"><label class="sub">开始</label><input id="ge-mw-start" type="datetime-local"><label class="sub">结束</label><input id="ge-mw-end" type="datetime-local"><select id="ge-mw-scope"><option value="all">全部免打扰</option><option value="storage">仅存储</option><option value="backup">仅备份</option></select><input id="ge-mw-reason" placeholder="维护原因（可选）"><button class="btn sm primary" onclick="geCreateWindow()">新建窗口</button><button class="btn sm danger" onclick="geEmergencyMute()">紧急静音 60 分钟</button></div>`+table(['名称','范围','时间','状态','原因','操作'],wRows,'暂无维护窗口')+`<p class="sub">窗口生效期间静音常规告警（安全事件与 UPS 低电量穿透）；窗口结束自动发送静音期间汇总（最多 50 条）；取消窗口会立即恢复通知且不补发旧告警。</p>`, mw.active?'当前存在生效中的免打扰窗口':'当前无生效中的免打扰窗口');
     $('#gap-body').innerHTML=html;
     const now=new Date(), st=new Date(now.getTime()+5*60000), en=new Date(now.getTime()+65*60000); const loc=d=>new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);
@@ -646,8 +713,21 @@
   try{ if(Array.isArray(NAV) && !NAV.some(x=>x[0]==='gaps')){ NAV.push(['section','高级治理']); NAV.push(GAP_NAV); NAV_ICONS.gaps='i-sliders'; } }catch(_){}
   try{ if(Array.isArray(OS_APPS) && !OS_APPS.some(a=>a.id==='gaps')){ OS_APPS.push({id:'gaps',name:'能力与治理',icon:'i-sliders',group:'系统管理',caps:[],tile:['var(--tile-gaps-a)','var(--tile-gaps-b)'],w:1120,h:740,desktop:true,pinned:false,keywords:'扩展 治理 磁盘 协议 搜索 配置备份 基线 审计 SFTP 路由 防火墙 代理 容器 媒体 DLNA 虚拟机 监控 告警 风扇 任务 隐私 应急'}); } }catch(_){}
 
+  function pruneGapPage(page){
+    const body=$('#gap-body'); if(!body||!page.keep) return;
+    const want=page.keep;
+    [...body.children].forEach(node=>{
+      if(!node.classList.contains('card')){ node.remove(); return; }
+      const h3=node.querySelector('.toolbar h3')||node.querySelector('h3');
+      const title=(h3?.textContent||'').trim();
+      if(!want.includes(title)) node.remove();
+    });
+  }
   async function loadGapTab(){
     const body=$('#gap-body'); if(!body) return;
+    const page=GAP_PAGES.find(p=>p.id===GE.page)||GAP_PAGES[0];
+    GE.page=page.id; GE.tab=page.tab;
+    gapTabs();
     body.innerHTML='<div class="empty">加载中…</div>';
     try{
       switch(GE.tab){
@@ -665,11 +745,12 @@
         case 'tasks': await renderTasksTab(); break;
         case 'lifecycle': await renderLifecycleTab(); break;
       }
+      pruneGapPage(page);
     }catch(e){ body.innerHTML=`<div class="card"><div class="empty">加载失败：${esc(e.message)}</div></div>`; }
   }
   window.loadGapTab = loadGapTab;
   VIEWS.gaps = async () => {
-    setView(header('能力与治理','<button class="btn sm" onclick="gapRefresh()">刷新</button><button class="btn sm" onclick="openEmergencyPanel()">本地应急面板</button>')+'<div class="tabs" id="gap-tabs"></div><div id="gap-body"><div class="empty">加载中…</div></div>', gapRefresh);
+    setView(header(typeof APP_LABEL!=='undefined'&&APP_MODE&&APP_MODE!=='gaps'?APP_LABEL:'能力与治理','<button class="btn sm" onclick="gapRefresh()">刷新</button><button class="btn sm" onclick="openEmergencyPanel()">本地应急面板</button>')+'<div class="gap-layout"><aside class="gap-menu" id="gap-tabs" aria-label="治理功能菜单"></aside><div class="gap-main" id="gap-body"><div class="empty">加载中…</div></div></div>', gapRefresh);
     gapTabs(); await loadGapTab();
   };
 })();
