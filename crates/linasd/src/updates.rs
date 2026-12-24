@@ -286,8 +286,7 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
     if !Path::new(&target_dev).exists() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-SLOT", "目标槽位不存在", target_dev)); }
     let backup_dir = "/system-data/update-rollback";
     std::fs::create_dir_all(backup_dir).ok();
-    let _ = priv_exec(&state, "cp", &["/boot/efi/EFI/BOOT/BOOTX64.EFI".into(), format!("{backup_dir}/BOOTX64.EFI")], None, trace).await;
-    let _ = priv_exec(&state, "cp", &["/boot/efi/EFI/LINUX/linas-a.efi".into(), format!("{backup_dir}/linas-a.efi")], None, trace).await;
+    let _ = priv_exec(&state, "cp", &["/boot/efi/loader/loader.conf".into(), format!("{backup_dir}/loader.conf")], None, trace).await;
     let job_id = new_id(); let cancel_flag = Arc::new(AtomicBool::new(false)); let phase = Arc::new(Mutex::new("writing".to_string()));
     {
         let mut g = lock_m(&ACTIVE_INSTALL);
@@ -327,16 +326,15 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
     let restore_path = "/system-data/update-restore.json";
     let restore_doc = json!({"containers": stopped_containers, "vms": stopped_vms, "created_at": iso_now(), "version": version});
     let _ = tokio::fs::write(restore_path, serde_json::to_string_pretty(&restore_doc).unwrap_or_default()).await;
-    // Mount both ESPs and install the new UKI under both slot names.
+    // Keep BOOTX64.EFI (systemd-boot) and the active slot UKI untouched; only install into the inactive slot and switch default entry.
     let mount_a = if Path::new("/boot/efi/EFI/BOOT").is_dir() { true } else { priv_exec(&state, "mount", &["/dev/disk/by-partlabel/LINAS_ESP_A".into(), "/boot/efi".into()], None, trace).await.map(|o| o.ok).unwrap_or(false) };
     if !mount_a { return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-UPDATE-ESP", "无法挂载 ESP A", "更新未写入启动项")); }
-    for dest in ["/boot/efi/EFI/BOOT/BOOTX64.EFI".to_string(), format!("/boot/efi/EFI/LINUX/linas-{}.efi", target_slot.to_ascii_lowercase()), "/boot/efi/EFI/LINUX/linas-a.efi".to_string()] {
-        let out = priv_exec(&state, "cp", &[uki_path.clone(), dest], None, trace).await?;
-        if !out.ok { return Err(bad_cmd_error(trace, "写入 EFI 启动文件", &out)); }
-    }
-    let _ = priv_exec(&state, "sync", &[], None, trace).await;
+    let slot_uki = format!("/boot/efi/EFI/LINUX/linas-{}.efi", target_slot.to_ascii_lowercase());
+    let out = priv_exec(&state, "cp", &[uki_path.clone(), slot_uki.clone()], None, trace).await?;
+    if !out.ok { return Err(bad_cmd_error(trace, "写入目标槽位 EFI 启动文件", &out)); }
+    write_loader_default(&state, target_slot, trace).await?;
     let now = iso_now(); let id = new_id();
-    let pending = json!({"version": version, "from_version": current_version(), "target_slot": target_slot, "backup_dir": backup_dir, "created_at": now, "attempts": 0, "manifest": manifest, "stopped_containers": stopped_containers, "stopped_vms": stopped_vms});
+    let pending = json!({"version": version, "from_version": current_version(), "from_slot": active_slot, "target_slot": target_slot, "backup_dir": backup_dir, "created_at": now, "attempts": 0, "manifest": manifest, "stopped_containers": stopped_containers, "stopped_vms": stopped_vms});
     tokio::fs::write("/system-data/update-pending.json", serde_json::to_string_pretty(&pending).unwrap_or_default()).await.map_err(|_| internal(trace))?;
     sqlx::query("INSERT INTO update_history (id, version, from_version, target_slot, status, payload_sha256, message, created_at, updated_at) VALUES (?, ?, ?, ?, 'installed', ?, ?, ?, ?)")
         .bind(&id).bind(&version).bind(current_version()).bind(target_slot).bind(&actual_sha).bind("等待重启进入新槽位并进行健康确认").bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
@@ -407,6 +405,50 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i+2], 16).map_err(|_| ())).collect()
 }
 
+async fn health_check_failures(state: &AppState, trace: &str) -> Vec<String> {
+    let mut failures = Vec::new();
+    for unit in ["linasd", "nginx", "systemd-networkd"] {
+        match priv_exec(state, "systemctl", &["is-active".into(), unit.to_string()], None, trace).await {
+            Ok(out) if out.ok && out.stdout.trim() == "active" => {}
+            Ok(out) => failures.push(format!("{unit} 未处于 active（{}）", out.stdout.trim())),
+            Err(e) => failures.push(format!("{unit} 状态检查失败：{} {}", e.code, e.detail)),
+        }
+    }
+    match priv_exec(state, "zpool", &["list".into(), "-H".into(), "-o".into(), "name,health".into()], None, trace).await {
+        Ok(out) if out.ok => {
+            for line in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let mut parts = line.split_whitespace();
+                let pool = parts.next().unwrap_or("");
+                let health = parts.next().unwrap_or("");
+                if matches!(health, "UNAVAIL" | "FAULTED" | "REMOVED") {
+                    failures.push(format!("ZFS 池 {pool} 状态异常：{health}"));
+                }
+            }
+        }
+        Ok(out) if out.stderr.to_ascii_lowercase().contains("no pools available") => {}
+        Ok(out) => failures.push(format!("ZFS 池检查失败：{}", out.stderr.trim().chars().take(160).collect::<String>())),
+        Err(e) => failures.push(format!("ZFS 池检查失败：{} {}", e.code, e.detail)),
+    }
+    match priv_exec(state, "ip", &["-o".into(), "link".into(), "show".into(), "up".into()], None, trace).await {
+        Ok(out) if out.ok => {
+            let usable = out.stdout.lines().any(|line| {
+                let mut parts = line.split(':');
+                parts.next();
+                let iface = parts.next().map(str::trim).unwrap_or("");
+                iface != "lo" && !iface.is_empty()
+            });
+            if !usable { failures.push("网络接口未就绪（没有处于 UP 的非回环接口）".into()); }
+        }
+        Ok(out) => failures.push(format!("网络状态检查失败：{}", out.stderr.trim().chars().take(160).collect::<String>())),
+        Err(e) => failures.push(format!("网络状态检查失败：{} {}", e.code, e.detail)),
+    }
+    if let Err(error) = sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&state.pool).await {
+        tracing::error!(%error, "update health check database query failed");
+        failures.push("控制面数据库不可用".into());
+    }
+    failures
+}
+
 pub async fn confirm(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
     let pending_path = "/system-data/update-pending.json";
@@ -414,6 +456,10 @@ pub async fn confirm(State(state): State<AppState>, Extension(req): Extension<Re
     let pending: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
     let (slot, _) = slot_from_cmdline();
     if pending["target_slot"].as_str() != Some(slot) { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-WRONG-SLOT", "尚未进入新系统槽位", format!("当前槽位 {slot} 与目标槽位不一致"))); }
+    let failures = health_check_failures(&state, trace).await;
+    if !failures.is_empty() {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-UPDATE-UNHEALTHY", "新槽位健康检查未通过", failures.join("；")));
+    }
     let _ = std::fs::remove_file(pending_path);
     let now = iso_now();
     let _ = sqlx::query("UPDATE update_history SET status = 'success', message = '新槽位健康确认通过', updated_at = ? WHERE target_slot = ? AND status = 'installed'").bind(&now).bind(slot).execute(&state.pool).await;
@@ -421,14 +467,33 @@ pub async fn confirm(State(state): State<AppState>, Extension(req): Extension<Re
     Ok(Json(json!({"confirmed": true, "active_slot": slot})))
 }
 
+async fn write_loader_default(state: &AppState, slot: &str, trace: &str) -> ApiResult<()> {
+    let slot = match slot {
+        "A" | "a" => "a",
+        "B" | "b" => "b",
+        _ => return Err(ApiError::field(trace, "slot", "启动槽位必须为 A 或 B")),
+    };
+    let _ = priv_exec(state, "mkdir", &["-p".into(), "/boot/efi/loader".into()], None, trace).await;
+    let content = format!("default linas-{slot}.efi\ntimeout 3\nconsole-mode auto\n");
+    let staged = "/run/linas/loader.conf";
+    priv_write_file(state, staged, &content, 0o644, trace).await?;
+    let cp = priv_exec(state, "cp", &[staged.into(), "/boot/efi/loader/loader.conf".into()], None, trace).await?;
+    if !cp.ok { return Err(bad_cmd_error(trace, "切换 systemd-boot 默认槽位", &cp)); }
+    let _ = priv_exec(state, "sync", &[], None, trace).await;
+    Ok(())
+}
+
 pub async fn rollback(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
     if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅所有者可执行回滚")); }
-    let backup = "/system-data/update-rollback/BOOTX64.EFI";
-    if !Path::new(backup).is_file() { return Err(ApiError::conflict(trace, "没有可用的启动回滚备份")); }
-    let cp = priv_exec(&state, "cp", &[backup.into(), "/boot/efi/EFI/BOOT/BOOTX64.EFI".into()], None, trace).await?;
-    if !cp.ok { return Err(bad_cmd_error(trace, "恢复上一版 UKI", &cp)); }
-    let _ = priv_exec(&state, "cp", &["/system-data/update-rollback/linas-a.efi".into(), "/boot/efi/EFI/LINUX/linas-a.efi".into()], None, trace).await;
+    let pending: Value = std::fs::read_to_string("/system-data/update-pending.json").ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_else(|| json!({}));
+    let from_slot = pending["from_slot"].as_str().map(str::to_string).or_else(|| {
+        std::fs::read_to_string("/system-data/update-rollback/loader.conf").ok().and_then(|conf| {
+            conf.lines().find_map(|line| line.trim().strip_prefix("default linas-").and_then(|rest| rest.strip_suffix(".efi")).and_then(|s| match s { "a" => Some("A".into()), "b" => Some("B".into()), _ => None }))
+        })
+    }).ok_or_else(|| ApiError::conflict(trace, "没有可用的启动回滚备份"))?;
+    write_loader_default(&state, &from_slot, trace).await?;
+    let backup = "/system-data/update-rollback/loader.conf";
     let _ = std::fs::remove_file("/system-data/update-pending.json");
     let now = iso_now();
     let _ = sqlx::query("UPDATE update_history SET status = 'rolled_back', message = '已恢复上一版启动文件', updated_at = ? WHERE status IN ('installed', 'health_check')").bind(&now).execute(&state.pool).await;
@@ -455,9 +520,27 @@ pub async fn tick(state: &AppState) {
         }
         let health_started = pending["health_started_at"].as_str().map(str::to_string).unwrap_or_else(|| created.clone());
         let health_at = chrono::DateTime::parse_from_rfc3339(&health_started).ok().map(|d| d.with_timezone(&chrono::Utc)).or(created_at);
-        let expired = health_at.is_some_and(|t| chrono::Utc::now().signed_duration_since(t).num_seconds() > 600);
+        let now_utc = chrono::Utc::now();
+        let expired = health_at.is_some_and(|t| now_utc.signed_duration_since(t).num_seconds() > 600);
+        let grace_passed = health_at.is_some_and(|t| now_utc.signed_duration_since(t).num_seconds() >= 15);
+        let last_check = pending["health_last_check_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+        let check_due = grace_passed && last_check.is_none_or(|t| now_utc.signed_duration_since(t).num_seconds() >= 10);
         if expired {
             let _ = rollback_from_background(state).await;
+        } else if check_due {
+            let failures = health_check_failures(state, "update-health").await;
+            pending["health_last_check_at"] = json!(iso_now());
+            if failures.is_empty() {
+                pending["health_failures"] = json!(0);
+                pending["health_ok_at"] = json!(iso_now());
+            } else {
+                let count = pending["health_failures"].as_i64().unwrap_or(0) + 1;
+                pending["health_failures"] = json!(count);
+                pending["health_last_error"] = json!(failures.join("；"));
+                tracing::warn!(attempt = count, failures = %failures.join("；"), "新槽位健康检查失败");
+                if count >= 3 { let _ = rollback_from_background(state).await; return; }
+            }
+            let _ = tokio::fs::write(pending_path, pending.to_string()).await;
         }
     } else if slot != target {
         let attempts = pending["attempts"].as_i64().unwrap_or(0) + 1;
@@ -560,11 +643,9 @@ async fn auto_update_tick(state: &AppState) {
 }
 
 async fn rollback_from_background(state: &AppState) -> Result<(), ()> {
-    let backup = "/system-data/update-rollback/BOOTX64.EFI";
-    if !Path::new(backup).is_file() { return Err(()); }
-    let cp = priv_exec(state, "cp", &[backup.into(), "/boot/efi/EFI/BOOT/BOOTX64.EFI".into()], None, "update-tick").await.map_err(|_| ())?;
-    if !cp.ok { return Err(()); }
-    let _ = priv_exec(state, "cp", &["/system-data/update-rollback/linas-a.efi".into(), "/boot/efi/EFI/LINUX/linas-a.efi".into()], None, "update-tick").await;
+    let pending: Value = std::fs::read_to_string("/system-data/update-pending.json").ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_else(|| json!({}));
+    let from_slot = pending["from_slot"].as_str().map(str::to_string).ok_or(())?;
+    write_loader_default(state, &from_slot, "update-tick").await.map_err(|_| ())?;
     let _ = std::fs::remove_file("/system-data/update-pending.json");
     let now = iso_now();
     let _ = sqlx::query("UPDATE update_history SET status = 'rolled_back', message = '健康检查失败自动回滚', updated_at = ? WHERE status IN ('installed', 'health_check')").bind(&now).execute(&state.pool).await;

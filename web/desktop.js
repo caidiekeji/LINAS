@@ -1241,7 +1241,7 @@ function osSettingsAppearancePane() {
       <section class="os-set-card"><div class="os-set-card-head"><div><h3>桌面壁纸</h3><p>当前：${esc(wall.name)}</p></div></div>
         <div class="os-settings-wallpapers">${OS_WALLPAPERS.map(w => `<button class="os-settings-wall${OSK.settings.wallpaper === w.id ? ' active' : ''}" data-wallpaper="${w.id}" onclick="osSetWallpaper('${w.id}')"><span style="background-image:url('${w.url}')"></span><b>${esc(w.name)}</b>${OSK.settings.wallpaper === w.id ? `<i>${osIcon('i-check')}</i>` : ''}</button>`).join('')}</div>
       </section>
-      <section class="os-settings-preview" aria-label="桌面外观实时预览"><div class="os-preview-meta"><b>实时预览</b><span>${esc(wall.name)} · ${OS_ACCENTS[OSK.settings.accent]?.name || '青瓷'} · ${glass.find(g => g.id === OSK.settings.glass)?.name || '液态玻璃'}</span></div><div class="os-preview-stage" style="background-image:linear-gradient(160deg,rgba(7,28,42,.10),rgba(4,20,32,.32)),url('${wall.url}')"><div class="os-preview-bar"><i></i><i></i><i></i><span></span></div><div class="os-preview-window"><span class="pv-controls"><i></i><i></i><i></i></span><span class="pv-side"><i></i><i></i><i></i></span><span class="pv-body"><i></i><i></i><i></i></span></div><div class="os-preview-dock"><i></i><i></i><i></i><i></i></div></div></section>
+      <section class="os-settings-preview" aria-label="桌面外观实时预览"><div class="os-preview-meta"><b>实时预览</b><span>${esc(wall.name)} · ${OS_ACCENTS[OSK.settings.accent]?.name || '青瓷'} · ${glass.find(g => g.id === OSK.settings.glass)?.name || '液态玻璃'}</span></div><div class="os-preview-stage" style="background-image:var(--preview-overlay),url('${wall.url}')"><div class="os-preview-bar"><i></i><i></i><i></i><span></span></div><div class="os-preview-window"><span class="pv-controls"><i></i><i></i><i></i></span><span class="pv-side"><i></i><i></i><i></i></span><span class="pv-body"><i></i><i></i><i></i></span></div><div class="os-preview-dock"><i></i><i></i><i></i><i></i></div></div></section>
     </div>`;
 }
 function osSettingsDesktopPane() {
@@ -1555,7 +1555,7 @@ window.osLoadTaskCenter = async force => {
 async function osLock() {
   if (OSK.locked) return;
   closeMenus(); closePanels(); osCloseLauncher(); osCloseModal(); OSK.locked = true;
-  const l = $('#os-lock'); if (l) { const wall = OS_WALLPAPERS.find(w => w.id === OSK.settings.wallpaper) || OS_WALLPAPERS[0]; l.style.backgroundImage = `linear-gradient(180deg,rgba(7,26,38,.34),rgba(4,18,28,.68)),url('${wall.url}')`; l.classList.remove('hidden'); }
+  const l = $('#os-lock'); if (l) { const wall = OS_WALLPAPERS.find(w => w.id === OSK.settings.wallpaper) || OS_WALLPAPERS[0]; l.style.backgroundImage = `var(--lock-overlay),url('${wall.url}')`; l.classList.remove('hidden'); }
   OSK.windows.forEach(w => w.el?.querySelector('.os-window')?.blur());
   const inp = $('#os-lock-pass'); if (inp) { inp.value = ''; setTimeout(() => inp.focus(), 50); }
 }

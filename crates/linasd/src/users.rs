@@ -15,9 +15,9 @@ use crate::{
     AppState, audit,
     audit::AuditEntry,
     auth::{AuthContext, Role, effective_role, ensure_enrolled},
-    crypto::{generate_temp_password, hash_password, validate_display_name},
+    crypto::{generate_temp_password, hash_password, validate_display_name, validate_password, verify_password},
     error::{ApiError, ApiResult},
-    nas_common::{NasJson, ensure_os_user, sync_samba_password},
+    nas_common::{NasJson, ensure_os_user, row_str, sync_samba_password},
     request_id::RequestId,
 };
 
@@ -929,6 +929,14 @@ pub struct CreateUserReq {
     pub display_name: String,
     #[serde(default = "default_role")]
     pub role: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub quota_bytes: Option<i64>,
+    #[serde(default)]
+    pub pool_id: Option<String>,
+    #[serde(default)]
+    pub create_home: bool,
 }
 
 fn default_role() -> String { "user".into() }
@@ -961,21 +969,194 @@ pub async fn create_user(
     }
     let existing: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE username = ? COLLATE NOCASE").bind(uname).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace_id))?;
     if existing.is_some() { return Err(ApiError::conflict(trace_id, "用户名已存在")); }
+    let quota_bytes = body.quota_bytes.unwrap_or(0);
+    if quota_bytes < 0 { return Err(ApiError::field(trace_id, "quota_bytes", "配额不能为负数")); }
+    let provided_password = body.password.as_deref().filter(|v| !v.is_empty());
+    if let Some(password) = provided_password {
+        if let Err(reason) = validate_password(password, uname, body.display_name.trim(), "") {
+            return Err(ApiError::field(trace_id, "password", &reason));
+        }
+    }
     let max_uid: Option<i64> = sqlx::query_scalar("SELECT MAX(uid) FROM users").fetch_one(&state.pool).await.unwrap_or(None);
     let uid = max_uid.unwrap_or(10000).max(10000) + 1;
     if uid > 60000 { return Err(ApiError::conflict(trace_id, "本地 UID 已用尽")); }
     let gid = 65534i64;
-    let temp_password = generate_temp_password();
+    let temp_password = provided_password.map(str::to_string).unwrap_or_else(generate_temp_password);
     let password_hash = hash_password(&temp_password).map_err(|e| { tracing::error!(error = %e, "hash temp password failed"); ApiError::internal(trace_id) })?;
-    let id = new_id(); let now_dt = now(); let now_iso = iso(now_dt); let expires = iso(now_dt + Duration::hours(24));
+    let id = new_id(); let now_dt = now(); let now_iso = iso(now_dt); let expires = if provided_password.is_some() { None } else { Some(iso(now_dt + Duration::hours(24))) };
+    let pool_row = if !body.create_home { None } else if let Some(pool_id) = body.pool_id.as_deref().filter(|v| !v.is_empty()) {
+        let row = sqlx::query("SELECT id, name FROM storage_pools WHERE id = ? AND status = 'online'").bind(pool_id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace_id))?;
+        Some(row.ok_or_else(|| ApiError::field(trace_id, "pool_id", "指定的存储池不存在或不在线"))?)
+    } else {
+        sqlx::query("SELECT id, name FROM storage_pools WHERE status = 'online' ORDER BY created_at ASC LIMIT 1").fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace_id))?
+    };
+    let selected_pool_name = pool_row.as_ref().map(|p| row_str(p, "name"));
+    let mut home: Option<(String, String, String, String)> = None;
+    if let Some(pool) = pool_row {
+        let pool_id = row_str(&pool, "id"); let pool_name = row_str(&pool, "name");
+        let ds_name = format!("home-{uname}");
+        let zfs_name = format!("{pool_name}/{ds_name}");
+        let mount_path = format!("/mnt/{pool_name}/{ds_name}");
+        let ds_id = new_id();
+        let mut args: Vec<String> = vec!["create".into(), "-p".into(), "-o".into(), format!("mountpoint={mount_path}"), "-o".into(), "compression=lz4".into(), "-o".into(), "recordsize=128K".into(), "-o".into(), "sync=standard".into(), "-o".into(), "atime=off".into()];
+        if quota_bytes > 0 { args.extend(["-o".into(), format!("quota={quota_bytes}")]); }
+        args.push(zfs_name.clone());
+        let out = crate::nas_common::priv_exec(&state, "zfs", &args, None, trace_id).await?;
+        if !out.ok { return Err(crate::nas_common::bad_cmd_error(trace_id, "创建用户主目录数据集", &out)); }
+        home = Some((ds_id, pool_id, ds_name, mount_path));
+    }
+    let bucket = home.as_ref().map(|h| h.0.clone());
+    let home_ds_id = home.as_ref().map(|h| h.0.as_str());
     let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal(trace_id))?;
-    let inserted = sqlx::query("INSERT INTO users (id, username, display_name, role, auth_source, status, uid, gid, mfa_required, mfa_methods, password_hash, password_changed_at, must_change_password, temp_password_expires_at, version, created_at, updated_at) VALUES (?, ?, ?, ?, 'local', 'active', ?, ?, ?, '[]', ?, ?, 1, ?, 1, ?, ?)")
-        .bind(&id).bind(uname).bind(body.display_name.trim()).bind(role.as_str()).bind(uid).bind(gid).bind(if role.rank() >= Role::Admin.rank() { 1 } else { 0 }).bind(&password_hash).bind(&now_iso).bind(&expires).bind(&now_iso).bind(&now_iso)
+    let must_change = if provided_password.is_some() { 0 } else { 1 };
+    let inserted = sqlx::query("INSERT INTO users (id, username, display_name, role, auth_source, status, uid, gid, mfa_required, mfa_methods, password_hash, password_changed_at, must_change_password, temp_password_expires_at, quota_bytes, home_dataset_id, version, created_at, updated_at) VALUES (?, ?, ?, ?, 'local', 'active', ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, 1, ?, ?)")
+        .bind(&id).bind(uname).bind(body.display_name.trim()).bind(role.as_str()).bind(uid).bind(gid).bind(if role.rank() >= Role::Admin.rank() { 1 } else { 0 }).bind(&password_hash).bind(&now_iso).bind(must_change).bind(expires.as_deref()).bind(quota_bytes).bind(home_ds_id).bind(&now_iso).bind(&now_iso)
         .execute(&mut *tx).await;
-    if let Err(e) = inserted { let _ = tx.rollback().await; tracing::error!(error = %e, "insert user failed"); return Err(ApiError::conflict(trace_id, "创建用户失败，用户名或 UID 冲突")); }
+    if let Err(e) = inserted { let _ = tx.rollback().await; if let Some(h) = &home { let _ = crate::nas_common::priv_exec(&state, "zfs", &["destroy".into(), "-r".into(), format!("{}/{}", selected_pool_name.as_deref().unwrap_or(""), h.2)], None, trace_id).await; } tracing::error!(error = %e, "insert user failed"); return Err(ApiError::conflict(trace_id, "创建用户失败，用户名或 UID 冲突")); }
+    if let Some(h) = &home {
+        let ds_insert = sqlx::query("INSERT INTO storage_datasets (id, pool_id, name, mount_path, quota_bytes, compression, recordsize, sync_mode, atime, readonly, comment, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'lz4', '128K', 'standard', 0, 0, ?, ?, ?)")
+            .bind(&h.0).bind(&h.1).bind(&h.2).bind(&h.3).bind(if quota_bytes > 0 { Some(quota_bytes) } else { None }).bind(format!("用户 {uname} 主目录")).bind(&now_iso).bind(&now_iso)
+            .execute(&mut *tx).await;
+        if let Err(e) = ds_insert { let _ = tx.rollback().await; { let _ = crate::nas_common::priv_exec(&state, "zfs", &["destroy".into(), "-r".into(), format!("{}/{}", selected_pool_name.as_deref().unwrap_or(""), h.2)], None, trace_id).await; } tracing::error!(error = %e, "insert user home dataset failed"); return Err(ApiError::internal(trace_id)); }
+    }
     let _ = sqlx::query("INSERT OR IGNORE INTO group_members (group_id, user_id, created_at) SELECT id, ?, ? FROM groups WHERE name = ?").bind(&id).bind(&now_iso).bind(role.as_str()).execute(&mut *tx).await;
     tx.commit().await.map_err(|_| ApiError::internal(trace_id))?;
+    if let Some(h) = &home {
+        let chown = crate::nas_common::priv_exec(&state, "chown", &["-R".into(), format!("{uid}:{gid}"), h.3.clone()], None, trace_id).await;
+        if !chown.as_ref().map(|o| o.ok).unwrap_or(false) { tracing::warn!(path = %h.3, "用户主目录 chown 失败，需人工检查"); }
+    }
     let os_ok = ensure_os_user(&state, uname, uid, body.display_name.trim(), Some(&temp_password), trace_id).await;
-    audit_action(&state, &headers, &ctx, "user.create", "user", Some(&id), json!({"username": uname, "role": role.as_str(), "os_account_synced": os_ok})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id": id, "username": uname, "display_name": body.display_name.trim(), "role": role.as_str(), "uid": uid, "temporary_password": temp_password, "temp_password_expires_at": expires, "must_change_password": true, "os_account_synced": os_ok}))))
+    audit_action(&state, &headers, &ctx, "user.create", "user", Some(&id), json!({"username": uname, "role": role.as_str(), "quota_bytes": quota_bytes, "home_dataset_id": bucket, "os_account_synced": os_ok})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "username": uname, "display_name": body.display_name.trim(), "role": role.as_str(), "uid": uid, "quota_bytes": quota_bytes, "home_dataset_id": bucket, "home_mount_path": home.as_ref().map(|h| h.3.clone()), "temporary_password": temp_password, "temp_password_expires_at": expires, "must_change_password": expires.is_some(), "os_account_synced": os_ok}))))
+}
+
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteUserReq {
+    pub confirm_username: String,
+    pub admin_password: String,
+    #[serde(default)]
+    pub keep_home: bool,
+}
+
+pub async fn delete_user(
+    State(state): State<AppState>,
+    Extension(req_id): Extension<RequestId>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ctx: AuthContext,
+    NasJson(body): NasJson<DeleteUserReq>,
+) -> ApiResult<Json<Value>> {
+    let trace_id = &req_id.0;
+    require_write(&ctx, trace_id)?;
+    if ctx.user.id == id {
+        return Err(ApiError::forbidden(trace_id, "LINAS-AUTHZ-001", "不能删除当前登录账户"));
+    }
+    let hash = ctx.user.password_hash.as_deref().unwrap_or("");
+    if hash.is_empty() || !verify_password(&body.admin_password, hash) {
+        return Err(ApiError::forbidden(trace_id, "LINAS-AUTH-001", "管理员口令不正确"));
+    }
+    let _guard = state.audit_lock.lock().await;
+    let target_row = sqlx::query(
+        "SELECT id, username, display_name, role, auth_source, status, version, home_dataset_id, uid FROM users WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| { tracing::error!(error = %e, "load delete target user failed"); ApiError::internal(trace_id) })?
+    .ok_or_else(|| ApiError::not_found(trace_id))?;
+    let target = TargetUser {
+        id: row_str(&target_row, "id"),
+        username: row_str(&target_row, "username"),
+        display_name: row_str(&target_row, "display_name"),
+        role: Role::parse(&row_str(&target_row, "role")),
+        auth_source: row_str(&target_row, "auth_source"),
+        status: row_str(&target_row, "status"),
+        version: target_row.try_get::<i64, _>("version").unwrap_or_default(),
+    };
+    if target.role == Role::Owner {
+        return Err(ApiError::forbidden(trace_id, "LINAS-OWNER-REQUIRED", "Owner 不可删除"));
+    }
+    let _ = can_manage_target(&state, &ctx, &target, false, trace_id).await?;
+    if body.confirm_username.trim() != target.username {
+        return Err(ApiError::field(trace_id, "confirm_username", "确认用户名与目标账户不一致"));
+    }
+    let home_dataset_id: Option<String> = target_row.try_get("home_dataset_id").unwrap_or(None);
+    let mut retained_share: Option<String> = None;
+    let mut home_dataset_deleted: Option<String> = None;
+    if let Some(dataset_id) = home_dataset_id.as_deref() {
+        let ds = sqlx::query("SELECT pool_id, name, mount_path FROM storage_datasets WHERE id = ?")
+            .bind(dataset_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| { tracing::error!(error = %e, "load user home dataset failed"); ApiError::internal(trace_id) })?;
+        if let Some(ds) = ds {
+            let pool = row_str(&ds, "pool_id");
+            let ds_name = row_str(&ds, "name");
+            if body.keep_home {
+                let day = Utc::now().format("%Y%m%d").to_string();
+                let share_name = format!("retained-{}-{day}", target.username);
+                let now_iso = iso(now());
+                let share_id = crate::nas_common::new_id();
+                let inserted = sqlx::query("INSERT OR IGNORE INTO shares (id, name, protocol, dataset_id, subpath, comment, read_only, guest_ok, worm, enabled, created_at, updated_at) VALUES (?, ?, 'smb', ?, '', ?, 0, 0, 0, 1, ?, ?)")
+                    .bind(&share_id).bind(&share_name).bind(dataset_id).bind(format!("保留自用户 {}", target.username)).bind(&now_iso).bind(&now_iso)
+                    .execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "create retained share failed"); ApiError::internal(trace_id) })?;
+                if inserted.rows_affected() > 0 {
+                    if let Some(owner_group_id) = sqlx::query_scalar::<_, String>("SELECT id FROM groups WHERE name = 'owner'").fetch_optional(&state.pool).await.ok().flatten() {
+                        let acl_id = crate::nas_common::new_id();
+                        let _ = sqlx::query("INSERT OR IGNORE INTO share_acls (id, share_id, subject_type, subject_id, permission, created_at, updated_at) VALUES (?, ?, 'group', ?, 'rw', ?, ?)")
+                            .bind(&acl_id).bind(&share_id).bind(&owner_group_id).bind(&now_iso).bind(&now_iso).execute(&state.pool).await;
+                    }
+                    retained_share = Some(share_name);
+                }
+            } else {
+                let zfs_name = format!("{pool}/{ds_name}");
+                let out = crate::nas_common::priv_exec(&state, "zfs", &["destroy".into(), "-r".into(), zfs_name.clone()], None, trace_id).await?;
+                if !out.ok {
+                    return Err(crate::nas_common::bad_cmd_error(trace_id, "删除用户主目录数据集", &out));
+                }
+                home_dataset_deleted = Some(zfs_name);
+            }
+        }
+    }
+    let current = iso(now());
+    let mut tx = state.pool.begin().await.map_err(|e| { tracing::error!(error = %e, "begin delete user failed"); ApiError::internal(trace_id) })?;
+    for sql in [
+        "DELETE FROM sessions WHERE user_id = ?",
+        "DELETE FROM api_tokens WHERE user_id = ?",
+        "DELETE FROM group_members WHERE user_id = ?",
+        "DELETE FROM role_bindings WHERE subject_type = 'user' AND subject_id = ?",
+        "DELETE FROM share_acls WHERE subject_type = 'user' AND subject_id = ?",
+        "DELETE FROM passkeys WHERE user_id = ?",
+        "DELETE FROM recovery_codes WHERE user_id = ?",
+    ] {
+        if let Err(e) = sqlx::query(sql).bind(&id).execute(&mut *tx).await {
+            if matches!(sql, s if s.contains("passkeys") || s.contains("recovery_codes")) {
+                continue;
+            }
+            let _ = tx.rollback().await;
+            tracing::error!(error = %e, sql, "delete user related rows failed");
+            return Err(ApiError::internal(trace_id));
+        }
+    }
+    if let Some(dataset_id) = home_dataset_id.as_deref() {
+        if !body.keep_home {
+            let _ = sqlx::query("DELETE FROM storage_snapshots WHERE dataset_id = ?").bind(dataset_id).execute(&mut *tx).await;
+            let _ = sqlx::query("DELETE FROM storage_datasets WHERE id = ?").bind(dataset_id).execute(&mut *tx).await;
+        }
+    }
+    let deleted = sqlx::query("DELETE FROM users WHERE id = ?").bind(&id).execute(&mut *tx).await.map_err(|e| { tracing::error!(error = %e, "delete user row failed"); ApiError::internal(trace_id) })?;
+    if deleted.rows_affected() == 0 { let _ = tx.rollback().await; return Err(ApiError::not_found(trace_id)); }
+    audit::append_tx(&mut tx, AuditEntry {
+        actor_type: "user", actor_id: Some(&ctx.user.id), source_ip: Some(&client_ip(&headers, &state)), user_agent: Some(&user_agent(&headers)),
+        action: "user.delete", resource_type: "user", resource_id: Some(&id), outcome: "success", reason: None,
+        metadata: json!({"username": target.username, "keep_home": body.keep_home, "retained_share": retained_share, "home_dataset_deleted": home_dataset_deleted}),
+    }).await.map_err(|e| { tracing::error!(error = %e, "write delete user audit failed"); ApiError::internal(trace_id) })?;
+    tx.commit().await.map_err(|e| { tracing::error!(error = %e, "commit delete user failed"); ApiError::internal(trace_id) })?;
+    let _ = crate::nas_common::priv_exec(&state, "smbpasswd", &["-x".into(), target.username.clone()], None, trace_id).await;
+    let userdel = crate::nas_common::priv_exec(&state, "userdel", &[target.username.clone()], None, trace_id).await;
+    let os_removed = userdel.as_ref().map(|o| o.ok || o.stderr.to_ascii_lowercase().contains("does not exist")).unwrap_or(false);
+    if !os_removed { tracing::warn!(username = %target.username, "删除系统账户失败或账户不存在，需人工确认"); }
+    Ok(Json(json!({"deleted": true, "user_id": id, "username": target.username, "retained_share": retained_share, "home_dataset_deleted": home_dataset_deleted, "os_account_removed": os_removed})))
 }

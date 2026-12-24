@@ -2909,7 +2909,7 @@ pub async fn init_app(
         .route("/api/v1/users", get(crate::users::list_users).post(crate::users::create_user))
         .route(
             "/api/v1/users/{id}",
-            get(crate::users::get_user).patch(crate::users::update_user),
+            get(crate::users::get_user).patch(crate::users::update_user).delete(crate::users::delete_user),
         )
         .route(
             "/api/v1/users/{id}/role",
