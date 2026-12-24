@@ -232,9 +232,9 @@ def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str
     validation[1] = 0xEF  # EFI platform
     ident = b"LINAS NAS INSTALLER"
     validation[4:4 + len(ident)] = ident
+    validation[28:30] = b"\x55\xaa"  # El Torito 规范强制要求的 55AA 签名（字节 28-29）
     checksum = (-sum(struct.unpack("<16H", validation))) & 0xFFFF
     struct.pack_into("<H", validation, 30, checksum)
-    validation[30:32] = struct.pack("<H", checksum)
     # Recompute over the complete validation entry including the checksum so sum == 0 mod 65536.
     words = struct.unpack("<16H", validation)
     assert sum(words) & 0xFFFF == 0
@@ -245,7 +245,8 @@ def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str
     entry[2:4] = b"\x00\x00"
     entry[4] = 0
     entry[5] = 0
-    sector_count = max(1, (boot_size + 511) // 512)
+    # 无仿真 EFI 启动项在 EDK2 中按 2048 字节块换算分区大小
+    sector_count = max(1, (boot_size + 2047) // 2048)
     assert sector_count <= 0xFFFF, f"El Torito image too large ({sector_count} sectors > 65535)"
     struct.pack_into("<H", entry, 6, sector_count)
     struct.pack_into("<I", entry, 8, boot_lba)

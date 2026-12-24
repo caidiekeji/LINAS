@@ -1545,7 +1545,8 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
         efiboot_fat.unlink()
     run(["truncate", "-s", "24M", efiboot_fat])
     mkfs_fat = shutil.which("mkfs.fat") or str(PKG / "sbin/mkfs.vfat")
-    run([mkfs_fat, "-F", "16", "-n", "EFIBOOT", str(efiboot_fat)])
+    # UEFI El Torito 无仿真模式以光驱 2048 字节块读取，FAT 逻辑扇区必须为 2048
+    run([mkfs_fat, "-F", "16", "-S", "2048", "-s", "1", "-n", "EFIBOOT", str(efiboot_fat)])
     run([PKG / "usr/bin/mcopy", "-i", efiboot_fat, "-s", "-p", "-m",
          efiboot_tree / "EFI", "::/"], env={"MTOOLS_SKIP_CHECK": "1"})
     run([PKG / "sbin/fsck.fat", "-n", efiboot_fat])
