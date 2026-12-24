@@ -798,3 +798,31 @@ pub async fn disconnect_protocol_session(State(state): State<AppState>, Extensio
     audit_action(&state, &headers, &ctx, "shares.session.disconnect", "protocol_session", Some(&session_id), json!({"client": ip, "port": port})).await;
     Ok(Json(json!({"disconnected": true, "session_id": session_id, "client": ip})))
 }
+
+#[cfg(test)]
+mod restore_protection_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn restore_lock_matches_share_dataset() {
+        let locked: HashSet<String> = ["ds-1".to_string()].into_iter().collect();
+        assert!(share_restore_locked(&locked, &json!({"dataset_id":"ds-1"})));
+        assert!(!share_restore_locked(&locked, &json!({"dataset_id":"ds-2"})));
+        assert!(!share_restore_locked(&locked, &json!({})));
+    }
+
+    #[test]
+    fn read_only_acls_never_keep_write_permission() {
+        let acls = vec![
+            ("user".to_string(), "u1".to_string(), "rw".to_string()),
+            ("group".to_string(), "g1".to_string(), "ro".to_string()),
+            ("host".to_string(), "10.0.0.0/24".to_string(), "rw".to_string()),
+        ];
+        let ro = read_only_acls(&acls);
+        assert_eq!(ro.len(), 3);
+        assert!(ro.iter().all(|(_, _, p)| p == "ro"));
+        assert_eq!(ro[0].1, "u1");
+        assert_eq!(ro[2].0, "host");
+    }
+}

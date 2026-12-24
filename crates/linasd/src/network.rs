@@ -953,12 +953,14 @@ pub async fn webdav_auth(State(state): State<AppState>, Extension(req): Extensio
     let path = uri.split('?').next().unwrap_or("").trim_start_matches("/webdav/");
     let share_name = path.split('/').next().unwrap_or("");
     if share_name.is_empty() { return unauthorized(); }
-    let share = match sqlx::query("SELECT s.id, s.dataset_id, s.read_only FROM shares s JOIN storage_datasets d ON d.id = s.dataset_id WHERE s.protocol = 'webdav' AND s.enabled = 1 AND s.name = ? LIMIT 1")
+    let share = match sqlx::query("SELECT s.id, s.dataset_id, s.read_only, s.worm FROM shares s JOIN storage_datasets d ON d.id = s.dataset_id WHERE s.protocol = 'webdav' AND s.enabled = 1 AND s.name = ? LIMIT 1")
         .bind(share_name).fetch_optional(&state.pool).await {
         Ok(Some(row)) => row, Ok(None) => return unauthorized(), Err(_) => return ApiError::internal(trace).into_response(),
     };
     let share_id = share.try_get::<String, _>("id").unwrap_or_default();
-    let read_only = share.try_get::<i64, _>("read_only").unwrap_or(0) != 0;
+    let webdav_cfg: Value = sqlx::query_scalar::<_, String>("SELECT value_json FROM protocol_settings WHERE key = 'webdav'").fetch_optional(&state.pool).await.ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_else(|| json!({}));
+    let global_read_only = webdav_cfg["read_only"].as_bool().unwrap_or(false);
+    let read_only = share.try_get::<i64, _>("read_only").unwrap_or(0) != 0 || share.try_get::<i64, _>("worm").unwrap_or(0) != 0 || global_read_only;
     let method = headers.get("x-original-method").and_then(|v| v.to_str().ok()).unwrap_or("GET").to_ascii_uppercase();
     let is_write = matches!(method.as_str(), "PUT" | "POST" | "DELETE" | "MKCOL" | "MOVE" | "COPY" | "PROPPATCH" | "LOCK" | "UNLOCK" | "PATCH");
     let acls = match sqlx::query("SELECT subject_type, subject_id, permission FROM share_acls WHERE share_id = ?").bind(&share_id).fetch_all(&state.pool).await {

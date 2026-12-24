@@ -1136,6 +1136,14 @@ pub async fn health() -> Json<Value> {
     }))
 }
 
+pub async fn onboarding_permanently_done(State(state): State<AppState>, Extension(req): Extension<RequestId>) -> ApiResult<Json<Value>> {
+    let owner_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'owner'").fetch_one(&state.pool).await.unwrap_or(0);
+    if owner_exists > 0 {
+        return Err(ApiError::new(&req.0, StatusCode::GONE, "LINAS-ONBOARDING-DONE", "首次初始化已完成", "首启接口在完成后永久不可用，仅恢复出厂设置后可重新进入"));
+    }
+    Err(ApiError::new(&req.0, StatusCode::CONFLICT, "LINAS-ONBOARDING-PENDING", "首次初始化尚未完成", "请先完成 Owner 创建后再提交首启完成"))
+}
+
 pub async fn setup_status(
     State(state): State<AppState>,
     Extension(req_id): Extension<RequestId>,
@@ -1182,7 +1190,7 @@ pub async fn setup_owner(
     let Json(body) = payload.map_err(|_| extraction_failure(trace_id))?;
     let existing_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.pool).await.unwrap_or(0);
     if existing_users > 0 {
-        return Err(ApiError::new(trace_id, StatusCode::GONE, "LINAS-ONBOARDING-DONE", "设备已完成首次初始化", "已存在用户，不能重复执行首次初始化"));
+        return Err(ApiError::conflict(trace_id, "设备已完成首次初始化，不能重复创建 Owner"));
     }
 
     let mut field_errors = Vec::new();
@@ -1228,7 +1236,7 @@ pub async fn setup_owner(
             ApiError::internal(trace_id)
         })?;
     if user_count > 0 {
-        return Err(ApiError::new(trace_id, StatusCode::GONE, "LINAS-ONBOARDING-DONE", "设备已完成首次初始化", "已存在用户，不能重复创建 Owner"));
+        return Err(ApiError::conflict(trace_id, "设备已完成首次初始化，不能重复创建 Owner"));
     }
     let result = sqlx::query(
         "INSERT INTO users \
@@ -2792,6 +2800,7 @@ pub async fn init_app(
         .route("/api/v1/health", get(health))
         .route("/api/v1/setup/status", get(setup_status))
         .route("/api/v1/setup/owner", post(setup_owner))
+        .route("/api/v1/onboarding/{*path}", post(onboarding_permanently_done))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/mfa/verify", post(mfa_verify))
         .route("/api/v1/auth/mfa/recovery", post(mfa_recovery))
