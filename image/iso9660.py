@@ -44,8 +44,9 @@ def _check_iso_name(part: str, is_dir: bool) -> str:
     return f"{stem}.{ext};1" if ext else f"{stem};1"
 
 
-def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str = "LINAS_INSTALLER") -> None:
-    """Build a bootable UEFI ISO. `files` keys are absolute ISO paths; EFI/BOOT/BOOTX64.EFI is the El Torito image."""
+def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str = "LINAS_INSTALLER",
+              boot_image: Union[Path, bytes, None] = None) -> None:
+    """Build a bootable UEFI ISO. boot_image must be a FAT ESP image; defaults to legacy files[/EFI/BOOT/BOOTX64.EFI]."""
     dirs: Dict[str, dict] = {"": {"children": {}, "files": {}}}
     for iso_path, source in files.items():
         parts = [p for p in iso_path.strip("/").split("/") if p]
@@ -172,17 +173,15 @@ def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str
         cursor += dir_sizes[p] // SECTOR
 
     file_lbas: Dict[tuple[str, str], int] = {}
-    boot_lba = None
     for p in paths:
         for name, meta in sorted(dirs[p]["files"].items()):
             file_lbas[(p, name)] = cursor
-            if p == "EFI/BOOT" and name == "BOOTX64.EFI;1":
-                boot_lba = cursor
             cursor += max(1, (meta["size"] + SECTOR - 1) // SECTOR)
     catalog_lba = cursor
-    cursor += 1
-    total_sectors = cursor
-    assert boot_lba is not None
+    boot_src = boot_image if boot_image is not None else files["/EFI/BOOT/BOOTX64.EFI"]
+    boot_lba = catalog_lba + 1
+    boot_size = len(boot_src) if isinstance(boot_src, (bytes, bytearray)) else Path(boot_src).stat().st_size
+    total_sectors = boot_lba + max(1, (boot_size + SECTOR - 1) // SECTOR)
 
     pvd = bytearray(SECTOR)
     pvd[0] = 1
@@ -227,8 +226,6 @@ def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str
     terminator[1:6] = b"CD001"
     terminator[6] = 1
 
-    boot_bytes = files["/EFI/BOOT/BOOTX64.EFI"]
-    boot_size = len(boot_bytes) if isinstance(boot_bytes, (bytes, bytearray)) else Path(boot_bytes).stat().st_size
     catalog = bytearray(SECTOR)
     validation = bytearray(32)
     validation[0] = 1
@@ -248,7 +245,8 @@ def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str
     entry[2:4] = b"\x00\x00"
     entry[4] = 0
     entry[5] = 0
-    sector_count = min(0xFFFF, max(1, (boot_size + 511) // 512))
+    sector_count = max(1, (boot_size + 511) // 512)
+    assert sector_count <= 0xFFFF, f"El Torito image too large ({sector_count} sectors > 65535)"
     struct.pack_into("<H", entry, 6, sector_count)
     struct.pack_into("<I", entry, 8, boot_lba)
     catalog[32:64] = entry
@@ -300,4 +298,17 @@ def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str
                     out.write(b"\x00" * pad)
         out.seek(catalog_lba * SECTOR)
         out.write(catalog)
+        out.seek(boot_lba * SECTOR)
+        if isinstance(boot_src, (bytes, bytearray)):
+            out.write(boot_src)
+        else:
+            with open(boot_src, "rb") as fd:
+                while True:
+                    chunk = fd.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+        pad = (-out.tell()) % SECTOR
+        if pad:
+            out.write(b"\x00" * pad)
         out.flush()

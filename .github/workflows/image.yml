@@ -91,6 +91,16 @@ jobs:
               f.seek(17 * 2048)
               boot = f.read(2048)
               assert boot[0] == 0 and b"EL TORITO SPECIFICATION" in boot[1:64], "missing El Torito boot record"
+              import struct
+              f.seek(17 * 2048 + 71)
+              cat_lba = struct.unpack("<I", f.read(4))[0]
+              f.seek(cat_lba * 2048 + 32)
+              entry = f.read(32)
+              assert entry[0] == 0x88 and entry[1] == 0xEF
+              img_lba = struct.unpack("<I", entry[8:12])[0]
+              f.seek(img_lba * 2048)
+              bpb = f.read(512)
+              assert bpb[510:512] == b"\x55\xaa" and b"FAT" in bpb[54:90], "El Torito boot image is not a FAT ESP image"
           print(f"ISO verified: {size} bytes")
           PY
 

@@ -1534,6 +1534,22 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
                    "end": p["end"], "unique": p["unique"], "type": p["type"]} for p in layout.parts],
         "fs_uuids": fs_uuids, "min_bytes": 7 * GIB + 256 * MIB,
     }
+    # UEFI El Torito 引导映像必须是 FAT 文件系统映像（不能直接用裸 PE UKI，否则 OVMF 报 Not Found）。
+    efiboot_fat = BUILD / "installer-efiboot.fat"
+    efiboot_tree = BUILD / "installer-efiboot-tree"
+    if efiboot_tree.exists():
+        shutil.rmtree(efiboot_tree)
+    (efiboot_tree / "EFI" / "BOOT").mkdir(parents=True)
+    shutil.copyfile(installer_uki, efiboot_tree / "EFI" / "BOOT" / "BOOTX64.EFI")
+    if efiboot_fat.exists():
+        efiboot_fat.unlink()
+    run(["truncate", "-s", "24M", efiboot_fat])
+    mkfs_fat = shutil.which("mkfs.fat") or str(PKG / "sbin/mkfs.vfat")
+    run([mkfs_fat, "-F", "16", "-n", "EFIBOOT", str(efiboot_fat)])
+    run([PKG / "usr/bin/mcopy", "-i", efiboot_fat, "-s", "-p", "-m",
+         efiboot_tree / "EFI", "::/"], env={"MTOOLS_SKIP_CHECK": "1"})
+    run([PKG / "sbin/fsck.fat", "-n", efiboot_fat])
+
     iso = OUT / "linas-0.1.0-amd64-installer.iso"
     if iso.exists():
         iso.unlink()
@@ -1542,7 +1558,7 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
         "/INSTALL/LIVE.IMG": live,
         "/INSTALL/ESP.FAT": esp_a,
         "/INSTALL/LAYOUT.DAT": json.dumps(layout_doc, indent=2).encode(),
-    })
+    }, boot_image=efiboot_fat)
     sha = sha256_file(iso)
     (OUT / "linas-0.1.0-amd64-installer.iso.sha256").write_text(f"{sha}  {iso.name}\n")
     print("INSTALLER ISO:", iso, iso.stat().st_size, "bytes")
