@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
 
 use axum::{
     Extension, Json,
@@ -112,8 +112,8 @@ pub async fn list_external(State(state): State<AppState>, Extension(req): Extens
         let mountpoint = v["mountpoint"].as_str().map(str::to_string);
         json!({"device": path, "name": v["name"], "type": v["type"], "fs_type": fstype, "label": label, "uuid": v["uuid"], "size_bytes": v["size"].as_u64().or_else(|| v["size"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0), "mountpoint": mountpoint, "removable": v["rm"].as_bool().unwrap_or(false) || v["rm"].as_str() == Some("1"), "supported": matches!(fstype.as_str(), "ext4" | "ext3" | "xfs" | "exfat" | "vfat" | "ntfs" | "ntfs3" | "")})
     }).collect();
-    let saved = sqlx::query("SELECT id, device, label, fs_type, mount_path, readonly, mounted, created_at FROM external_mounts ORDER BY created_at DESC").fetch_all(&state.pool).await.unwrap_or_default();
-    let mounts: Vec<Value> = saved.into_iter().map(|r| json!({"id": row_str(&r,"id"), "device": row_str(&r,"device"), "label": row_str(&r,"label"), "fs_type": row_str(&r,"fs_type"), "mount_path": row_str(&r,"mount_path"), "readonly": r.try_get::<i64,_>("readonly").unwrap_or(0) != 0, "mounted": r.try_get::<i64,_>("mounted").unwrap_or(0) != 0, "created_at": row_str(&r,"created_at")})).collect();
+    let saved = sqlx::query("SELECT id, device, label, fs_type, mount_path, readonly, mounted, auto_mount, uuid, created_at FROM external_mounts ORDER BY created_at DESC").fetch_all(&state.pool).await.unwrap_or_default();
+    let mounts: Vec<Value> = saved.into_iter().map(|r| json!({"id": row_str(&r,"id"), "device": row_str(&r,"device"), "label": row_str(&r,"label"), "fs_type": row_str(&r,"fs_type"), "mount_path": row_str(&r,"mount_path"), "readonly": r.try_get::<i64,_>("readonly").unwrap_or(0) != 0, "mounted": r.try_get::<i64,_>("mounted").unwrap_or(0) != 0, "auto_mount": r.try_get::<i64,_>("auto_mount").unwrap_or(0) != 0, "uuid": row_str(&r,"uuid"), "created_at": row_str(&r,"created_at")})).collect();
     Ok(Json(json!({"devices": devices, "mounts": mounts})))
 }
 
@@ -127,7 +127,24 @@ fn valid_external_device(device: &str) -> bool {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExternalMountReq { pub device: String, pub mount_path: Option<String>, #[serde(default)] pub readonly: bool }
+pub struct ExternalMountReq { pub device: String, pub mount_path: Option<String>, #[serde(default)] pub readonly: bool, #[serde(default)] pub auto_mount: bool }
+
+async fn do_mount_external(state: &AppState, device: &str, fstype: &str, mount_path: &str, readonly: bool, trace: &str) -> Result<(), ApiError> {
+    priv_exec(state, "mkdir", &["-p".into(), mount_path.to_string()], None, trace).await?;
+    let mut opts = vec!["noatime".to_string()];
+    opts.push(if readonly { "ro".into() } else { "rw".into() });
+    if matches!(fstype, "ntfs" | "ntfs3" | "exfat" | "vfat") { opts.push("uid=985,gid=985".into()); }
+    if matches!(fstype, "exfat" | "vfat") { opts.push("umask=0002".into()); }
+    // NTFS/FAT32 交换盘禁用系统缓存写穿风险：使用内核 ntfs3/vfat 驱动并统一属主 985:985。
+    let args = vec!["-t".to_string(), fstype.to_string(), "-o".to_string(), opts.join(","), device.to_string(), mount_path.to_string()];
+    let out = priv_exec(state, "mount", &args, None, trace).await?;
+    if !out.ok { return Err(bad_cmd_error(trace, "挂载外接卷", &out)); }
+    Ok(())
+}
+
+fn mounted_in_proc(mount_path: &str) -> bool {
+    std::fs::read_to_string("/proc/mounts").map(|t| t.lines().any(|l| l.split_whitespace().nth(1) == Some(mount_path))).unwrap_or(false)
+}
 
 pub async fn mount_external(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ExternalMountReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "storage.manage")?;
@@ -139,22 +156,17 @@ pub async fn mount_external(State(state): State<AppState>, Extension(req): Exten
     let fstype = info.get("TYPE").cloned().unwrap_or_default();
     if !matches!(fstype.as_str(), "ext4" | "ext3" | "xfs" | "exfat" | "vfat" | "ntfs" | "ntfs3") { return Err(ApiError::field(trace, "device", format!("不支持的文件系统类型: {fstype}"))); }
     let label = info.get("LABEL").cloned().unwrap_or_default();
+    let uuid = info.get("UUID").cloned().unwrap_or_default();
     let name = body.mount_path.clone().unwrap_or_else(|| label.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>());
     let dirname = if name.is_empty() { std::path::Path::new(&body.device).file_name().and_then(|s| s.to_str()).unwrap_or("usb").to_string() } else { name };
     if !valid_name(&dirname, 64) { return Err(ApiError::field(trace, "mount_path", "挂载点名称不合法")); }
     let mount_path = format!("/mnt/external/{dirname}");
-    priv_exec(&state, "mkdir", &["-p".into(), mount_path.clone()], None, trace).await?;
-    let mut opts = vec!["noatime".to_string()]; if body.readonly { opts.push("ro".into()); } else { opts.push("rw".into()); }
-    if fstype == "ntfs" { opts.push("uid=985,gid=985".into()); }
-    if fstype == "exfat" || fstype == "vfat" { opts.push("uid=985,gid=985".into()); opts.push("umask=0002".into()); }
-    let args = vec!["-t".to_string(), fstype.clone(), "-o".to_string(), opts.join(","), body.device.clone(), mount_path.clone()];
-    let out = priv_exec(&state, "mount", &args, None, trace).await?;
-    if !out.ok { return Err(bad_cmd_error(trace, "挂载外接卷", &out)); }
+    do_mount_external(&state, &body.device, &fstype, &mount_path, body.readonly, trace).await?;
     let now = iso_now(); let id = new_id();
-    sqlx::query("INSERT INTO external_mounts (id, device, label, fs_type, mount_path, readonly, mounted, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(mount_path) DO UPDATE SET device=excluded.device, label=excluded.label, fs_type=excluded.fs_type, readonly=excluded.readonly, mounted=1, updated_at=excluded.updated_at")
-        .bind(&id).bind(&body.device).bind(&label).bind(&fstype).bind(&mount_path).bind(if body.readonly {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "storage.external.mount", "external_mount", Some(&mount_path), json!({"device": body.device, "readonly": body.readonly})).await;
-    Ok(Json(json!({"mounted": true, "device": body.device, "mount_path": mount_path, "fs_type": fstype, "readonly": body.readonly})))
+    sqlx::query("INSERT INTO external_mounts (id, device, label, fs_type, mount_path, readonly, mounted, auto_mount, uuid, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) ON CONFLICT(mount_path) DO UPDATE SET device=excluded.device, label=excluded.label, fs_type=excluded.fs_type, readonly=excluded.readonly, mounted=1, auto_mount=excluded.auto_mount, uuid=excluded.uuid, updated_at=excluded.updated_at")
+        .bind(&id).bind(&body.device).bind(&label).bind(&fstype).bind(&mount_path).bind(if body.readonly {1} else {0}).bind(if body.auto_mount {1} else {0}).bind(&uuid).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "storage.external.mount", "external_mount", Some(&mount_path), json!({"device": body.device, "readonly": body.readonly, "auto_mount": body.auto_mount})).await;
+    Ok(Json(json!({"mounted": true, "device": body.device, "mount_path": mount_path, "fs_type": fstype, "readonly": body.readonly, "auto_mount": body.auto_mount, "uuid": uuid})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,10 +176,17 @@ pub struct ExternalPathReq { pub mount_path: String }
 pub async fn unmount_external(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ExternalPathReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "storage.manage")?;
     if !body.mount_path.starts_with("/mnt/external/") || body.mount_path.contains("..") { return Err(ApiError::field(trace, "mount_path", "挂载点路径不合法")); }
+    let row = sqlx::query("SELECT device, uuid FROM external_mounts WHERE mount_path = ?").bind(&body.mount_path).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
     let out = priv_exec(&state, "umount", &[body.mount_path.clone()], None, trace).await?;
     if !out.ok { return Err(bad_cmd_error(trace, "卸载外接卷", &out)); }
     let now = iso_now();
     let _ = sqlx::query("UPDATE external_mounts SET mounted = 0, updated_at = ? WHERE mount_path = ?").bind(&now).bind(&body.mount_path).execute(&state.pool).await;
+    // 手动卸载后，在设备拔出/重新接入之前不自动重挂；auto_mount 偏好保留，换盘或开启开关即恢复。
+    if let Some(r) = row {
+        let uuid = row_str(&r, "uuid");
+        let key = if uuid.is_empty() { row_str(&r, "device") } else { uuid };
+        external_unmounted().lock().await.insert(body.mount_path.clone(), key);
+    }
     audit_action(&state, &headers, &ctx, "storage.external.unmount", "external_mount", Some(&body.mount_path), json!({})).await;
     Ok(Json(json!({"unmounted": true, "mount_path": body.mount_path})))
 }
@@ -265,4 +284,100 @@ pub async fn delete_remote_mount(State(state): State<AppState>, Extension(req): 
     sqlx::query("DELETE FROM remote_mounts WHERE id = ?").bind(&id).execute(&state.pool).await.ok();
     audit_action(&state, &headers, &ctx, "storage.remote_mount.delete", "remote_mount", Some(&id), json!({})).await;
     Ok(Json(json!({"deleted": true, "id": id})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAutoReq { pub mount_path: String, pub auto_mount: bool }
+
+pub async fn set_external_auto_mount(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ExternalAutoReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "storage.manage")?;
+    if !body.mount_path.starts_with("/mnt/external/") || body.mount_path.contains("..") { return Err(ApiError::field(trace, "mount_path", "挂载点路径不合法")); }
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM external_mounts WHERE mount_path = ?").bind(&body.mount_path).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+    if exists.is_none() { return Err(nf(trace, "外接卷")); }
+    sqlx::query("UPDATE external_mounts SET auto_mount = ?, updated_at = ? WHERE mount_path = ?").bind(if body.auto_mount { 1 } else { 0 }).bind(iso_now()).bind(&body.mount_path).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    external_unmounted().lock().await.remove(&body.mount_path);
+    audit_action(&state, &headers, &ctx, "storage.external.auto_mount", "external_mount", Some(&body.mount_path), json!({"auto_mount": body.auto_mount})).await;
+    Ok(Json(json!({"updated": true, "mount_path": body.mount_path, "auto_mount": body.auto_mount})))
+}
+
+fn external_unmounted() -> &'static tokio::sync::Mutex<HashMap<String, String>> {
+    static UNMOUNTED: OnceLock<tokio::sync::Mutex<HashMap<String, String>>> = OnceLock::new();
+    UNMOUNTED.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+fn lsblk_is_truthy(v: &Value) -> bool { v.as_bool().unwrap_or(false) || v.as_u64() == Some(1) || v.as_i64() == Some(1) || v.as_str() == Some("1") || v.as_str() == Some("true") }
+
+fn external_supported_fs(fs: &str) -> bool { matches!(fs, "ext4" | "ext3" | "xfs" | "exfat" | "vfat" | "ntfs" | "ntfs3") }
+
+/// 外置盘热插拔与开机恢复：按 UUID 自动重新挂载，新插入的 USB/可移动盘自动识别，拔出后标记已卸载。
+pub async fn external_tick(state: &AppState) {
+    let trace = "monitor-external";
+    let rows = sqlx::query("SELECT id, device, label, fs_type, mount_path, readonly, mounted, auto_mount, uuid FROM external_mounts").fetch_all(&state.pool).await.unwrap_or_default();
+    let mut known_devices: Vec<String> = Vec::new();
+    let mut known_uuids: Vec<String> = Vec::new();
+    for r in &rows {
+        let device = row_str(r, "device"); let mount_path = row_str(r, "mount_path");
+        known_devices.push(device.clone());
+        let uuid = row_str(r, "uuid"); if !uuid.is_empty() { known_uuids.push(uuid.clone()); }
+        let mounted_live = mounted_in_proc(&mount_path);
+        let was_mounted = r.try_get::<i64, _>("mounted").unwrap_or(0) != 0;
+        if was_mounted && !mounted_live {
+            let _ = sqlx::query("UPDATE external_mounts SET mounted = 0, updated_at = ? WHERE id = ?").bind(iso_now()).bind(row_str(r, "id")).execute(&state.pool).await;
+        }
+        if r.try_get::<i64, _>("auto_mount").unwrap_or(0) == 0 || mounted_live { continue; }
+        let fs_type = row_str(r, "fs_type");
+        if !external_supported_fs(&fs_type) { continue; }
+        let resolved = if !uuid.is_empty() && std::path::Path::new(&format!("/dev/disk/by-uuid/{uuid}")).exists() { format!("/dev/disk/by-uuid/{uuid}") } else if std::path::Path::new(&device).exists() { device.clone() } else { continue; };
+        let suppress_key = if uuid.is_empty() { device.clone() } else { uuid.clone() };
+        let suppress = { let mut sup = external_unmounted().lock().await; if sup.get(&mount_path) == Some(&suppress_key) { if resolved == device || std::path::Path::new(&resolved).exists() { true } else { sup.remove(&mount_path); false } } else { false } };
+        if suppress { continue; }
+        let readonly = r.try_get::<i64, _>("readonly").unwrap_or(0) != 0;
+        match do_mount_external(state, &resolved, &fs_type, &mount_path, readonly, trace).await {
+            Ok(()) => { let _ = sqlx::query("UPDATE external_mounts SET mounted = 1, device = ?, updated_at = ? WHERE id = ?").bind(&resolved).bind(iso_now()).bind(row_str(r, "id")).execute(&state.pool).await; tracing::info!(device = %resolved, mount_path = %mount_path, "外置卷已自动挂载"); }
+            Err(e) => { tracing::warn!(error = ?e, device = %resolved, "外置卷自动挂载失败"); }
+        }
+    }
+    // 新插入的可移动设备自动挂载（排除系统盘、存储池成员、已有挂载及 swap/LVM/加密盘）。
+    let pool_devices: Vec<String> = sqlx::query_scalar::<_, String>("SELECT devices_json FROM storage_pools").fetch_all(&state.pool).await.unwrap_or_default()
+        .into_iter().flat_map(|raw| serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()).collect();
+    let live_mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let swaps = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
+    let Ok(out) = priv_exec(state, "lsblk", &["-J".into(), "-b".into(), "-o".into(), "PATH,NAME,TYPE,FSTYPE,LABEL,UUID,SIZE,MOUNTPOINT,RM,TRAN".into()], None, trace).await else { return; };
+    if !out.ok { return; }
+    let Ok(v) = serde_json::from_str::<Value>(&out.stdout) else { return; };
+    let mut flat = Vec::new();
+    if let Some(devs) = v.get("blockdevices") { flatten_blockdevices(devs, &mut flat); }
+    for d in flat {
+        let kind = d["type"].as_str().unwrap_or("");
+        if !matches!(kind, "part" | "disk") { continue; }
+        let removable = lsblk_is_truthy(&d["rm"]) || d["tran"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("usb"));
+        if !removable { continue; }
+        let path = d["path"].as_str().unwrap_or("").to_string();
+        if !valid_external_device(&path) { continue; }
+        let fstype = d["fstype"].as_str().unwrap_or("").to_string();
+        if !external_supported_fs(&fstype) { continue; }
+        let uuid = d["uuid"].as_str().unwrap_or("").to_string();
+        if d["mountpoint"].is_string() && !d["mountpoint"].is_null() { continue; }
+        if live_mounts.lines().any(|l| l.split_whitespace().next() == Some(path.as_str())) || swaps.lines().any(|l| l.split_whitespace().next() == Some(path.as_str())) { continue; }
+        if pool_devices.iter().any(|p| p == &path) || known_devices.iter().any(|p| p == &path) || (!uuid.is_empty() && known_uuids.iter().any(|u| u == &uuid)) { continue; }
+        let label = d["label"].as_str().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>();
+        let base = if label.is_empty() { d["name"].as_str().unwrap_or("usb").to_string() } else { label.clone() };
+        let mut dirname = base.clone();
+        let mut idx = 2;
+        while rows.iter().any(|r| row_str(r, "mount_path") == format!("/mnt/external/{dirname}")) {
+            dirname = format!("{base}-{idx}"); idx += 1;
+        }
+        let mount_path = format!("/mnt/external/{dirname}");
+        match do_mount_external(state, &path, &fstype, &mount_path, false, trace).await {
+            Ok(()) => {
+                let now = iso_now();
+                let res = sqlx::query("INSERT INTO external_mounts (id, device, label, fs_type, mount_path, readonly, mounted, auto_mount, uuid, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 1, 1, ?, ?, ?)")
+                    .bind(new_id()).bind(&path).bind(label).bind(&fstype).bind(&mount_path).bind(&uuid).bind(&now).bind(&now).execute(&state.pool).await;
+                if let Err(e) = res { tracing::error!(error = %e, "记录自动挂载外置卷失败"); }
+                else { tracing::info!(device = %path, mount_path = %mount_path, "检测到可移动磁盘并已自动挂载"); }
+            }
+            Err(e) => { tracing::warn!(error = ?e, device = %path, "可移动磁盘自动挂载失败"); }
+        }
+    }
 }

@@ -11,7 +11,9 @@ ZFS_MODULES_DIR="image/.cache/zfs-modules/${KERNEL_VERSION}"
 DEB_CACHE_DIR="image/.cache/trixie-debs"
 
 if [[ -f "${ZFS_MODULES_DIR}/zfs.ko" && -f "${ZFS_MODULES_DIR}/spl.ko" ]] \
-   && compgen -G "${DEB_CACHE_DIR}/zfsutils-linux_*.deb" >/dev/null; then
+   && compgen -G "${DEB_CACHE_DIR}/zfsutils-linux_*.deb" >/dev/null \
+   && compgen -G "${DEB_CACHE_DIR}/btrfs-progs_*.deb" >/dev/null \
+   && compgen -G "${DEB_CACHE_DIR}/mdadm_*.deb" >/dev/null; then
   echo "CI image cache already prepared"
   exit 0
 fi

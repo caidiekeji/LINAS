@@ -461,6 +461,9 @@ pub async fn spawn_background(state: AppState) {
     crate::incidents::incident_tick(&state).await;
             crate::advanced::ups_tick(&state).await;
             crate::smart::smart_tick(&state).await;
+            crate::storage_ext::external_tick(&state).await;
+            crate::storage::fs_pool_tick(&state).await;
+            crate::advanced::disk_power_tick(&state).await;
             audit_anchor_tick(&state).await;
             crate::security_ext::audit_retention_tick(&state).await;
             crate::config_backup::verify_plans_tick(&state).await;

@@ -98,6 +98,7 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub host_pool: Option<SqlitePool>,
     pub config: Arc<AppConfig>,
+    pub event_tx: tokio::sync::broadcast::Sender<Value>,
 }
 
 async fn connect_app_db(config: &AppConfig) -> Result<SqlitePool, sqlx::Error> {
@@ -135,7 +136,8 @@ async fn connect_host_db(path: Option<&PathBuf>) -> Option<SqlitePool> {
 pub async fn init_app(config: AppConfig) -> Result<(Router, AppState), Box<dyn std::error::Error + Send + Sync>> {
     let pool = connect_app_db(&config).await?;
     let host_pool = connect_host_db(config.host_db_path.as_ref()).await;
-    let state = AppState { pool, host_pool, config: Arc::new(config) };
+    let (event_tx, _) = tokio::sync::broadcast::channel(256);
+    let state = AppState { pool, host_pool, config: Arc::new(config), event_tx };
     let kind = state.config.kind;
     let mut router = Router::new()
         .route("/api/v1/health", get(health))
@@ -163,6 +165,9 @@ pub async fn init_app(config: AppConfig) -> Result<(Router, AppState), Box<dyn s
         .route("/api/v1/media/photos/{id}/transcode", get(media::transcode_photo))
         .route("/api/v1/media/photos/{id}/favorite", post(media::set_favorite))
         .route("/api/v1/media/photos/{id}/progress", put(media::save_progress))
+        .route("/api/v1/media/photos/{id}/hls/playlist.m3u8", get(media::hls_playlist))
+        .route("/api/v1/media/photos/{id}/hls/{session}/{file}", get(media::hls_file))
+        .route("/api/v1/media/progress/stream", get(media::stream_progress))
         .route("/api/v1/media/photos/{id}/share", post(media::create_media_share))
         .route("/api/v1/media/progress", get(media::list_progress).post(media::clear_progress))
         .route("/api/v1/public/media/{token}", get(media::public_media_download));

@@ -127,13 +127,14 @@ const ALLOWED_PROGRAMS: &[&str] = &[
     "smbstatus", "showmount", "targetcli", "mount", "umount", "findmnt", "lsblk", "blkdiscard", "ffmpeg", "clamscan", "clamdscan", "freshclam",
     "certbot", "ss", "dd", "sync", "rclone", "tc", "k3s", "rsync", "netatalk", "afpd", "vsftpd", "kubectl", "linas-package-install",
     "hostnamectl", "hdparm", "nvme", "mkfs.exfat", "mkfs.ntfs", "systemd-run",
+    "btrfs", "mkfs.btrfs", "mdadm",
 ];
 
 const WRITE_PREFIXES: &[&str] = &[
     "/etc/linas/", "/etc/nut/", "/etc/netatalk/", "/etc/systemd/network/", "/etc/nginx/", "/etc/samba/linas/",
     "/etc/exports.d/", "/etc/wireguard/", "/etc/ssh/sshd_config.d/", "/etc/ssh/authorized_keys.d/", "/etc/nftables.conf",
     "/etc/systemd/system/", "/run/linas/", "/etc/sudoers.d/", "/usr/local/share/linas/",
-    "/etc/sysctl.d/", "/var/lib/linas-samba/", "/etc/minidlna.conf", "/etc/target/",
+    "/etc/sysctl.d/", "/var/lib/linas-samba/", "/etc/minidlna.conf", "/etc/target/", "/etc/mdadm/",
     "/etc/letsencrypt/", "/var/www/linas-acme/", "/etc/wpa_supplicant/",
     "/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/etc/systemd/resolved.conf.d/", "/etc/nfs.conf.d/",
     "/sys/class/enclosure/",

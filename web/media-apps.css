@@ -1065,3 +1065,16 @@ input[type="range"]::-webkit-slider-thumb{border-color:var(--c-rgb-18-42-34-a24)
   .mmx-video-toolbar input,.music-toolbar input{font-size:16px}
 }
 .dup-star{width:12px;height:12px;display:inline-block;vertical-align:-2px}
+
+/* HLS 实时转码控制条与错误态 */
+.viewer-hls-bar{position:absolute;left:24px;right:24px;bottom:24px;display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:12px;background:color-mix(in srgb,var(--c-060908) 82%,transparent);backdrop-filter:blur(12px);z-index:3;flex-wrap:wrap}
+.viewer-hls-bar.hidden{display:none}
+.viewer-hls-bar input[type="range"]{flex:1 1 160px;min-width:120px;accent-color:var(--c-white);cursor:pointer}
+.viewer-hls-bar select{max-width:170px;height:28px;border-radius:8px;border:1px solid var(--c-white-a16);background:var(--c-060908);color:var(--c-rgb-238-244-240-a92,var(--c-white));font-size:11px;padding:0 6px}
+.viewer-hls-bar select.hidden{display:none}
+.viewer-hls-bar .viewer-time{min-width:78px;text-align:right}
+.vstatus-box{display:flex;flex-direction:column;align-items:center;gap:10px;max-width:420px;padding:18px 20px;border-radius:14px;background:color-mix(in srgb,var(--c-060908) 78%,transparent);pointer-events:auto}
+.vstatus-box b{font-size:14px;color:var(--c-white)}
+.vstatus-box span{font-size:12px;line-height:1.6;color:var(--c-rgb-238-244-240-a72,var(--c-white))}
+.viewer-video-status .vstatus-box{pointer-events:auto}
+@media (max-width:720px){.viewer-hls-bar{left:10px;right:10px;bottom:10px;gap:6px}.viewer-hls-bar select{max-width:120px}}

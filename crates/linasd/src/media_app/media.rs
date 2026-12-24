@@ -2,15 +2,16 @@
 //! with the other app processes: cinema only indexes video, photos only image,
 //! and music only audio into its own SQLite database.
 
-use std::{collections::{HashMap, HashSet}, io::Read, path::{Path, PathBuf}};
+use std::{collections::{HashMap, HashSet}, convert::Infallible, io::Read, path::{Path, PathBuf}, sync::OnceLock, time::{Duration, Instant}};
 
 use axum::{
     Extension, Json,
     body::Body,
     extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode, header},
-    response::Response,
+    response::{Response, sse::{Event, Sse}},
 };
+use futures_util::{Stream, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,7 +43,8 @@ fn media_kind(ext: &str) -> Option<(&'static str, &'static str)> {
         "webm" => Some(("video", "video/webm")),
         "avi" => Some(("video", "video/x-msvideo")),
         "mov" => Some(("video", "video/quicktime")),
-        "ts" => Some(("video", "video/mp2t")),
+        "ts" | "m2ts" => Some(("video", "video/mp2t")),
+        "iso" => Some(("video", "video/x-bluray")),
         "mp3" => Some(("audio", "audio/mpeg")),
         "flac" => Some(("audio", "audio/flac")),
         "wav" => Some(("audio", "audio/wav")),
@@ -133,7 +135,7 @@ pub async fn delete_library(State(state): State<AppState>, Extension(req): Exten
     Ok(Json(json!({"deleted": true, "id": id})))
 }
 
-struct ScannedMedia { path: String, filename: String, media_type: String, mime: String, size: i64, width: Option<i64>, height: Option<i64>, duration: Option<f64>, taken_at: Option<String>, camera: Option<String>, tags: Vec<String>, title: String, year: Option<i64>, artist: String, album: String, sha256: String, phash: String }
+struct ScannedMedia { path: String, filename: String, media_type: String, mime: String, size: i64, width: Option<i64>, height: Option<i64>, duration: Option<f64>, taken_at: Option<String>, camera: Option<String>, tags: Vec<String>, title: String, year: Option<i64>, artist: String, album: String, sha256: String, phash: String, probe_json: String }
 
 fn file_sha256(path: &Path) -> String {
     let Ok(mut f) = std::fs::File::open(path) else { return String::new(); };
@@ -152,19 +154,137 @@ fn perceptual_hash(path: &Path) -> String {
     format!("{bits:016x}")
 }
 
-fn probe_media(path: &Path, kind: &str) -> (Option<f64>, Option<String>, Option<i64>, String, String) {
-    if kind == "photo" { return (None, None, None, String::new(), String::new()); }
-    let out = std::process::Command::new("/usr/bin/ffprobe").args(["-v", "error", "-show_entries", "format=duration:format_tags=title,date,artist,album", "-of", "json"]).arg(path).output();
-    let Ok(out) = out else { return (None, None, None, String::new(), String::new()); };
-    if !out.status.success() { return (None, None, None, String::new(), String::new()); }
-    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else { return (None, None, None, String::new(), String::new()); };
-    let duration = v["format"]["duration"].as_str().and_then(|x| x.parse::<f64>().ok());
-    let tags = &v["format"]["tags"];
-    let title = tags["title"].as_str().unwrap_or("").trim().to_string();
+fn bluray_bdmv_dir(path: &Path) -> Option<PathBuf> {
+    for name in ["BDMV", "bdmv", "Bdmv"] {
+        let bdmv = path.join(name);
+        if bdmv.join("INDEX.BDMV").is_file() || bdmv.join("index.bdmv").is_file() { return Some(bdmv); }
+    }
+    None
+}
+
+fn bluray_playlists(path: &Path) -> Vec<Value> {
+    let Some(bdmv) = bluray_bdmv_dir(path) else { return vec![]; };
+    let playlist_dir = bdmv.join("PLAYLIST");
+    let mut items: Vec<Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&playlist_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.to_ascii_lowercase().ends_with(".mpls") { continue; }
+            let id = name.chars().take_while(|c| c.is_ascii_digit()).collect::<String>();
+            if id.is_empty() { continue; }
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            items.push(json!({"id": id, "name": name, "size_bytes": size}));
+        }
+    }
+    items.sort_by(|a, b| a["id"].as_str().unwrap_or("").cmp(b["id"].as_str().unwrap_or("")));
+    items
+}
+
+fn ffprobe_json(path: &Path, bluray: bool) -> Option<Value> {
+    let mut cmd = std::process::Command::new("/usr/bin/ffprobe");
+    cmd.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]);
+    if bluray { cmd.args(["-playlist", "0"]); cmd.arg(format!("bluray:{}", path.display())); }
+    else { cmd.arg(path); }
+    let out = cmd.output().ok()?;
+    if !out.status.success() { return None; }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn probe_media(path: &Path, kind: &str, bluray_candidate: bool) -> (Option<f64>, Option<String>, Option<i64>, String, String, Value) {
+    if kind == "photo" { return (None, None, None, String::new(), String::new(), json!({})); }
+    let is_bdmv = bluray_candidate && path.is_dir() && bluray_bdmv_dir(path).is_some();
+    let is_iso = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+    let bluray = is_bdmv || is_iso;
+    let probe_path = if is_bdmv { path.to_path_buf() } else { path.to_path_buf() };
+    // 蓝光目录/ISO 优先使用 libbluray 探测；普通 ISO 不是蓝光时回退普通 ffprobe。
+    let v = ffprobe_json(&probe_path, bluray).or_else(|| if bluray { ffprobe_json(&probe_path, false) } else { None });
+    let playlists = if is_bdmv { bluray_playlists(path) } else { vec![] };
+    let mut extra = json!({"bluray": bluray, "bluray_playlists": playlists, "container": "", "video_codec": "", "audio_codec": "", "audio_channels": 0, "width": null, "height": null, "duration_seconds": null, "dynamic_range": "sdr", "dolby_vision": false, "dv_profile": null, "dolby_atmos": false, "dolby_audio": false, "audio_tracks": [], "subtitle_tracks": [], "probe_error": null});
+    let Some(v) = v else {
+        if bluray { return (None, None, None, String::new(), String::new(), extra); }
+        extra["probe_error"] = json!("ffprobe 无法读取该文件");
+        return (None, None, None, String::new(), String::new(), extra);
+    };
+    let format = &v["format"];
+    let duration = format["duration"].as_str().and_then(|x| x.parse::<f64>().ok());
+    let container = format["format_name"].as_str().unwrap_or("").to_string();
+    let tags = &format["tags"];
+    let title = tags["title"].as_str().or_else(|| tags["TITLE"].as_str()).unwrap_or("").trim().to_string();
     let year = tags["date"].as_str().or_else(|| tags["DATE"].as_str()).and_then(|d| d.get(0..4)).and_then(|y| y.parse::<i64>().ok());
     let artist = tags["artist"].as_str().or_else(|| tags["ARTIST"].as_str()).unwrap_or("").trim().to_string();
     let album = tags["album"].as_str().or_else(|| tags["ALBUM"].as_str()).unwrap_or("").trim().to_string();
-    (duration, if title.is_empty() { None } else { Some(title) }, year, artist, album)
+    let mut video_codec = String::new(); let mut audio_codec = String::new();
+    let mut width = None; let mut height = None; let mut audio_channels = 0i64;
+    let mut dynamic_range = "sdr".to_string(); let mut dv_profile: Option<String> = None;
+    let mut dolby_vision = false; let mut dolby_atmos = false; let mut dolby_audio = false;
+    let mut audio_tracks: Vec<Value> = Vec::new(); let mut subtitle_tracks: Vec<Value> = Vec::new();
+    if let Some(streams) = v["streams"].as_array() {
+        let mut audio_ordinal = 0usize;
+        for st in streams {
+            let codec_type = st["codec_type"].as_str().unwrap_or("");
+            let codec = st["codec_name"].as_str().unwrap_or("").to_string();
+            let profile = st["profile"].as_str().unwrap_or("").to_string();
+            let st_tags = &st["tags"];
+            let language = st_tags["language"].as_str().or_else(|| st_tags["LANGUAGE"].as_str()).unwrap_or("").to_string();
+            let track_title = st_tags["title"].as_str().or_else(|| st_tags["TITLE"].as_str()).unwrap_or("").to_string();
+            let is_default = st["disposition"]["default"].as_i64().unwrap_or(0) == 1;
+            if codec_type == "video" && video_codec.is_empty() {
+                video_codec = codec.clone();
+                width = st["width"].as_i64(); height = st["height"].as_i64();
+                let mut side_dv = None;
+                if let Some(side) = st["side_data_list"].as_array() {
+                    for sd in side {
+                        let kind = sd["side_data_type"].as_str().unwrap_or("");
+                        if kind.to_ascii_lowercase().contains("dovi") || kind.to_ascii_lowercase().contains("dolby vision") {
+                            side_dv = Some(sd["dv_profile"].as_str().map(str::to_string).or_else(|| sd["dv_profile"].as_i64().map(|n| n.to_string())).unwrap_or_else(|| "unknown".into()));
+                        }
+                    }
+                }
+                if let Some(p) = side_dv.or_else(|| if profile.to_ascii_lowercase().contains("dolby vision") { Some("unknown".into()) } else { None }) {
+                    dolby_vision = true; dv_profile = Some(p); dynamic_range = "dolby_vision".into();
+                } else {
+                    let transfer = st["color_transfer"].as_str().unwrap_or("");
+                    if transfer.eq_ignore_ascii_case("smpte2084") { dynamic_range = "hdr10".into(); }
+                    else if transfer.eq_ignore_ascii_case("arib-std-b67") { dynamic_range = "hlg".into(); }
+                }
+            } else if codec_type == "audio" {
+                let channels = st["channels"].as_i64().unwrap_or(0);
+                let channel_layout = st["channel_layout"].as_str().unwrap_or("").to_string();
+                let atmos = profile.to_ascii_lowercase().contains("atmos")
+                    || track_title.to_ascii_lowercase().contains("atmos")
+                    || (codec == "truehd" && channels >= 8)
+                    || (codec == "eac3" && channels >= 8 && channel_layout.contains("7.1"));
+                let spatial = matches!(codec.as_str(), "truehd" | "eac3" | "ac3") && channels >= 6;
+                if atmos { dolby_atmos = true; }
+                if spatial { dolby_audio = true; }
+                if audio_codec.is_empty() { audio_codec = codec.clone(); audio_channels = channels; }
+                audio_tracks.push(json!({
+                    "index": st["index"].as_i64().unwrap_or(audio_ordinal as i64), "ordinal": audio_ordinal, "codec": codec, "profile": profile,
+                    "channels": channels, "channel_layout": channel_layout, "language": language, "title": track_title,
+                    "default": is_default, "atmos": atmos, "dolby_audio": spatial
+                }));
+                audio_ordinal += 1;
+            } else if codec_type == "subtitle" {
+                subtitle_tracks.push(json!({"index": st["index"].as_i64().unwrap_or(0), "codec": codec, "language": language, "title": track_title, "default": is_default}));
+            }
+        }
+    }
+    extra["container"] = json!(container);
+    extra["video_codec"] = json!(video_codec);
+    extra["audio_codec"] = json!(audio_codec);
+    extra["audio_channels"] = json!(audio_channels);
+    extra["width"] = json!(width);
+    extra["height"] = json!(height);
+    extra["duration_seconds"] = json!(duration);
+    extra["dynamic_range"] = json!(dynamic_range);
+    extra["dolby_vision"] = json!(dolby_vision);
+    extra["dv_profile"] = json!(dv_profile);
+    extra["dolby_atmos"] = json!(dolby_atmos);
+    extra["dolby_audio"] = json!(dolby_audio);
+    extra["audio_tracks"] = json!(audio_tracks);
+    extra["subtitle_tracks"] = json!(subtitle_tracks);
+    extra["bluray"] = json!(bluray);
+    (duration, if title.is_empty() { None } else { Some(title) }, year, artist, album, extra)
 }
 
 fn parse_title_year(filename: &str) -> (String, Option<i64>) {
@@ -187,6 +307,24 @@ fn scan_directory(root: &Path, wanted_media_type: &'static str, max_files: usize
     let mut visited = 0usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if wanted_media_type == "video" {
+            if let Some(_bdmv) = bluray_bdmv_dir(&dir) {
+                if visited < max_files {
+                    visited += 1;
+                    let rel = dir.strip_prefix(root).unwrap_or(&dir).to_string_lossy().replace('\\', "/");
+                    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("Blu-ray").to_string();
+                    let (duration, probed_title, probed_year, artist, album, extra) = probe_media(&dir, "video", true);
+                    let (parsed_title, parsed_year) = parse_title_year(&name);
+                    let title = probed_title.unwrap_or(parsed_title);
+                    let year = probed_year.or(parsed_year);
+                    let mut tags = vec!["蓝光原盘".to_string()];
+                    if extra["dolby_vision"].as_bool().unwrap_or(false) { tags.push("杜比视界".into()); }
+                    if extra["dolby_atmos"].as_bool().unwrap_or(false) { tags.push("杜比全景声".into()); }
+                    out.push(ScannedMedia { path: rel, filename: name, media_type: "video".into(), mime: "video/x-bluray".into(), size: 0, width: None, height: None, duration, taken_at: None, camera: None, tags, title, year, artist, album, sha256: String::new(), phash: String::new(), probe_json: extra.to_string() });
+                }
+                continue;
+            }
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
         for entry in entries.flatten() {
             if visited >= max_files { break; }
@@ -206,7 +344,9 @@ fn scan_directory(root: &Path, wanted_media_type: &'static str, max_files: usize
             if kind == "photo" && !matches!(ext.to_ascii_lowercase().as_str(), "heic" | "heif") {
                 if let Ok((w, h)) = image::image_dimensions(&path) { width = Some(w as i64); height = Some(h as i64); }
             }
-            let (duration, probed_title, probed_year, artist, album) = probe_media(&path, kind);
+            let is_iso = kind == "video" && ext.eq_ignore_ascii_case("iso");
+            let (duration, probed_title, probed_year, artist, album, extra) = probe_media(&path, kind, is_iso);
+            if width.is_none() { width = extra["width"].as_i64(); height = extra["height"].as_i64(); }
             let (parsed_title, parsed_year) = parse_title_year(&name);
             let title = probed_title.unwrap_or(parsed_title);
             let year = probed_year.or(parsed_year);
@@ -219,7 +359,12 @@ fn scan_directory(root: &Path, wanted_media_type: &'static str, max_files: usize
             for (tag, patterns) in [("截图", &["screenshot", "截屏", "截图"][..]), ("自拍", &["selfie"][..]), ("全景", &["pano", "全景"][..]), ("视频", &["video", "movie"][..])] {
                 if patterns.iter().any(|p| lower.contains(p)) { tags.push(tag.to_string()); }
             }
-            out.push(ScannedMedia { path: rel, filename: name, media_type: kind.into(), mime: mime.into(), size: meta.len() as i64, width, height, duration, taken_at, camera: None, tags, title, year, artist, album, sha256, phash });
+            if kind == "video" {
+                if extra["bluray"].as_bool().unwrap_or(false) { tags.push("蓝光原盘".into()); }
+                if extra["dolby_vision"].as_bool().unwrap_or(false) { tags.push("杜比视界".into()); }
+                if extra["dolby_atmos"].as_bool().unwrap_or(false) { tags.push("杜比全景声".into()); }
+            }
+            out.push(ScannedMedia { path: rel, filename: name, media_type: kind.into(), mime: mime.into(), size: meta.len() as i64, width, height, duration, taken_at, camera: None, tags, title, year, artist, album, sha256, phash, probe_json: extra.to_string() });
         }
     }
     (out, visited)
@@ -243,12 +388,12 @@ pub async fn scan_library(State(state): State<AppState>, Extension(req): Extensi
         keep.insert(db_path.clone());
         let existing: Option<String> = sqlx::query_scalar("SELECT id FROM media_photos WHERE library_id = ? AND path = ?").bind(&id).bind(&db_path).fetch_optional(&state.pool).await.unwrap_or(None);
         if let Some(pid) = existing {
-            let _ = sqlx::query("UPDATE media_photos SET dataset_id = ?, filename = ?, media_type = ?, mime = ?, size_bytes = ?, width = ?, height = ?, duration_seconds = ?, taken_at = ?, title = ?, year = ?, artist = ?, album = ?, sha256 = ?, phash = ?, ai_tags_json = ?, updated_at = ? WHERE id = ?")
-                .bind(&dataset_id).bind(&item.filename).bind(&item.media_type).bind(&item.mime).bind(item.size).bind(item.width).bind(item.height).bind(item.duration).bind(&item.taken_at).bind(&item.title).bind(item.year).bind(&item.artist).bind(&item.album).bind(&item.sha256).bind(&item.phash).bind(json!(item.tags).to_string()).bind(&now).bind(&pid).execute(&state.pool).await;
+            let _ = sqlx::query("UPDATE media_photos SET dataset_id = ?, filename = ?, media_type = ?, mime = ?, size_bytes = ?, width = ?, height = ?, duration_seconds = ?, taken_at = ?, title = ?, year = ?, artist = ?, album = ?, sha256 = ?, phash = ?, ai_tags_json = ?, probe_json = ?, updated_at = ? WHERE id = ?")
+                .bind(&dataset_id).bind(&item.filename).bind(&item.media_type).bind(&item.mime).bind(item.size).bind(item.width).bind(item.height).bind(item.duration).bind(&item.taken_at).bind(&item.title).bind(item.year).bind(&item.artist).bind(&item.album).bind(&item.sha256).bind(&item.phash).bind(json!(item.tags).to_string()).bind(&item.probe_json).bind(&now).bind(&pid).execute(&state.pool).await;
             updated += 1;
         } else {
-            let _ = sqlx::query("INSERT INTO media_photos (id, library_id, dataset_id, path, filename, media_type, mime, size_bytes, width, height, duration_seconds, taken_at, camera, title, year, artist, album, sha256, phash, ai_tags_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                .bind(new_id()).bind(&id).bind(&dataset_id).bind(&db_path).bind(&item.filename).bind(&item.media_type).bind(&item.mime).bind(item.size).bind(item.width).bind(item.height).bind(item.duration).bind(&item.taken_at).bind(&item.camera).bind(&item.title).bind(item.year).bind(&item.artist).bind(&item.album).bind(&item.sha256).bind(&item.phash).bind(json!(item.tags).to_string()).bind(&now).bind(&now).execute(&state.pool).await;
+            let _ = sqlx::query("INSERT INTO media_photos (id, library_id, dataset_id, path, filename, media_type, mime, size_bytes, width, height, duration_seconds, taken_at, camera, title, year, artist, album, sha256, phash, ai_tags_json, probe_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                .bind(new_id()).bind(&id).bind(&dataset_id).bind(&db_path).bind(&item.filename).bind(&item.media_type).bind(&item.mime).bind(item.size).bind(item.width).bind(item.height).bind(item.duration).bind(&item.taken_at).bind(&item.camera).bind(&item.title).bind(item.year).bind(&item.artist).bind(&item.album).bind(&item.sha256).bind(&item.phash).bind(json!(item.tags).to_string()).bind(&item.probe_json).bind(&now).bind(&now).execute(&state.pool).await;
             added += 1;
         }
     }
@@ -284,6 +429,7 @@ fn photo_json(r: &sqlx::sqlite::SqliteRow) -> Value {
         "ai_tags": serde_json::from_str::<Value>(&row_str(r, "ai_tags_json")).unwrap_or(json!([])),
         "people": serde_json::from_str::<Value>(&row_str(r, "people_json")).unwrap_or(json!([])),
         "indexed_at": row_opt_str(r, "indexed_at"), "created_at": row_str(r, "created_at"), "updated_at": row_str(r, "updated_at"),
+        "probe": serde_json::from_str::<Value>(&row_str(r, "probe_json")).unwrap_or(json!({})),
         "stream_url": format!("/api/v1/media/photos/{}/stream", row_str(r, "id")),
     })
 }
@@ -306,7 +452,7 @@ pub async fn list_photos(State(state): State<AppState>, Extension(req): Extensio
     if !album_id.is_empty() { where_sql.push_str(" AND EXISTS (SELECT 1 FROM media_album_items i WHERE i.photo_id = p.id AND i.album_id = ?)"); }
     if !search.is_empty() { where_sql.push_str(" AND (p.filename LIKE ? OR p.title LIKE ? OR p.artist LIKE ? OR p.album LIKE ? OR p.ai_tags_json LIKE ? OR p.people_json LIKE ?)"); }
     let count_sql = format!("SELECT COUNT(1) FROM media_photos p{where_sql}");
-    let list_sql = format!("SELECT p.id, p.library_id, p.dataset_id, p.path, p.filename, p.media_type, p.mime, p.size_bytes, p.width, p.height, p.duration_seconds, p.taken_at, p.camera, p.title, p.year, p.artist, p.album, p.sha256, p.phash, p.favorite, p.rating, p.ai_tags_json, p.people_json, p.indexed_at, p.created_at, p.updated_at FROM media_photos p{where_sql} ORDER BY COALESCE(p.taken_at, p.created_at) DESC, p.id ASC LIMIT ? OFFSET ?");
+    let list_sql = format!("SELECT p.id, p.library_id, p.dataset_id, p.path, p.filename, p.media_type, p.mime, p.size_bytes, p.width, p.height, p.duration_seconds, p.taken_at, p.camera, p.title, p.year, p.artist, p.album, p.sha256, p.phash, p.favorite, p.rating, p.ai_tags_json, p.people_json, p.probe_json, p.indexed_at, p.created_at, p.updated_at FROM media_photos p{where_sql} ORDER BY COALESCE(p.taken_at, p.created_at) DESC, p.id ASC LIMIT ? OFFSET ?");
     let mut cq = sqlx::query_scalar::<_, i64>(&count_sql).bind(app_type);
     let mut lq = sqlx::query(&list_sql).bind(app_type);
     let mut bindings: Vec<String> = Vec::new();
@@ -771,7 +917,7 @@ pub async fn remove_playlist_item(State(state): State<AppState>, Extension(req):
 #[serde(deny_unknown_fields)]
 pub struct ProgressReq { pub position_seconds: f64, pub duration_seconds: Option<f64> }
 
-pub async fn save_progress(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<ProgressReq>) -> ApiResult<Json<Value>> {
+pub async fn save_progress(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath(id): AxPath<String>, headers: HeaderMap, NasJson(body): NasJson<ProgressReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
     if !body.position_seconds.is_finite() || body.position_seconds < 0.0 { return Err(ApiError::field(trace, "position_seconds", "播放位置必须是非负数")); }
     let stored: Option<Option<f64>> = sqlx::query_scalar("SELECT duration_seconds FROM media_photos WHERE id = ? AND media_type = ?").bind(&id).bind(state.config.kind.media_type()).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
@@ -782,6 +928,11 @@ pub async fn save_progress(State(state): State<AppState>, Extension(req): Extens
     let now = iso_now();
     sqlx::query("INSERT INTO media_progress (user_id, photo_id, position_seconds, duration_seconds, played, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, photo_id) DO UPDATE SET position_seconds = excluded.position_seconds, duration_seconds = excluded.duration_seconds, played = excluded.played, updated_at = excluded.updated_at")
         .bind(&ctx.user.id).bind(&id).bind(position).bind(duration).bind(if played { 1 } else { 0 }).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    let device_id: String = headers.get("x-linas-device").and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(80).collect();
+    let _ = state.event_tx.send(json!({
+        "type": "progress", "user_id": ctx.user.id, "photo_id": id, "position_seconds": position,
+        "duration_seconds": duration, "played": played, "updated_at": now, "device_id": device_id
+    }));
     Ok(Json(json!({"photo_id": id, "position_seconds": position, "duration_seconds": duration, "played": played, "resume_from_start": played || position < duration * 0.05})))
 }
 
@@ -922,12 +1073,93 @@ async fn ffmpeg_available() -> bool {
     tokio::process::Command::new("ffmpeg").arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().await.map(|s| s.success()).unwrap_or(false)
 }
 
+struct HlsSession {
+    dir: PathBuf,
+    media_id: String,
+    user_id: String,
+    playlist: PathBuf,
+    created: Instant,
+    last_access: Instant,
+    child: tokio::process::Child,
+}
+
+fn hls_sessions() -> &'static tokio::sync::Mutex<HashMap<String, HlsSession>> {
+    static SESSIONS: OnceLock<tokio::sync::Mutex<HashMap<String, HlsSession>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+async fn cleanup_hls_sessions(keep: Option<&str>) {
+    let mut map = hls_sessions().lock().await;
+    let now = Instant::now();
+    let expired: Vec<String> = map.iter()
+        .filter(|(id, s)| Some(id.as_str()) != keep && (now.duration_since(s.last_access) > Duration::from_secs(100) || now.duration_since(s.created) > Duration::from_secs(6 * 3600)))
+        .map(|(id, _)| id.clone()).collect();
+    for id in expired {
+        if let Some(mut session) = map.remove(&id) {
+            let _ = session.child.start_kill();
+            let dir = session.dir.clone();
+            tokio::spawn(async move { let _ = tokio::fs::remove_dir_all(dir).await; });
+        }
+    }
+}
+
+fn playlist_ready(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false; };
+    text.contains("#EXTM3U") && (text.contains("#EXTINF") || text.contains("#EXT-X-ENDLIST"))
+}
+
+fn transcode_filter(probe: &Value, max_height: i64) -> String {
+    let dr = probe["dynamic_range"].as_str().unwrap_or("sdr");
+    let dv = probe["dolby_vision"].as_bool().unwrap_or(false);
+    if dv || dr == "hdr10" || dr == "hlg" {
+        // HDR/Dolby Vision 源在客户端不直接支持时做 HDR→SDR 色调映射，避免浏览器输出灰片或偏色。
+        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p".to_string()
+    } else {
+        format!("scale=-2:'min({max_height},ih)'")
+    }
+}
+
+fn choose_height(probe: &Value, requested: &str) -> i64 {
+    let source_h = probe["height"].as_i64().unwrap_or(1080).max(240);
+    match requested {
+        "480" => 480.min(source_h),
+        "720" => 720.min(source_h),
+        "1080" => 1080.min(source_h),
+        _ => source_h.min(1080),
+    }
+}
+
 pub async fn transcode_info(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
     let (path, mime, _) = photo_file(&state, &id, trace).await?;
+    let row = sqlx::query("SELECT probe_json FROM media_photos WHERE id = ? AND media_type = ?").bind(&id).bind(state.config.kind.media_type()).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+    let probe = row.map(|r| serde_json::from_str::<Value>(&row_str(&r, "probe_json")).unwrap_or(json!({}))).unwrap_or_else(|| json!({}));
     let ffmpeg = ffmpeg_available().await;
-    let browser_safe = matches!(mime.as_str(), "video/mp4" | "video/webm") || mime.starts_with("image/") || mime.starts_with("audio/");
-    Ok(Json(json!({"id": id, "mime": mime, "path": path.to_string_lossy(), "direct_play": browser_safe, "transcode_available": ffmpeg, "transcode_url": if browser_safe { Value::Null } else if ffmpeg { json!(format!("/api/v1/media/photos/{id}/transcode")) } else { Value::Null }, "error_code": if !browser_safe && !ffmpeg { json!("LINAS-MEDIA-001") } else { Value::Null }})))
+    let is_bluray = mime == "video/x-bluray" || probe["bluray"].as_bool().unwrap_or(false);
+    let container = probe["container"].as_str().unwrap_or("");
+    let video_codec = probe["video_codec"].as_str().unwrap_or("");
+    let audio_codec = probe["audio_codec"].as_str().unwrap_or("");
+    let audio_safe = !matches!(audio_codec, "truehd" | "dts" | "dts-hd" | "dca" | "flac" | "opus");
+    let codec_safe = matches!(video_codec, "" | "h264" | "vp8" | "vp9" | "av1");
+    let direct_play = !is_bluray && audio_safe && codec_safe && (
+        matches!(mime.as_str(), "video/mp4" | "video/webm") || mime.starts_with("image/") || mime.starts_with("audio/")
+    );
+    let hls_url = if ffmpeg && !mime.starts_with("image/") && !mime.starts_with("audio/") { Some(format!("/api/v1/media/photos/{id}/hls/playlist.m3u8")) } else { None };
+    let source_height = probe["height"].as_i64().unwrap_or(1080).max(480);
+    let qualities: Vec<i64> = [1080, 720, 480].into_iter().filter(|q| *q <= source_height).collect();
+    Ok(Json(json!({
+        "id": id, "mime": mime, "path": path.to_string_lossy(), "direct_play": direct_play, "duration_seconds": probe["duration_seconds"].clone(),
+        "transcode_available": ffmpeg, "hls_available": hls_url.is_some(), "hls_url": hls_url,
+        "transcode_url": if direct_play || !ffmpeg { Value::Null } else { json!(format!("/api/v1/media/photos/{id}/transcode")) },
+        "error_code": if !direct_play && !ffmpeg { json!("LINAS-MEDIA-001") } else { Value::Null },
+        "bluray": is_bluray, "container": container, "video_codec": video_codec, "audio_codec": audio_codec,
+        "dynamic_range": probe["dynamic_range"].as_str().unwrap_or("sdr"),
+        "dolby_vision": probe["dolby_vision"].as_bool().unwrap_or(false), "dv_profile": probe["dv_profile"].clone(),
+        "dolby_atmos": probe["dolby_atmos"].as_bool().unwrap_or(false), "dolby_audio": probe["dolby_audio"].as_bool().unwrap_or(false),
+        "audio_tracks": probe["audio_tracks"].clone(), "subtitle_tracks": probe["subtitle_tracks"].clone(),
+        "bluray_playlists": probe["bluray_playlists"].clone(),
+        "qualities": qualities,
+    })))
 }
 
 pub async fn transcode_photo(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Response> {
@@ -937,13 +1169,18 @@ pub async fn transcode_photo(State(state): State<AppState>, Extension(req): Exte
         let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(str::to_string);
         return serve_file_stream(&path, &mime, &filename, range.as_deref(), trace, "inline").await;
     }
+    let probe = sqlx::query_scalar::<_, String>("SELECT probe_json FROM media_photos WHERE id = ? AND media_type = ?").bind(&id).bind(state.config.kind.media_type()).fetch_optional(&state.pool).await.ok().flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_else(|| json!({}));
+    let is_bluray = mime == "video/x-bluray" || probe["bluray"].as_bool().unwrap_or(false);
     let safe_id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     let out_path = format!("/tmp/linas-{}-transcode-{safe_id}.mp4", state.config.kind.key());
-    let output = tokio::process::Command::new("ffmpeg")
-        .args(["-y", "-i"]).arg(&path)
-        .args(["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov"])
-        .arg(&out_path)
-        .output().await.map_err(|error| { tracing::error!(error = %error, "spawn ffmpeg failed"); ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "无法播放此媒体格式", "转码不可用或失败，可下载原文件播放") })?;
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.arg("-y");
+    if is_bluray { cmd.args(["-playlist", "0", "-i"]).arg(format!("bluray:{}", path.display())); }
+    else { cmd.arg("-i").arg(&path); }
+    cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-vf"]).arg(transcode_filter(&probe, 1080))
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "frag_keyframe+empty_moov"]).arg(&out_path);
+    let output = cmd.output().await.map_err(|error| { tracing::error!(error = %error, "spawn ffmpeg failed"); ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "无法播放此媒体格式", "转码不可用或失败，可下载原文件播放") })?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         tracing::error!(stderr = %err.chars().take(500).collect::<String>(), "ffmpeg transcode failed");
@@ -951,4 +1188,146 @@ pub async fn transcode_photo(State(state): State<AppState>, Extension(req): Exte
     }
     let file = tokio::fs::File::open(&out_path).await.map_err(|_| internal(trace))?;
     Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "video/mp4").header(header::CACHE_CONTROL, "private, max-age=300").body(Body::from_stream(tokio_util::io::ReaderStream::new(file))).map_err(|_| internal(trace))
+}
+
+fn rewrite_hls_playlist(content: &str, sid: &str) -> String {
+    content.lines().map(|line| if line.is_empty() || line.starts_with('#') { line.to_string() } else { format!("{sid}/{line}") }).collect::<Vec<_>>().join("\n") + "\n"
+}
+
+pub async fn hls_playlist(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath(id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult<Response> {
+    let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
+    // 已存在会话的列表刷新：保持同一 ffmpeg 进程，不重新起转码；分片相对地址重写为带会话前缀。
+    if let Some(sid) = q.get("sid").filter(|v| !v.is_empty()) {
+        if !sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { return Err(ApiError::field(trace, "sid", "会话标识不合法")); }
+        let mut map = hls_sessions().lock().await;
+        let Some(s) = map.get_mut(sid) else { return Err(nf(trace, "转码会话")); };
+        if s.media_id != id || s.user_id != ctx.user.id { return Err(ApiError::not_found(trace)); }
+        s.last_access = Instant::now();
+        let path = s.playlist.clone();
+        drop(map);
+        let raw = tokio::fs::read_to_string(&path).await.map_err(|_| nf(trace, "转码会话"))?;
+        return Response::builder().status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("X-Linas-Hls-Session", sid.as_str())
+            .body(Body::from(rewrite_hls_playlist(&raw, sid))).map_err(|_| internal(trace));
+    }
+    let (path, mime, _filename) = photo_file(&state, &id, trace).await?;
+    if mime.starts_with("image/") || mime.starts_with("audio/") { return Err(ApiError::field(trace, "id", "图片与音频无需 HLS 转码")); }
+    if !ffmpeg_available().await { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "转码不可用", "当前系统未安装或无法调用 ffmpeg")); }
+    let probe = sqlx::query_scalar::<_, String>("SELECT probe_json FROM media_photos WHERE id = ? AND media_type = ?").bind(&id).bind(state.config.kind.media_type()).fetch_optional(&state.pool).await.ok().flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_else(|| json!({}));
+    let is_bluray = mime == "video/x-bluray" || probe["bluray"].as_bool().unwrap_or(false);
+    let start = q.get("t").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0).min(86400.0);
+    let quality = q.get("q").map(String::as_str).unwrap_or("auto");
+    let max_height = choose_height(&probe, quality);
+    // 选择音轨：只接受探测结果中真实存在的流索引，避免任意 map 注入。
+    let requested_audio = q.get("audio").and_then(|v| v.parse::<i64>().ok());
+    let tracks = probe["audio_tracks"].as_array().cloned().unwrap_or_default();
+    let selected_track = requested_audio.and_then(|idx| tracks.iter().find(|t| t["index"].as_i64() == Some(idx)).cloned()).or_else(|| tracks.first().cloned());
+    let audio_index = selected_track.as_ref().and_then(|t| t["index"].as_i64());
+    let audio_channels = selected_track.as_ref().and_then(|t| t["channels"].as_i64()).unwrap_or(2);
+    let playlist_id = if is_bluray { q.get("pl").and_then(|v| v.parse::<u32>().ok()).map(|n| format!("{n:05}")) } else { None };
+    if let Some(pid) = &playlist_id {
+        let exists = probe["bluray_playlists"].as_array().map(|arr| arr.iter().any(|p| p["id"].as_str() == Some(pid.as_str()))).unwrap_or(false);
+        if !exists { return Err(ApiError::field(trace, "pl", "蓝光播放列表不存在")); }
+    }
+    cleanup_hls_sessions(None).await;
+    let sid = random_token(24).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>();
+    let dir = std::env::temp_dir().join(format!("linas-{}-hls-{}", state.config.kind.key(), sid));
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| { tracing::error!(error = %e, "create hls dir failed"); internal(trace) })?;
+    let playlist = dir.join("index.m3u8");
+    let seg_pattern = dir.join("seg_%05d.ts");
+    let log_path = dir.join("ffmpeg.log");
+    let log_file = std::fs::File::create(&log_path).map_err(|_| internal(trace))?;
+    let log_err = log_file.try_clone().map_err(|_| internal(trace))?;
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "warning", "-y"]);
+    if start >= 0.5 { cmd.args(["-ss", &format!("{start:.3}")]); }
+    if is_bluray {
+        if let Some(pid) = &playlist_id { cmd.args(["-playlist", pid]); }
+        cmd.arg("-i").arg(format!("bluray:{}", path.display()));
+    } else { cmd.arg("-i").arg(&path); }
+    cmd.args(["-map", "0:v:0"]);
+    if let Some(idx) = audio_index { cmd.args(["-map", &format!("0:{idx}")]); } else { cmd.args(["-map", "0:a:0?"]); }
+    cmd.arg("-vf").arg(transcode_filter(&probe, max_height))
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-crf", "23", "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*4)", "-sc_threshold", "0"]);
+    if audio_index.is_some() {
+        cmd.args(["-c:a", "aac", "-b:a", if audio_channels >= 6 { "384k" } else { "192k" }, "-ac", if audio_channels >= 6 { "6" } else { "2" }]);
+    } else { cmd.arg("-an"); }
+    cmd.args(["-max_muxing_queue_size", "2048", "-f", "hls", "-hls_time", "4", "-hls_list_size", "8", "-hls_flags", "independent_segments+delete_segments", "-hls_segment_filename"])
+        .arg(&seg_pattern).arg(&playlist)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::from(log_file)).stderr(std::process::Stdio::from(log_err))
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| { tracing::error!(error = %e, "spawn ffmpeg hls failed"); ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "无法启动实时转码", "ffmpeg 启动失败") })?;
+    let mut ready = false;
+    let mut exited = false;
+    for _ in 0..160 {
+        if playlist_ready(&playlist) { ready = true; break; }
+        if let Ok(Some(_)) = child.try_wait() { exited = true; break; }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    if !ready {
+        let _ = child.start_kill();
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tracing::error!(exited, log = %log.chars().take(500).collect::<String>(), media = %id, "hls transcode failed to produce playlist");
+        return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "实时转码启动失败", if exited { "ffmpeg 提前退出，请确认媒体编码或安装 libx264 编码器" } else { "等待首个转码分片超时" }));
+    }
+    let now = Instant::now();
+    hls_sessions().lock().await.insert(sid.clone(), HlsSession { dir: dir.clone(), media_id: id.clone(), user_id: ctx.user.id.clone(), playlist: playlist.clone(), created: now, last_access: now, child });
+    // 302 到带会话查询参数的稳定播放列表地址：列表刷新始终命中同一 ffmpeg 会话，
+    // 响应中再把分片相对地址重写为 {sid}/seg_xxxxx.ts，兼容 hls.js 与 Safari 原生 HLS。
+    let location = format!("/api/v1/media/photos/{}/hls/playlist.m3u8?sid={}", id, sid);
+    Response::builder().status(StatusCode::FOUND)
+        .header(header::LOCATION, location)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Linas-Hls-Session", sid.as_str())
+        .header("X-Linas-Hls-Start", format!("{start:.3}"))
+        .body(Body::empty()).map_err(|_| internal(trace))
+}
+
+pub async fn hls_file(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath((id, session, file)): AxPath<(String, String, String)>) -> ApiResult<Response> {
+    let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
+    if !file.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') || file.contains("..") {
+        return Err(ApiError::field(trace, "file", "分片名称不合法"));
+    }
+    let mut map = hls_sessions().lock().await;
+    let Some(s) = map.get_mut(&session) else { return Err(nf(trace, "转码会话")); };
+    if s.media_id != id || s.user_id != ctx.user.id { return Err(ApiError::not_found(trace)); }
+    s.last_access = Instant::now();
+    let path = if file == "playlist.m3u8" { s.playlist.clone() } else { s.dir.join(&file) };
+    drop(map);
+    let data = tokio::fs::read(&path).await.map_err(|_| nf(trace, "转码分片"))?;
+    let mime = if file.ends_with(".m3u8") { "application/vnd.apple.mpegurl" } else if file.ends_with(".ts") { "video/mp2t" } else { "application/octet-stream" };
+    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, if file.ends_with(".m3u8") { "no-store" } else { "private, max-age=60" })
+        .body(Body::from(data)).map_err(|_| internal(trace))
+}
+
+
+pub async fn stream_progress(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
+    let rx = state.event_tx.subscribe();
+    let uid = ctx.user.id.clone();
+    let hello = json!({"type": "hello", "user_id": uid, "server_time": iso_now()});
+    let first = stream::once(async move { Ok::<Event, Infallible>(Event::default().event("progress").data(hello.to_string())) });
+    let rest = stream::unfold(rx, move |mut rx| {
+        let uid = uid.clone();
+        async move {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                    Ok(Ok(v)) => {
+                        if v.get("user_id").and_then(Value::as_str) == Some(uid.as_str()) {
+                            return Some((Ok(Event::default().event("progress").data(v.to_string())), rx));
+                        }
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => return Some((Ok(Event::default().comment("lagged")), rx)),
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
+                    Err(_) => return Some((Ok(Event::default().comment("ping")), rx)),
+                }
+            }
+        }
+    });
+    Ok(Sse::new(stream::select(first, rest)).keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(10)).text("keepalive")))
 }

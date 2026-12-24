@@ -41,64 +41,260 @@
   }
 
   /* ---------- 沉浸式媒体查看器：照片灯箱 + 视频影院 ---------- */
-  const V = {ids:[], idx:0, opts:{}, timer:null, key:null, info:true, speed:1, lastSave:0, saving:false};
+  const V = {ids:[], idx:0, opts:{}, timer:null, key:null, info:true, speed:1, lastSave:0, saving:false, hls:null, hlsBase:0, useHls:false, hlsReady:false, mediaInfo:null, duration:0, quality:'auto', audioTrack:null, playlist:null, remoteSyncAt:0};
+  const deviceId = () => { try{ let d=localStorage.getItem('linas-device-id'); if(!d){ d='dev-'+Math.random().toString(36).slice(2,10)+Date.now().toString(36); localStorage.setItem('linas-device-id',d); } return d; }catch(_){ return 'web'; } };
   window.viewerIsOpen = () => !!document.getElementById('linas-viewer');
+  function destroyHls(){
+    if(V.hls){ try{ V.hls.destroy(); }catch(_){} V.hls=null; }
+    V.useHls=false; V.hlsReady=false;
+    const bar=document.getElementById('viewer-hls-bar'); if(bar) bar.classList.add('hidden');
+  }
   function closeViewer(){
     if(V.timer){ clearInterval(V.timer); V.timer=null; }
     if(V.key){ document.removeEventListener('keydown',V.key); V.key=null; }
     saveViewerProgress(true);
+    destroyHls();
     const el=document.getElementById('linas-viewer'); if(el) el.remove();
-    V.ids=[]; V.opts={};
+    V.ids=[]; V.opts={}; V.mediaInfo=null; V.duration=0;
     document.body.classList.remove('viewer-open');
   }
   window.closeViewer = closeViewer;
   function viewerIsVideo(){ const it=get(V.ids[V.idx]); return it && it.media_type==='video'; }
+  function playbackPos(v){
+    if(!v) return 0;
+    const local=Number(v.currentTime)||0;
+    return V.useHls ? (Number(V.hlsBase)||0)+local : local;
+  }
+  function playbackDuration(it, v){
+    const p=it?progOf(it.id):null;
+    return Number(V.duration) || (V.useHls?0:Number(v?.duration)) || Number(p?.duration_seconds) || Number(it?.duration_seconds) || 0;
+  }
   function saveViewerProgress(force=false){
     const v=document.getElementById('viewer-video'); if(!v) return;
-    const id=V.ids[V.idx]; if(!id || !v.duration || !isFinite(v.duration)) return;
+    const id=V.ids[V.idx]; if(!id) return;
+    if(V.useHls && !V.hlsReady) return;
+    const dur=playbackDuration(get(id), v);
+    if(!(dur>0) || !isFinite(dur)) return;
+    const pos=playbackPos(v);
     const now=Date.now(); if(!force && now-V.lastSave<7000) return;
     V.lastSave=now;
-    const pos=Number(v.currentTime)||0, dur=Number(v.duration)||0;
-    PROG.set(id,{position_seconds:pos,duration_seconds:dur,played:dur>0 && pos/dur>0.95,updated_at:new Date().toISOString()});
+    const played=pos/dur>0.95;
+    PROG.set(id,{position_seconds:pos,duration_seconds:dur,played,updated_at:new Date().toISOString()});
     if(pos<1 && !force) return;
-    api(`/media/photos/${encodeURIComponent(id)}/progress`,{method:'PUT',body:{position_seconds:pos,duration_seconds:dur}}).catch(()=>{});
+    api(`/media/photos/${encodeURIComponent(id)}/progress`,{method:'PUT',headers:{'X-Linas-Device':deviceId()},body:{position_seconds:pos,duration_seconds:dur}}).catch(()=>{});
   }
   function viewerProgressBar(){
     const v=document.getElementById('viewer-video'); if(!v) return;
-    const id=V.ids[V.idx]; const p=id?progOf(id):null;
-    const cur=Number(v.currentTime)||0, dur=Number(v.duration)|| (p?p.duration_seconds:0) || 0;
+    const it=get(V.ids[V.idx]); const id=it?.id;
+    const cur=playbackPos(v), dur=playbackDuration(it,v);
     const bar=document.getElementById('viewer-prog'); if(bar) bar.style.width=pct(cur,dur)+'%';
     const lab=document.getElementById('viewer-time'); if(lab) lab.textContent=dur>0 ? `${fmt(cur)} / ${fmt(dur)}` : '';
+    const bar2=document.getElementById('viewer-hls-time'); if(bar2) bar2.textContent=dur>0 ? `${fmt(cur)} / ${fmt(dur)}` : '';
+    const range=document.getElementById('hls-seek'); if(range && document.activeElement!==range && dur>0) range.value=String(Math.round(clamp(cur/dur,0,1)*1000));
   }
+  function codecOf(info){
+    const c=info.video_codec||'';
+    if(c==='h264') return 'avc1.42E01E';
+    if(c==='hevc') return info.dolby_vision ? 'dvh1.05.06' : 'hvc1.1.6.L93.B0';
+    if(c==='vp9') return 'vp09.00.10.08';
+    if(c==='av1') return 'av01.0.08M.08';
+    if(c==='vp8') return 'vp8';
+    return '';
+  }
+  function canDirectPlay(info, v){
+    if(!info) return true;
+    const mime=String(info.mime||'').toLowerCase();
+    if(mime.startsWith('image/') || mime.startsWith('audio/')) return true;
+    if(info.bluray) return false;
+    const codec=codecOf(info);
+    const audioSafe=!['truehd','dts','hdc','dca','flac','opus'].includes(String(info.audio_codec||''));
+    if(info.direct_play && audioSafe){
+      if(['video/mp4','video/webm'].includes(mime)) {
+        if(!codec) return true;
+        if(mime==='video/mp4' && info.video_codec==='hevc' && info.dolby_vision) return !!(v.canPlayType('video/mp4; codecs="dvh1.05.06"') || v.canPlayType('video/mp4; codecs="dvh1.05.06.09"'));
+        return !!v.canPlayType(`${mime}; codecs="${codec}"`);
+      }
+      return true;
+    }
+    // Safari/Edge 原生支持 HEVC/Dolby Vision MP4：保留原画质直达，避免不必要的 HDR 转码。
+    if(String(info.container||'').includes('mp4') && info.video_codec==='hevc' && audioSafe && !info.bluray){
+      const dv=info.dolby_vision ? 'dvh1.05.06' : 'hvc1.1.6.L93.B0';
+      if(v.canPlayType(`video/mp4; codecs="${dv}"`) || v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')) return true;
+    }
+    return false;
+  }
+  function mediaBadges(info){
+    const chips=[];
+    if(!info) return chips;
+    if(info.bluray) chips.push('蓝光原盘');
+    if(info.dolby_vision) chips.push('杜比视界'+(info.dv_profile&&info.dv_profile!=='unknown'?' P'+info.dv_profile:''));
+    else if(info.dynamic_range==='hdr10') chips.push('HDR10');
+    else if(info.dynamic_range==='hlg') chips.push('HLG');
+    if(info.dolby_atmos) chips.push('杜比全景声');
+    else if(info.dolby_audio) chips.push('杜比多声道');
+    if(info.video_codec) chips.push(String(info.video_codec).toUpperCase());
+    return chips;
+  }
+  function ensureProgressStream(){
+    if(_progStream || !window.EventSource) return;
+    try{
+      _progStream=new EventSource('/api/v1/media/progress/stream');
+      _progStream.addEventListener('progress', ev=>{
+        let d; try{ d=JSON.parse(ev.data); }catch(_){ return; }
+        if(!d || d.type!=='progress' || !d.photo_id) return;
+        if(d.device_id && d.device_id===deviceId()) return;
+        const p={position_seconds:Number(d.position_seconds)||0,duration_seconds:Number(d.duration_seconds)||0,played:!!d.played,updated_at:d.updated_at||new Date().toISOString()};
+        PROG.set(d.photo_id,p);
+        const it=C.get(d.photo_id);
+        if(it && window.viewerIsOpen() && V.ids[V.idx]===d.photo_id && !p.played){
+          const v=document.getElementById('viewer-video');
+          if(v && V.hlsReady!==false && Math.abs(playbackPos(v)-p.position_seconds)>4 && Date.now()-V.lastSave>2500){
+            V.remoteSyncAt=Date.now();
+            seekTo(p.position_seconds,{remote:true});
+            toast('已同步其他设备的播放进度','info');
+          }
+        }
+      });
+      _progStream.onerror=()=>{ try{ _progStream.close(); }catch(_){} _progStream=null; setTimeout(ensureProgressStream,5000); };
+    }catch(_){ _progStream=null; }
+  }
+  let _progStream=null;
+  function setVideoStatus(text, hidden=false){
+    const status=document.getElementById('viewer-video-status'); if(!status) return;
+    status.textContent=text||'';
+    status.classList.toggle('hidden',!!hidden);
+  }
+  function updateHlsBar(){
+    const bar=document.getElementById('viewer-hls-bar'); if(!bar) return;
+    bar.classList.toggle('hidden',!V.useHls);
+    if(!V.useHls) return;
+    const info=V.mediaInfo||{};
+    const qs=document.getElementById('hls-quality');
+    if(qs){
+      const list=[...new Set([...(info.qualities||[]).map(String),'auto'])];
+      qs.innerHTML=list.map(q=>`<option value="${esc(q)}" ${String(V.quality)===q?'selected':''}>${q==='auto'?'自动':'最高 '+q+'P'}</option>`).join('');
+    }
+    const as=document.getElementById('hls-audio');
+    const tracks=info.audio_tracks||[];
+    if(as){
+      as.innerHTML=tracks.length?tracks.map((t,i)=>{
+        const label=[t.language||'音轨'+(i+1),String(t.codec||'').toUpperCase(),(t.channels||'?')+'ch',t.atmos?'杜比全景声':'',t.title||''].filter(Boolean).join(' · ');
+        const idx=t.index;
+        return `<option value="${esc(String(idx))}" ${V.audioTrack===idx?'selected':''}>${esc(label)}</option>`;
+      }).join(''):'<option value="">无音轨</option>';
+    }
+    const ps=document.getElementById('hls-playlist');
+    const pls=info.bluray_playlists||[];
+    if(ps){
+      ps.innerHTML=pls.length?pls.map(p=>`<option value="${esc(String(p.id))}" ${String(V.playlist)===String(p.id)?'selected':''}>播放列表 ${esc(String(p.id))}${p.size_bytes?' · '+fmtSize(p.size_bytes):''}</option>`).join(''):'';
+      ps.classList.toggle('hidden',!pls.length);
+    }
+    const play=document.getElementById('hls-play');
+    if(play){ const v=document.getElementById('viewer-video'); play.innerHTML=ico(v&&!v.paused?'i-pause':'i-play'); }
+  }
+  async function startHls(it, startPos, opts={}){
+    const v=document.getElementById('viewer-video'); if(!v) return;
+    const info=V.mediaInfo||{};
+    destroyHls();
+    V.useHls=true; V.hlsBase=Math.max(0,Number(startPos)||0); V.hlsReady=false;
+    v.controls=false; v.pause();
+    const params=new URLSearchParams();
+    params.set('t',V.hlsBase.toFixed(3));
+    if(V.quality && V.quality!=='auto') params.set('q',String(V.quality));
+    if(V.audioTrack!==null && V.audioTrack!==undefined) params.set('audio',String(V.audioTrack));
+    if(V.playlist!==null && V.playlist!==undefined) params.set('pl',String(V.playlist));
+    const url=`/api/v1/media/photos/${encodeURIComponent(it.id)}/hls/playlist.m3u8?${params.toString()}`;
+    setVideoStatus(V.hlsBase>1?`正在从 ${fmt(V.hlsBase)} 实时转码播放…`:'正在准备实时转码播放…');
+    updateHlsBar();
+    const onReady=()=>{
+      V.hlsReady=true; setVideoStatus('',true);
+      if(opts.autoplay!==false){ v.play().catch(()=>{}); }
+      updateHlsBar(); viewerProgressBar();
+    };
+    if(window.Hls && window.Hls.isSupported()){
+      const hls=new window.Hls({maxBufferLength:30, backBufferLength:30, lowLatencyMode:false});
+      V.hls=hls;
+      hls.on(window.Hls.Events.MANIFEST_PARSED, onReady);
+      hls.on(window.Hls.Events.ERROR, (_ev,data)=>{
+        if(!data || !data.fatal) return;
+        if(data.type===window.Hls.ErrorTypes.NETWORK_ERROR){ try{ hls.startLoad(); }catch(_){} return; }
+        setVideoStatus('实时转码播放失败：'+(data.details||'未知错误'));
+        destroyHls();
+      });
+      hls.loadSource(url); hls.attachMedia(v);
+    } else if(v.canPlayType('application/vnd.apple.mpegurl')){
+      v.src=url; v.addEventListener('loadedmetadata', onReady, {once:true});
+      v.addEventListener('error', ()=>{ setVideoStatus('实时转码播放失败，请下载原文件播放'); destroyHls(); }, {once:true});
+    } else {
+      setVideoStatus('当前浏览器不支持 HLS 实时播放，请下载原文件或使用 Safari/Chrome/Edge');
+    }
+  }
+  window.seekTo = (seconds, opts={}) => {
+    const it=get(V.ids[V.idx]); const v=document.getElementById('viewer-video'); if(!it || !v) return;
+    const dur=playbackDuration(it,v); const target=clamp(Number(seconds)||0,0,dur>0?dur:Number(seconds)||0);
+    if(V.useHls){ startHls(it,target,{autoplay:true}); }
+    else { try{ v.currentTime=target; }catch(_){} }
+  };
+  window.viewerTogglePlay = () => { const v=document.getElementById('viewer-video'); if(!v) return; if(v.paused) v.play().catch(()=>{}); else v.pause(); updateHlsBar(); };
+  window.viewerSeekPreview = val => {
+    const it=get(V.ids[V.idx]); const v=document.getElementById('viewer-video'); const dur=playbackDuration(it,v);
+    const pos=dur*Number(val)/1000; const lab=document.getElementById('viewer-hls-time'); if(lab && dur>0) lab.textContent=`${fmt(pos)} / ${fmt(dur)}`;
+  };
+  window.viewerSeekCommit = val => { const it=get(V.ids[V.idx]); const v=document.getElementById('viewer-video'); const dur=playbackDuration(it,v); if(dur>0) seekTo(dur*Number(val)/1000); };
+  window.viewerSetQuality = q => { V.quality=q||'auto'; const it=get(V.ids[V.idx]); const v=document.getElementById('viewer-video'); if(V.useHls && v) startHls(it,playbackPos(v),{autoplay:!v.paused}); };
+  window.viewerSetAudio = idx => { V.audioTrack=idx===''?null:Number(idx); const it=get(V.ids[V.idx]); const v=document.getElementById('viewer-video'); if(V.useHls && v) startHls(it,playbackPos(v),{autoplay:!v.paused}); };
+  window.viewerSetPlaylist = id => { V.playlist=id; const it=get(V.ids[V.idx]); if(V.useHls) startHls(it,0,{autoplay:true}); };
+  window.viewerFullscreen = () => { const el=document.querySelector('.viewer-video-wrap'); if(!el) return; if(document.fullscreenElement) document.exitFullscreen?.(); else el.requestFullscreen?.().catch(()=>{}); };
   async function prepareViewerVideo(it){
     const id=it.id; const status=document.getElementById('viewer-video-status'); const v=document.getElementById('viewer-video');
     if(!v) return;
+    destroyHls(); V.mediaInfo=null; V.useHls=false; V.hlsBase=0; V.hlsReady=false; V.quality='auto'; V.audioTrack=null; V.playlist=null;
+    ensureProgressStream();
     let info=null;
-    try{ info=await api(`/media/photos/${encodeURIComponent(id)}/transcode-info`); }catch(_){}
+    try{ const [ti,pg]=await Promise.all([api(`/media/photos/${encodeURIComponent(id)}/transcode-info`),api('/media/progress').catch(()=>({items:[]}))]); info=ti; setProg(pg.items||[]); }catch(_){}
     if(V.ids[V.idx]!==id || !document.getElementById('viewer-video')) return;
-    let src=streamOf(id);
-    if(info && info.direct_play===false){
-      if(info.transcode_available && info.transcode_url){ src=info.transcode_url; if(status) status.textContent='正在准备实时转码播放…'; }
-      else {
-        if(status){ status.classList.remove('hidden'); status.innerHTML=`<div class="vstatus-box"><b>浏览器无法直接播放 ${esc(it.mime||'该格式')}</b><span>当前未安装或无法调用 ffmpeg 转码。原文件完好，可下载后使用本地播放器观看。</span><a class="btn primary" href="${streamOf(id)}" download>${ico('i-download')} 下载原文件</a></div>`; }
-        return;
-      }
+    V.mediaInfo=info || {};
+    const prog=progOf(id);
+    V.duration=Number(info?.duration_seconds)||Number(it.duration_seconds)||Number(prog?.duration_seconds)||0;
+    const tracks=info?.audio_tracks||[];
+    if(tracks.length){ const def=tracks.find(t=>t.default)||tracks[0]; V.audioTrack=def.index; }
+    const pls=info?.bluray_playlists||[];
+    if(pls.length){ const main=[...pls].sort((a,b)=>(Number(b.size_bytes)||0)-(Number(a.size_bytes)||0))[0]; V.playlist=main.id; }
+    const badges=mediaBadges(info);
+    if(status) status.title=badges.join(' · ');
+    // 刷新信息面板以显示编码/杜比/Dolby Vision 信息
+    const panel=document.getElementById('viewer-info'); if(panel && get(V.ids[V.idx])?.id===id) panel.innerHTML=viewerInfoHtml(get(id));
+    const saved=resumeOf(id);
+    const direct=info && canDirectPlay(info, v);
+    if(direct || !info){
+      V.useHls=false; v.controls=true;
+      v.src=streamOf(id);
+      v.playbackRate=Number(V.speed)||1;
+      if(status) status.textContent='正在加载视频…';
+      v.addEventListener('loadedmetadata',()=>{
+        V.duration=Number(v.duration)||V.duration;
+        const rs=resumeOf(id);
+        if(rs>2 && rs < v.duration-5){ try{ v.currentTime=rs; }catch(_){} if(status) status.textContent=`已从 ${fmt(rs)} 继续播放${badges.length?' · '+badges.join(' · '):''}`; }
+        else if(status) status.textContent=badges.join(' · ');
+        setTimeout(()=>{ if(V.ids[V.idx]===id && status && status.textContent.indexOf('无法')<0) status.classList.add('hidden'); },1700);
+        viewerProgressBar(); v.play().catch(()=>{});
+      }, {once:true});
+      v.addEventListener('timeupdate',()=>{ viewerProgressBar(); saveViewerProgress(false); });
+      v.addEventListener('pause',()=>saveViewerProgress(true));
+      v.addEventListener('ended',()=>{ saveViewerProgress(true); const bar=document.getElementById('viewer-prog'); if(bar) bar.style.width='100%'; });
+      v.addEventListener('error',()=>{ if(!status) return; status.classList.remove('hidden'); status.innerHTML=`<div class="vstatus-box"><b>视频加载失败</b><span>文件可能已移动，或当前格式无法在浏览器播放。可下载原文件后本地播放。</span><a class="btn primary" href="${streamOf(id)}" download>${ico('i-download')} 下载原文件</a></div>`; }, {once:true});
+      updateHlsBar();
+    } else if(info.hls_available){
+      v.controls=false;
+      v.addEventListener('timeupdate',()=>{ viewerProgressBar(); saveViewerProgress(false); });
+      v.addEventListener('pause',()=>saveViewerProgress(true));
+      v.addEventListener('ended',()=>{ saveViewerProgress(true); });
+      v.addEventListener('play',()=>updateHlsBar());
+      v.addEventListener('pause',()=>updateHlsBar());
+      await startHls(it, saved, {autoplay:true});
+    } else {
+      if(status){ status.classList.remove('hidden'); status.innerHTML=`<div class="vstatus-box"><b>浏览器无法直接播放 ${esc(it.mime||'该格式')}</b><span>当前未安装或无法调用 ffmpeg 转码。原文件完好，可下载后使用本地播放器观看。</span><a class="btn primary" href="${streamOf(id)}" download>${ico('i-download')} 下载原文件</a></div>`; }
     }
-    v.src=src;
-    v.playbackRate=Number(V.speed)||1;
-    if(status) status.textContent='正在加载视频…';
-    v.addEventListener('loadedmetadata',()=>{
-      const saved=resumeOf(id);
-      if(saved>2 && saved < v.duration-5){ try{ v.currentTime=saved; }catch(_){} if(status) status.textContent=`已从 ${fmt(saved)} 继续播放`; }
-      else if(status) status.textContent='';
-      setTimeout(()=>{ if(V.ids[V.idx]===id && status && status.textContent.indexOf('无法')<0) status.classList.add('hidden'); },1700);
-      viewerProgressBar();
-      v.play().catch(()=>{});
-    });
-    v.addEventListener('timeupdate',()=>{ viewerProgressBar(); saveViewerProgress(false); });
-    v.addEventListener('pause',()=>saveViewerProgress(true));
-    v.addEventListener('ended',()=>{ saveViewerProgress(true); const bar=document.getElementById('viewer-prog'); if(bar) bar.style.width='100%'; });
-    v.addEventListener('error',()=>{ if(!status) return; status.classList.remove('hidden'); status.innerHTML=`<div class="vstatus-box"><b>视频加载失败</b><span>文件可能已移动，或当前格式无法在浏览器播放。可下载原文件后本地播放。</span><a class="btn primary" href="${streamOf(id)}" download>${ico('i-download')} 下载原文件</a></div>`; });
   }
   function viewerInfoHtml(it){
     const isVid=it.media_type==='video'; const tags=arr(it.ai_tags), people=arr(it.people);
@@ -111,6 +307,13 @@
     if(it.size_bytes) rows.push(['大小',fmtSize(it.size_bytes)]);
     if(it.mime) rows.push(['格式',it.mime]);
     if(it.camera) rows.push(['相机',it.camera]);
+    const mi=V.mediaInfo && V.mediaInfo.id===it.id ? V.mediaInfo : null;
+    if(mi){
+      if(mi.container) rows.push(['容器',mi.container]);
+      if(mi.video_codec) rows.push(['视频编码',`${String(mi.video_codec).toUpperCase()}${mi.dynamic_range&&mi.dynamic_range!=='sdr'?' · '+({dolby_vision:'杜比视界',hdr10:'HDR10',hlg:'HLG'}[mi.dynamic_range]||mi.dynamic_range):''}`]);
+      if(mi.audio_codec) rows.push(['音频编码',`${String(mi.audio_codec).toUpperCase()}${mi.dolby_atmos?' · 杜比全景声':mi.dolby_audio?' · 杜比多声道':''}`]);
+      if((mi.audio_tracks||[]).length) rows.push(['音轨',`${mi.audio_tracks.length} 条`]);
+    }
     const meta=[it.artist,it.album].filter(Boolean).map(esc).join(' / ');
     const photoSections=isVid ? '' : `<div class="vinfo-section"><span class="vinfo-label">AI 标签</span><div class="chips-wrap">${tags.length?tags.map(t=>`<span class="mini-chip">${esc(t)}</span>`).join(''):'<span class="sub">暂无标签，点击下方「编辑信息」添加</span>'}</div></div>
       <div class="vinfo-section"><span class="vinfo-label">人物</span><div class="chips-wrap">${people.length?people.map(p=>`<span class="mini-chip accent">${esc(p)}</span>`).join(''):'<span class="sub">尚未关联人物</span>'}</div></div>`;
@@ -131,7 +334,7 @@
     if(stage){
       const nav = V.ids.length>1 ? `<button class="viewer-nav prev" aria-label="上一项" onclick="viewerGo(-1)">${ico('i-chevron-left')}</button><button class="viewer-nav next" aria-label="下一项" onclick="viewerGo(1)">${ico('i-chevron-right')}</button>` : '';
       if(isVid){
-        stage.innerHTML=`<div class="viewer-video-wrap"><div class="viewer-video-status" id="viewer-video-status">正在准备播放…</div><video id="viewer-video" class="viewer-video" controls playsinline preload="metadata"></video></div>${nav}`;
+        stage.innerHTML=`<div class="viewer-video-wrap"><div class="viewer-video-status" id="viewer-video-status">正在准备播放…</div><video id="viewer-video" class="viewer-video" controls playsinline preload="metadata"></video><div class="viewer-hls-bar hidden" id="viewer-hls-bar"><button class="vbtn icon" id="hls-play" aria-label="播放/暂停" onclick="viewerTogglePlay()">${ico('i-play')}</button><input type="range" id="hls-seek" min="0" max="1000" value="0" aria-label="播放进度" oninput="viewerSeekPreview(this.value)" onchange="viewerSeekCommit(this.value)"><span class="viewer-time" id="viewer-hls-time"></span><select id="hls-quality" aria-label="转码清晰度" onchange="viewerSetQuality(this.value)"></select><select id="hls-audio" aria-label="音轨" onchange="viewerSetAudio(this.value)"></select><select id="hls-playlist" class="hidden" aria-label="蓝光播放列表" onchange="viewerSetPlaylist(this.value)"></select><button class="vbtn icon" aria-label="全屏" onclick="viewerFullscreen()">${ico('i-maximize')}</button></div></div>${nav}`;
         prepareViewerVideo(it);
       } else {
         stage.innerHTML=`<img class="viewer-img" id="viewer-img" src="${streamOf(it.id)}" alt="${esc(titleOf(it))}" onclick="this.classList.toggle('zoomed')">${nav}`;

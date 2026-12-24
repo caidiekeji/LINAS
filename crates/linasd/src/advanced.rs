@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::{Path, PathBuf}};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::OnceLock};
 
 use axum::{Extension, Json, extract::{Path as AxPath, Query, State}, http::{HeaderMap, StatusCode}};
 use serde::Deserialize;
@@ -385,6 +385,60 @@ pub async fn browse_seek_project(State(state): State<AppState>, Extension(req): 
 #[serde(deny_unknown_fields)]
 pub struct DiskPowerReq { pub spindown_minutes: i64, pub apm_level: Option<i64> }
 
+async fn disk_power_mode(state: &AppState, disk: &str, trace: &str) -> String {
+    // -n standby 在磁盘已休眠时不会唤醒磁盘，只读取电源状态。
+    let out = priv_exec(state, "smartctl", &["-n".into(), "standby".into(), "-j".into(), format!("/dev/{disk}")], None, trace).await.ok();
+    out.and_then(|o| serde_json::from_str::<Value>(&o.stdout).ok())
+        .and_then(|v| v["power_mode"].as_str().map(|s| s.to_ascii_uppercase()))
+        .unwrap_or_else(|| "ACTIVE".into())
+}
+
+pub async fn wake_disk(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(disk): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "storage.manage")?;
+    if disk.contains('/') || !disk.starts_with("sd") && !disk.starts_with("hd") && !disk.starts_with("vd") && !disk.starts_with("nvme") { return Err(ApiError::field(trace, "disk", "磁盘名称不合法")); }
+    if !Path::new(&format!("/sys/block/{disk}")).exists() { return Err(nf(trace, "磁盘")); }
+    let before = disk_power_mode(&state, &disk, trace).await;
+    let dev = format!("/dev/{disk}");
+    // 读取一个 4K 扇区触发块层按需唤醒，不修改磁盘内容；O_DIRECT 避免污染页缓存。
+    let out = priv_exec(&state, "dd", &["if".into(), dev.clone(), "of".into(), "/dev/null".into(), "bs=4096".into(), "count=1".into(), "iflag=direct".into()], None, trace).await?;
+    if !out.ok { return Err(bad_cmd_error(trace, "唤醒磁盘", &out)); }
+    let after = disk_power_mode(&state, &disk, trace).await;
+    audit_action(&state, &headers, &ctx, "storage.disk.wake", "disk", Some(&disk), json!({"before": before, "after": after})).await;
+    Ok(Json(json!({"disk": disk, "woken": true, "power_mode": after})))
+}
+
+/// 开机/新接入磁盘自动下发已保存的休眠与 APM 策略；按策略 updated_at 幂等执行，避免周期重置休眠计时。
+pub async fn disk_power_tick(state: &AppState) {
+    static APPLIED: OnceLock<tokio::sync::Mutex<HashMap<String, String>>> = OnceLock::new();
+    let applied = APPLIED.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let rows = sqlx::query("SELECT disk_id, spindown_minutes, apm_level, updated_at FROM disk_power_policies").fetch_all(&state.pool).await.unwrap_or_default();
+    for row in rows {
+        let disk = row_str(&row, "disk_id");
+        let version = row_str(&row, "updated_at");
+        if !Path::new(&format!("/sys/block/{disk}")).exists() { continue; }
+        let mut map = applied.lock().await;
+        if map.get(&disk) == Some(&version) { continue; }
+        drop(map);
+        let minutes = row.try_get::<i64, _>("spindown_minutes").unwrap_or(0);
+        let apm = row.try_get::<Option<i64>, _>("apm_level").unwrap_or(None);
+        let dev = format!("/dev/{disk}");
+        let mut ok = true;
+        if minutes > 0 {
+            let seconds = (minutes * 60).to_string();
+            match priv_exec(state, "smartctl", &["-s".into(), format!("standby,{seconds}"), dev.clone()], None, "monitor-disk-power").await {
+                Ok(o) if o.ok => {}
+                other => { ok = false; tracing::warn!(disk = %disk, result = ?other.map(|o| o.stderr), "开机恢复磁盘休眠策略失败"); }
+            }
+        }
+        if let Some(level) = apm {
+            if let Ok(o) = priv_exec(state, "smartctl", &["-s".into(), format!("apm,{level}"), dev], None, "monitor-disk-power").await {
+                if !o.ok { ok = false; tracing::warn!(disk = %disk, stderr = %o.stderr, "恢复磁盘 APM 策略失败"); }
+            }
+        }
+        if ok { applied.lock().await.insert(disk, version); }
+    }
+}
+
 pub async fn list_disk_power(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let mut items = Vec::new();
@@ -395,7 +449,8 @@ pub async fn list_disk_power(State(state): State<AppState>, Extension(req): Exte
             let rotational = std::fs::read_to_string(e.path().join("queue/rotational")).unwrap_or_default().trim() == "1";
             let model = std::fs::read_to_string(e.path().join("device/model")).unwrap_or_default().trim().to_string();
             let row: Option<(i64, Option<i64>)> = sqlx::query_as("SELECT spindown_minutes, apm_level FROM disk_power_policies WHERE disk_id = ?").bind(&name).fetch_optional(&state.pool).await.unwrap_or(None);
-            items.push(json!({"disk": name, "device": format!("/dev/{name}"), "model": model, "rotational": rotational, "spindown_minutes": row.map(|r| r.0).unwrap_or(0), "apm_level": row.and_then(|r| r.1)}));
+            let power_mode = disk_power_mode(&state, &name, trace).await;
+            items.push(json!({"disk": name, "device": format!("/dev/{name}"), "model": model, "rotational": rotational, "spindown_minutes": row.map(|r| r.0).unwrap_or(0), "apm_level": row.and_then(|r| r.1), "power_mode": power_mode, "sleeping": matches!(power_mode.as_str(), "STANDBY" | "SLEEP"), "wakeable": rotational}));
         }
     }
     Ok(Json(json!({"items": items})))
@@ -438,17 +493,21 @@ pub async fn sleep_disk(State(state): State<AppState>, Extension(req): Extension
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CacheDiskReq { pub disk: String }
+pub struct CacheDiskReq { pub disk: String, #[serde(default)] pub tier: String }
 
 pub async fn add_ssd_cache(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(pool): AxPath<String>, NasJson(body): NasJson<CacheDiskReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "storage.manage")?;
     if !pool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { return Err(ApiError::field(trace, "pool", "池名称不合法")); }
     let disk = body.disk.trim_start_matches("/dev/");
     if disk.contains('/') || !Path::new(&format!("/sys/block/{disk}")).exists() { return Err(ApiError::field(trace, "disk", "磁盘不存在")); }
-    let out = priv_exec(&state, "zpool", &["add".into(), pool.clone(), "cache".into(), format!("/dev/{disk}")], None, trace).await?;
+    let tier = if body.tier.is_empty() { "cache".to_string() } else { body.tier.clone() };
+    if !matches!(tier.as_str(), "cache" | "log" | "special") { return Err(ApiError::field(trace, "tier", "tier 支持 cache（L2ARC 读缓存）、log（SLOG 写日志）、special（元数据专用盘）")); }
+    // 专用盘必须整盘且未挂载：日志/特殊 vdev 丢失会导致整池不可用，必须确认是独立 SSD。
+    if !crate::storage::is_physical_disk(&format!("/dev/{disk}")) { return Err(ApiError::field(trace, "disk", "磁盘不存在或不是整块物理盘")); }
+    let out = priv_exec(&state, "zpool", &["add".into(), pool.clone(), tier.clone(), format!("/dev/{disk}")], None, trace).await?;
     if !out.ok { return Err(bad_cmd_error(trace, "添加 SSD 缓存", &out)); }
-    audit_action(&state, &headers, &ctx, "storage.cache.add", "pool", Some(&pool), json!({"disk": disk})).await;
-    Ok(Json(json!({"added": true, "pool": pool, "disk": disk})))
+    audit_action(&state, &headers, &ctx, "storage.cache.add", "pool", Some(&pool), json!({"disk": disk, "tier": tier})).await;
+    Ok(Json(json!({"added": true, "pool": pool, "disk": disk, "tier": tier})))
 }
 
 pub async fn remove_ssd_cache(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath((pool, disk)): AxPath<(String, String)>) -> ApiResult<Json<Value>> {
@@ -465,17 +524,24 @@ pub async fn list_ssd_cache(State(state): State<AppState>, Extension(req): Exten
     let Some(pool) = q.get("pool") else { return Ok(Json(json!({"pool": null, "caches": []}))); };
     if !pool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { return Err(ApiError::field(trace, "pool", "池名称不合法")); }
     let out = priv_exec(&state, "zpool", &["status".into(), "-P".into(), pool.clone()], None, trace).await?;
-    let mut caches = Vec::new();
-    let mut in_cache = false;
+    let mut tiers: HashMap<&str, Vec<String>> = HashMap::new();
+    tiers.insert("cache", Vec::new()); tiers.insert("logs", Vec::new()); tiers.insert("special", Vec::new());
+    let mut current: Option<&str> = None;
     for line in out.stdout.lines() {
         let trimmed = line.trim();
-        if trimmed == "cache" { in_cache = true; continue; }
-        if in_cache {
-            if trimmed.is_empty() { break; }
-            if trimmed.starts_with('/') { caches.push(trimmed.split_whitespace().next().unwrap_or(trimmed).to_string()); }
+        let indent = line.len() - line.trim_start().len();
+        if indent <= 2 {
+            current = match trimmed { "cache" => Some("cache"), "logs" => Some("logs"), "special" => Some("special"), _ if !trimmed.is_empty() => None, _ => current };
+            continue;
+        }
+        if let Some(tier) = current {
+            if trimmed.starts_with('/') {
+                tiers.get_mut(tier).unwrap().push(trimmed.split_whitespace().next().unwrap_or(trimmed).to_string());
+            }
         }
     }
-    Ok(Json(json!({"pool": pool, "caches": caches})))
+    let caches: Vec<String> = ["cache", "logs", "special"].iter().flat_map(|t| tiers.get(t).cloned().unwrap_or_default()).collect();
+    Ok(Json(json!({"pool": pool, "caches": caches, "tiers": tiers, "l2arc": tiers.get("cache"), "slog": tiers.get("logs"), "special": tiers.get("special")})))
 }
 
 // ---------- Sensors, fans and UPS ----------

@@ -5,6 +5,8 @@
       "nginx",
       "chrony",
       "zfsutils-linux",
+      "btrfs-progs",
+      "mdadm",
       "samba",
       "samba-vfs-modules",
       "nfs-kernel-server",
