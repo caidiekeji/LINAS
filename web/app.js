@@ -1,4 +1,5 @@
 'use strict';
+(function(){const m=document.querySelector('meta[name="theme-color"]'); if(m){const v=getComputedStyle(document.documentElement).getPropertyValue('--accent').trim(); if(v) m.setAttribute('content',v);}})();
 const APP_PARAMS = new URLSearchParams(location.search);
 const STANDALONE_APP = window.__LINAS_STANDALONE_APP || '';
 const APP_MODE = APP_PARAMS.get('app') || STANDALONE_APP || '';
