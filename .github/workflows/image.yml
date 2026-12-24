@@ -23,11 +23,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
       - name: Install host build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            mtools dosfstools e2fsprogs parted xz-utils openssl
+            e2fsprogs gzip xz-utils curl dpkg-dev python3 python3-pefile python3-cryptography \
+            mtools dosfstools parted openssl
+
+      - name: Install Python image tooling
+        run: python3 -m pip install --no-cache-dir pefile cryptography
+
+      - name: Cache Debian packages, ZFS modules, and K3s binary
+        uses: actions/cache@v4
+        with:
+          path: |
+            image/.cache/trixie-debs
+            image/.cache/zfs-modules
+            image/.cache/tools/k3s
+          key: linas-img-cache-v2-6.12.122-${{ hashFiles('image/prepare-ci-cache.sh', 'image/profiles.json') }}
 
       - name: Prepare runtime package signing key
         env:
@@ -56,6 +77,7 @@ jobs:
           set -euo pipefail
           cd image/out
           sha256sum -c linas-0.1.0-amd64-minimal-8g.img.gz.sha256
+          sha256sum -c linas-0.1.0-amd64-minimal-8g.img.sha256
           sha256sum -c linas-0.1.0-amd64-installer.iso.sha256
           python3 - <<'PY'
           from pathlib import Path
@@ -79,6 +101,7 @@ jobs:
           path: |
             image/out/linas-0.1.0-amd64-minimal-8g.img.gz
             image/out/linas-0.1.0-amd64-minimal-8g.img.gz.sha256
+            image/out/linas-0.1.0-amd64-minimal-8g.img.sha256
             image/out/linas-0.1.0-amd64-minimal-8g.manifest.txt
           if-no-files-found: error
 
@@ -129,4 +152,5 @@ jobs:
             linas-0.1.0-amd64-installer.iso.sha256 \
             linas-0.1.0-amd64-minimal-8g.img.gz \
             linas-0.1.0-amd64-minimal-8g.img.gz.sha256 \
+            linas-0.1.0-amd64-minimal-8g.img.sha256 \
             linas-0.1.0-amd64-minimal-8g.manifest.txt
