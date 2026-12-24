@@ -14,7 +14,7 @@ use sqlx::Row;
 use crate::{
     AppState,
     error::{ApiError, ApiResult},
-    nas_common::{NasJson, audit_action, bad_cmd_error, get_setting, iso_now, new_id, priv_exec, priv_write_file, put_setting, require_cap, row_str},
+    nas_common::{NasJson, audit_action, bad_cmd_error, get_setting, iso_now, new_id, priv_exec, priv_pipeline, priv_write_file, put_setting, require_cap, row_str},
     request_id::RequestId,
 };
 
@@ -70,6 +70,8 @@ pub struct ApplyReq {
     pub signature_b64: Option<String>,
     #[serde(default)]
     pub preflight_token: Option<String>,
+    #[serde(default = "default_reboot")]
+    pub reboot: bool,
     pub confirm: String,
     #[serde(skip)]
     pub internal_bypass: bool,
@@ -89,6 +91,7 @@ impl Drop for ActiveGuard {
     }
 }
 fn lock_m<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+fn default_reboot() -> bool { true }
 fn valid_bundle_path(dir: &str) -> bool { !dir.is_empty() && (dir.starts_with("/system-data/updates/") || dir.starts_with("/mnt/")) && !dir.contains("..") && !dir.contains(['\n','\r','\0']) && dir.len() <= 512 }
 
 #[derive(Debug, Deserialize)]
@@ -309,7 +312,21 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
         audit_action(&state, &headers, &ctx, "updates.apply.cancelled", "update", Some(&job_id), json!({"target_slot": target_slot, "chunks_written": chunks, "total_chunks": chunks})).await;
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-UPDATE-CANCELLED", "更新已取消", "已停止写入并清理非活动槽位，当前系统槽保持不变"));
     }
+    // Read back the written bytes from the inactive slot and compare with the manifest hash; never switch boot on a corrupt write.
+    let _ = priv_exec(&state, "sync", &[], None, trace).await;
+    let verify = priv_pipeline(&state, json!({"stages":[{"program":"dd","args":[format!("if={target_dev}"),"bs=64M".to_string(),"iflag=count_bytes".to_string(),format!("count={root_size}"),"status=none".to_string()]},{"program":"sha256sum","args":[]}]}), trace).await?;
+    let readback_sha = verify.stdout.split_whitespace().next().unwrap_or("").to_string();
+    if !verify.ok || !readback_sha.eq_ignore_ascii_case(&actual_sha) {
+        let _ = wipe_inactive_slot(&state, &target_dev, trace).await;
+        audit_action(&state, &headers, &ctx, "updates.apply.verify_failed", "update", Some(&job_id), json!({"target_slot": target_slot, "expected_sha256": actual_sha, "readback_sha256": readback_sha, "stderr": verify.stderr.chars().take(200).collect::<String>()})).await;
+        return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-READBACK", "目标槽读回校验失败", "写入内容与镜像 SHA-256 不一致，已清理非活动槽并保持当前系统槽运行"));
+    }
     { *lock_m(&phase) = "switching".into(); }
+    // Stop applications and VMs, recording a restore manifest consumed on the next boot (also after rollback).
+    let (stopped_containers, stopped_vms) = stop_runtime_services(&state, trace).await;
+    let restore_path = "/system-data/update-restore.json";
+    let restore_doc = json!({"containers": stopped_containers, "vms": stopped_vms, "created_at": iso_now(), "version": version});
+    let _ = tokio::fs::write(restore_path, serde_json::to_string_pretty(&restore_doc).unwrap_or_default()).await;
     // Mount both ESPs and install the new UKI under both slot names.
     let mount_a = if Path::new("/boot/efi/EFI/BOOT").is_dir() { true } else { priv_exec(&state, "mount", &["/dev/disk/by-partlabel/LINAS_ESP_A".into(), "/boot/efi".into()], None, trace).await.map(|o| o.ok).unwrap_or(false) };
     if !mount_a { return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-UPDATE-ESP", "无法挂载 ESP A", "更新未写入启动项")); }
@@ -319,12 +336,62 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
     }
     let _ = priv_exec(&state, "sync", &[], None, trace).await;
     let now = iso_now(); let id = new_id();
-    let pending = json!({"version": version, "from_version": current_version(), "target_slot": target_slot, "backup_dir": backup_dir, "created_at": now, "attempts": 0, "manifest": manifest});
+    let pending = json!({"version": version, "from_version": current_version(), "target_slot": target_slot, "backup_dir": backup_dir, "created_at": now, "attempts": 0, "manifest": manifest, "stopped_containers": stopped_containers, "stopped_vms": stopped_vms});
     tokio::fs::write("/system-data/update-pending.json", serde_json::to_string_pretty(&pending).unwrap_or_default()).await.map_err(|_| internal(trace))?;
     sqlx::query("INSERT INTO update_history (id, version, from_version, target_slot, status, payload_sha256, message, created_at, updated_at) VALUES (?, ?, ?, ?, 'installed', ?, ?, ?, ?)")
         .bind(&id).bind(&version).bind(current_version()).bind(target_slot).bind(&actual_sha).bind("等待重启进入新槽位并进行健康确认").bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "updates.apply", "update", Some(&id), json!({"version": version, "target_slot": target_slot})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id": id, "version": version, "target_slot": target_slot, "restart_required": true, "signed": true}))))
+    audit_action(&state, &headers, &ctx, "updates.apply", "update", Some(&id), json!({"version": version, "target_slot": target_slot, "stopped_containers": stopped_containers.len(), "stopped_vms": stopped_vms.len()})).await;
+    let mut reboot_requested = false;
+    if body.reboot {
+        match priv_exec(&state, "systemctl", &["reboot".into(), "--no-block".into()], None, trace).await { Ok(out) if out.ok => reboot_requested = true, Ok(out) => tracing::error!(stderr = %out.stderr, "请求重启失败，更新已写槽但需手动重启"), Err(error) => tracing::error!(error = ?error, "请求重启调用失败，更新已写槽但需手动重启") }
+    }
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "version": version, "target_slot": target_slot, "restart_required": true, "reboot_requested": reboot_requested, "signed": true, "stopped_containers": stopped_containers, "stopped_vms": stopped_vms, "readback_verified": true}))))
+}
+
+async fn stop_runtime_services(state: &AppState, trace: &str) -> (Vec<String>, Vec<String>) {
+    let mut containers: Vec<String> = Vec::new();
+    if let Ok(out) = priv_exec(state, "docker", &["ps".into(), "--filter".into(), "label=io.linas.managed=true".into(), "--format".into(), "{{.Names}}".into()], None, trace).await {
+        if out.ok {
+            for name in out.stdout.lines().map(str::trim).filter(|n| !n.is_empty()) {
+                match priv_exec(state, "docker", &["stop".into(), "--time".into(), "20".into(), name.to_string()], None, trace).await {
+                    Ok(o) if o.ok => containers.push(name.to_string()),
+                    Ok(o) => tracing::warn!(container = name, stderr = %o.stderr, "停止应用容器失败，继续切换"),
+                    Err(error) => tracing::warn!(container = name, error = ?error, "停止应用容器调用失败，继续切换"),
+                }
+            }
+        }
+    }
+    let running_vms: Vec<String> = sqlx::query_scalar("SELECT name FROM vms WHERE state IN ('running','paused')").fetch_all(&state.pool).await.unwrap_or_default();
+    let mut vms: Vec<String> = Vec::new();
+    for name in running_vms {
+        let domain = format!("linas-{name}");
+        match priv_exec(state, "virsh", &["-c".into(), "qemu:///system".into(), "shutdown".into(), domain.clone()], None, trace).await {
+            Ok(o) if o.ok => {
+                let mut off = false;
+                for _ in 0..15 { tokio::time::sleep(Duration::from_secs(2)).await; if let Ok(st) = priv_exec(state, "virsh", &["-c".into(), "qemu:///system".into(), "domstate".into(), domain.clone()], None, trace).await { if st.ok && st.stdout.contains("shut off") { off = true; break; } } }
+                if !off { let _ = priv_exec(state, "virsh", &["-c".into(), "qemu:///system".into(), "destroy".into(), domain.clone()], None, trace).await; }
+                vms.push(name);
+            }
+            Ok(o) => tracing::warn!(vm = %name, stderr = %o.stderr, "优雅关闭虚拟机失败，继续切换"),
+            Err(error) => tracing::warn!(vm = %name, error = ?error, "关闭虚拟机调用失败，继续切换"),
+        }
+    }
+    (containers, vms)
+}
+
+async fn restore_runtime_once(state: &AppState) {
+    let path = "/system-data/update-restore.json";
+    let Ok(raw) = tokio::fs::read_to_string(path).await else { return; };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else { let _ = tokio::fs::remove_file(path).await; return; };
+    let trace = new_id();
+    let mut failed = false;
+    for name in doc["containers"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+        match priv_exec(state, "docker", &["start".into(), name.to_string()], None, &trace).await { Ok(o) if o.ok => tracing::info!(container = name, "已恢复应用容器"), _ => { failed = true; tracing::warn!(container = name, "恢复应用容器失败"); } }
+    }
+    for name in doc["vms"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+        match priv_exec(state, "virsh", &["-c".into(), "qemu:///system".into(), "start".into(), format!("linas-{name}")], None, &trace).await { Ok(o) if o.ok => tracing::info!(vm = name, "已恢复虚拟机"), _ => { failed = true; tracing::warn!(vm = name, "恢复虚拟机失败"); } }
+    }
+    if !failed { let _ = tokio::fs::remove_file(path).await; }
 }
 
 async fn wipe_inactive_slot(state: &AppState, target_dev: &str, trace: &str) -> ApiResult<()> {
@@ -372,19 +439,23 @@ pub async fn rollback(State(state): State<AppState>, Extension(req): Extension<R
 
 pub async fn tick(state: &AppState) {
     auto_update_tick(state).await;
+    restore_runtime_once(state).await;
     let pending_path = "/system-data/update-pending.json";
     let Ok(raw) = std::fs::read_to_string(pending_path) else { return; };
     let Ok(mut pending) = serde_json::from_str::<Value>(&raw) else { return; };
     let (slot, _) = slot_from_cmdline();
     let target = pending["target_slot"].as_str().unwrap_or("");
-    let created = pending["created_at"].as_str().unwrap_or("");
-    let created_at = chrono::DateTime::parse_from_rfc3339(created).ok().map(|d| d.with_timezone(&chrono::Utc));
+    let created = pending["created_at"].as_str().unwrap_or("").to_string();
+    let created_at = chrono::DateTime::parse_from_rfc3339(&created).ok().map(|d| d.with_timezone(&chrono::Utc));
     if slot == target && current_version() == pending["version"].as_str().unwrap_or("") {
         if pending["status"].as_str().is_none() {
             pending["status"] = json!("health_check");
+            pending["health_started_at"] = json!(iso_now());
             let _ = tokio::fs::write(pending_path, pending.to_string()).await;
         }
-        let expired = created_at.is_some_and(|t| chrono::Utc::now().signed_duration_since(t).num_seconds() > 600);
+        let health_started = pending["health_started_at"].as_str().map(str::to_string).unwrap_or_else(|| created.clone());
+        let health_at = chrono::DateTime::parse_from_rfc3339(&health_started).ok().map(|d| d.with_timezone(&chrono::Utc)).or(created_at);
+        let expired = health_at.is_some_and(|t| chrono::Utc::now().signed_duration_since(t).num_seconds() > 600);
         if expired {
             let _ = rollback_from_background(state).await;
         }

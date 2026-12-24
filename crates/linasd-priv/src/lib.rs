@@ -154,7 +154,7 @@ impl PrivService {
         let n = spec.len();
         for (i, st) in spec.iter().enumerate() {
             let allowed = if i == 0 { matches!(st.program.as_str(), "zfs" | "tar" | "dd" | "ssh") }
-                else if i == n - 1 { matches!(st.program.as_str(), "ssh" | "zfs" | "pv") }
+                else if i == n - 1 { matches!(st.program.as_str(), "ssh" | "zfs" | "pv" | "sha256sum") }
                 else { st.program == "pv" };
             if !allowed { return Err(PrivError::InvalidArgument(format!("管道阶段 {} 不允许程序 {}", i, st.program))); }
             if st.args.len() > 64 || st.args.iter().any(|a| a.len() > 4096 || a.contains('\0')) { return Err(PrivError::InvalidArgument("管道参数不合法".into())); }
@@ -167,15 +167,17 @@ impl PrivService {
         };
         use std::process::Stdio; use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut children = Vec::with_capacity(n);
+        let capture_last = spec[n - 1].program == "sha256sum";
         for (i, st) in spec.iter().enumerate() {
             let exe = resolve(&st.program)?;
             let mut cmd = tokio::process::Command::new(exe);
             cmd.args(&st.args).env("LC_ALL", "C").kill_on_drop(true)
                 .stdin(if i == 0 { Stdio::null() } else { Stdio::piped() })
-                .stdout(if i == n - 1 { Stdio::null() } else { Stdio::piped() })
+                .stdout(if i == n - 1 { if capture_last { Stdio::piped() } else { Stdio::null() } } else { Stdio::piped() })
                 .stderr(Stdio::piped());
             children.push(cmd.spawn().map_err(|e| PrivError::Dependency(format!("无法启动 {}: {e}", st.program)))?);
         }
+        let mut last_stdout = String::new();
         let mut links = Vec::new();
         for i in 0..n - 1 {
             let mut out = children[i].stdout.take().ok_or_else(|| PrivError::Io("缺少上游 stdout".into()))?;
@@ -198,10 +200,11 @@ impl PrivService {
             (codes, err_texts)
         };
         let (codes, err_texts) = tokio::time::timeout(Duration::from_secs(6 * 3600), wait_all).await.map_err(|_| PrivError::Dependency("管道执行超时".into()))?;
+        if capture_last { if let Some(mut out) = children[n - 1].stdout.take() { let mut buf = Vec::new(); let _ = out.read_to_end(&mut buf).await; last_stdout = String::from_utf8_lossy(&buf).trim().to_string(); } }
         let ok = codes.iter().all(|c| *c == 0);
         // SSH 的退出码能反映远端结果；pv 可能被上游提前关闭，但上游失败时整体失败。
         let stderr = err_texts.into_iter().enumerate().filter(|(_, s)| !s.trim().is_empty()).map(|(i, s)| format!("[{}] {}", spec[i].program, s.trim())).collect::<Vec<_>>().join("\n");
-        Ok(json!({"ok": ok, "status": if ok { 0 } else { 1 }, "codes": codes, "stdout": "", "stderr": stderr}).to_string())
+        Ok(json!({"ok": ok, "status": if ok { 0 } else { 1 }, "codes": codes, "stdout": last_stdout, "stderr": stderr}).to_string())
     }
 
     async fn execute_program(
