@@ -149,7 +149,7 @@ pub async fn record_security_event(state: &AppState, event_type: &str, severity:
     if let Value::Object(ref mut map) = details { map.insert("event_type".into(), json!(event_type)); }
     let _ = sqlx::query("INSERT INTO alerts (id, rule_id, severity, state, resource_type, resource_id, summary, details, occurrence_count, first_seen_at, last_seen_at, created_at, updated_at) VALUES (?, ?, ?, 'active', 'security_event', ?, ?, ?, 1, ?, ?, ?, ?)")
         .bind(&id).bind(&rule_id).bind(severity).bind(resource_key).bind(summary).bind(details.to_string()).bind(&now).bind(&now).bind(&now).bind(&now).execute(&state.pool).await;
-    crate::ops_ext::notify_event(state, severity, summary, &details.to_string()).await;
+    crate::ops_ext::notify_event_categorized(state, severity, "security", Some(&format!("security:{event_type}:{resource_key}")), Some("security_event"), Some(resource_key), summary, &details.to_string()).await;
 }
 
 pub async fn detect_auth_failure(state: &AppState, user_id: Option<&str>, source_ip: &str) {

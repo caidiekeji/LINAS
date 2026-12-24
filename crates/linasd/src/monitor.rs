@@ -206,11 +206,8 @@ pub async fn evaluate_threshold(state: &AppState, rule_id: &str, resource_type: 
             let inserted = sqlx::query("INSERT INTO alerts (id, rule_id, severity, state, resource_type, resource_id, summary, details, occurrence_count, first_seen_at, last_seen_at, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, 1, ?, ?, ?, ?)")
                 .bind(new_id()).bind(rule_id).bind(severity).bind(resource_type).bind(resource_id).bind(summary).bind(details.to_string()).bind(&now).bind(&now).bind(&now).bind(&now).execute(&state.pool).await.is_ok();
             if inserted {
-                let mw: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'maintenance_window'").fetch_optional(&state.pool).await.ok().flatten();
-                let mw_val: Option<Value> = mw.and_then(|v| serde_json::from_str(&v).ok());
-                if !crate::ops_ext::maintenance_active(&mw_val) {
-                    crate::ops_ext::notify_event(state, severity, summary, &details.to_string()).await;
-                }
+                // 维护窗口内的站内落库与外部渠道静音统一由通知分发器处理（A-93/D-21）。
+                crate::ops_ext::notify_event(state, severity, summary, &details.to_string()).await;
             }
         }
     } else {

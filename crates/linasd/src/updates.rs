@@ -42,6 +42,7 @@ async fn blkid_partuuid(state: &AppState, label: &str, trace: &str) -> String {
 
 const ESP_LINUX_DIR: &str = "/boot/efi/EFI/LINUX";
 const UPDATE_PENDING_PATH: &str = "/system-data/update-pending.json";
+const UPDATE_LAST_SNAPSHOT_PATH: &str = "/system-data/update-last-snapshot.json";
 
 fn normalize_slot(slot: &str) -> &'static str {
     if slot.eq_ignore_ascii_case("B") { "B" } else { "A" }
@@ -477,6 +478,10 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
     let now = iso_now(); let id = new_id();
     let pending = json!({"id": id, "version": version, "from_version": current_version(), "from_slot": active_slot, "target_slot": target_slot, "backup_dir": backup_dir, "created_at": now, "attempts": 0, "boot_tries": 3, "config_snapshot_id": config_snapshot_id, "config_snapshot_skipped": body.skip_config_snapshot, "manifest": manifest, "stopped_containers": stopped_containers, "stopped_vms": stopped_vms});
     tokio::fs::write("/system-data/update-pending.json", serde_json::to_string_pretty(&pending).unwrap_or_default()).await.map_err(|_| internal(trace))?;
+    if let Some(sid) = &config_snapshot_id {
+        let pointer = json!({"snapshot_id": sid, "version": version, "target_slot": target_slot, "created_at": iso_now()});
+        let _ = tokio::fs::write(UPDATE_LAST_SNAPSHOT_PATH, serde_json::to_string_pretty(&pointer).unwrap_or_default()).await;
+    }
     sqlx::query("INSERT INTO update_history (id, version, from_version, target_slot, status, payload_sha256, message, created_at, updated_at) VALUES (?, ?, ?, ?, 'installed', ?, ?, ?, ?)")
         .bind(&id).bind(&version).bind(current_version()).bind(target_slot).bind(&actual_sha).bind("等待重启进入新槽位；启动计数 3 次，健康通过后自动确认").bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
     audit_action(&state, &headers, &ctx, "updates.apply", "update", Some(&id), json!({"version": version, "target_slot": target_slot, "stopped_containers": stopped_containers.len(), "stopped_vms": stopped_vms.len(), "config_snapshot_id": config_snapshot_id, "config_snapshot_skipped": body.skip_config_snapshot})).await;
@@ -627,17 +632,35 @@ pub async fn rollback(State(state): State<AppState>, Extension(req): Extension<R
     if existing_slot_uki_files(&from_slot).is_empty() {
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-UPDATE-NO-PREVIOUS", "当前无可回滚版本", format!("槽位 {from_slot} 缺少可启动的 UKI 文件")));
     }
+    // A-98：手动回滚先回灌更新前自动配置快照；失败则中止，避免只切槽不恢复配置。
+    // 已确认更新时 pending 已被移除，从最近一次成功写入槽位的快照指针恢复。
+    let snapshot_id: Option<String> = if let Some(sid) = pending["config_snapshot_id"].as_str() {
+        Some(sid.to_string())
+    } else if pending.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+        None
+    } else {
+        std::fs::read_to_string(UPDATE_LAST_SNAPSHOT_PATH).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).and_then(|v| v["snapshot_id"].as_str().map(str::to_string))
+    };
+    let mut config_snapshot_restored: Option<Value> = None;
+    if let Some(snapshot_id) = snapshot_id.as_deref() {
+        match crate::config_backup::restore_update_snapshot(&state, snapshot_id).await {
+            Ok(v) => { config_snapshot_restored = Some(v); }
+            Err(error) => return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-SNAPSHOT-RESTORE", "更新前配置快照恢复失败", format!("已中止回滚，启动项未修改：{}", error.chars().take(180).collect::<String>()))),
+        }
+    }
     if let Some(target) = pending["target_slot"].as_str() {
         if normalize_slot(target) != normalize_slot(&from_slot) { remove_slot_boot_files(&state, target, trace).await; }
     }
     write_loader_default(&state, &from_slot, trace).await?;
     let backup = "/system-data/update-rollback/loader.conf";
     let _ = std::fs::remove_file("/system-data/update-pending.json");
+    let _ = std::fs::remove_file(UPDATE_LAST_SNAPSHOT_PATH);
     let now = iso_now();
-    let _ = sqlx::query("UPDATE update_history SET status = 'rolled_back', message = '已手动回滚并恢复上一版启动文件', updated_at = ? WHERE status IN ('installed', 'health_check', 'success')").bind(&now).execute(&state.pool).await;
-    audit_action(&state, &headers, &ctx, "updates.rollback", "update", pending["id"].as_str(), json!({"backup": backup, "to_slot": from_slot})).await;
+    let message = if config_snapshot_restored.is_some() { "已手动回滚：恢复更新前配置快照与上一版启动文件" } else { "已手动回滚并恢复上一版启动文件（无配置快照可恢复）" };
+    let _ = sqlx::query("UPDATE update_history SET status = 'rolled_back', message = ?, updated_at = ? WHERE status IN ('installed', 'health_check', 'success')").bind(message).bind(&now).execute(&state.pool).await;
+    audit_action(&state, &headers, &ctx, "updates.rollback", "update", pending["id"].as_str(), json!({"backup": backup, "to_slot": from_slot, "config_snapshot_id": snapshot_id, "config_snapshot_restored": config_snapshot_restored.is_some()})).await;
     let _ = priv_exec(&state, "systemctl", &["reboot".into(), "--no-block".into()], None, trace).await;
-    Ok(Json(json!({"rolled_back": true, "reboot_requested": true})))
+    Ok(Json(json!({"rolled_back": true, "reboot_requested": true, "to_slot": from_slot, "config_snapshot_id": snapshot_id, "config_snapshot_restored": config_snapshot_restored})))
 }
 
 pub async fn tick(state: &AppState) {

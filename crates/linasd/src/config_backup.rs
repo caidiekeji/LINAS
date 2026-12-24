@@ -251,8 +251,13 @@ pub async fn release_restore_protection(State(state): State<AppState>, Extension
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApplyReq { pub confirm: String, #[serde(default)] pub current_password: Option<String> }
+fn bind_doc_value<'q>(q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>, v: &'q Value) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+    match v { Value::Null => q.bind(None::<String>), Value::String(s) => q.bind(s.as_str()), Value::Number(n) => q.bind(n.to_string()), Value::Bool(b) => q.bind(if *b { "1" } else { "0" }), _ => q.bind(None::<String>) }
+}
+
 async fn insert_doc_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, doc: &Value) -> Result<(), String> {
     let tables=doc["tables"].as_object().ok_or("缺少 tables")?;
+    let includes_sensitive = doc["include_sensitive"].as_bool()==Some(true);
     for (table, data) in tables {
         if !TABLES.contains(&table.as_str()) { return Err(format!("不允许的表：{table}")); }
         let cols: Vec<String> = data["columns"].as_array().ok_or("缺少 columns")?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
@@ -260,6 +265,47 @@ async fn insert_doc_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, doc: &Value
         let actual_cols: Vec<String> = actual.iter().map(|r| row_str(r,"name")).collect();
         for c in &cols { if !actual_cols.contains(c) { return Err(format!("表 {table} 不存在列 {c}")); } }
         let rows=data["rows"].as_array().ok_or("缺少 rows")?;
+        let missing: Vec<String> = actual_cols.iter().filter(|c| !cols.contains(c)).cloned().collect();
+        let has_id = actual_cols.iter().any(|c| c=="id") && cols.iter().any(|c| c=="id");
+        if !includes_sensitive && has_id && !missing.is_empty() {
+            // 非敏感快照未包含口令/密钥等列：按主键原地更新备份中存在的行，缺失列保持现状；
+            // 备份中不存在的行再删除，避免 DELETE+INSERT 把敏感字段清空。
+            let set_sql = format!("UPDATE {table} SET {} WHERE id = ?", cols.iter().filter(|c| c.as_str()!="id").map(|c| format!("\"{c}\" = ?")).collect::<Vec<_>>().join(", "));
+            let insert_sql = format!("INSERT OR REPLACE INTO {table} ({}) VALUES ({})", cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(","), vec!["?"; cols.len()].join(","));
+            let mut keep_ids: Vec<String> = Vec::new();
+            for row in rows {
+                let obj=row.as_object().ok_or("行必须为对象")?;
+                let vals: Vec<Value> = cols.iter().map(|c| obj.get(c).cloned().unwrap_or(Value::Null)).collect();
+                let id_val = obj.get("id").cloned().unwrap_or(Value::Null);
+                let id_str = match &id_val { Value::String(s)=>s.clone(), Value::Number(n)=>n.to_string(), _=>return Err(format!("表 {table} 存在缺少主键 id 的行")) };
+                keep_ids.push(id_str.clone());
+                let mut q=sqlx::query(&set_sql);
+                for (c,v) in cols.iter().zip(vals.iter()) { if c.as_str()=="id" { continue; } q=bind_doc_value(q,v); }
+                q=q.bind(id_str.as_str());
+                let res=q.execute(&mut **tx).await.map_err(|e| format!("更新 {table} 失败：{e}"))?;
+                if res.rows_affected()==0 {
+                    let mut ins=sqlx::query(&insert_sql);
+                    for v in &vals { ins=bind_doc_value(ins,v); }
+                    ins.execute(&mut **tx).await.map_err(|e| format!("写入 {table} 失败：{e}"))?;
+                }
+            }
+            // 删除快照中不存在的行（分批避免 SQLite 绑定参数上限）。
+            if keep_ids.is_empty() {
+                sqlx::query(&format!("DELETE FROM {table}")).execute(&mut **tx).await.map_err(|e| e.to_string())?;
+            } else {
+                let existing: Vec<String> = sqlx::query_scalar(&format!("SELECT id FROM {table}")).fetch_all(&mut **tx).await.map_err(|e| e.to_string())?;
+                for chunk in existing.chunks(400) {
+                    let ids: Vec<&String> = chunk.iter().filter(|id| !keep_ids.contains(id)).collect();
+                    if ids.is_empty() { continue; }
+                    let ph=vec!["?"; ids.len()].join(",");
+                    let del_sql=format!("DELETE FROM {table} WHERE id IN ({ph})");
+                    let mut q=sqlx::query(&del_sql);
+                    for id in ids { q=q.bind(id.as_str()); }
+                    q.execute(&mut **tx).await.map_err(|e| format!("清理 {table} 旧行失败：{e}"))?;
+                }
+            }
+            continue;
+        }
         if !cols.is_empty() { sqlx::query(&format!("DELETE FROM {table}")).execute(&mut **tx).await.map_err(|e| e.to_string())?; }
         for row in rows {
             let obj=row.as_object().ok_or("行必须为对象")?;
@@ -267,12 +313,31 @@ async fn insert_doc_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, doc: &Value
             let placeholders=vec!["?";cols.len()].join(",");
             let sql=format!("INSERT OR REPLACE INTO {table} ({}) VALUES ({placeholders})", cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(","));
             let mut q=sqlx::query(&sql);
-            for v in vals { q=q.bind(match v { Value::Null=>None, Value::String(s)=>Some(s), Value::Number(n)=>Some(n.to_string()), Value::Bool(b)=>Some(if b {"1".into()} else {"0".into()}), _=>None }); }
+            for v in &vals { q=bind_doc_value(q,v); }
             q.execute(&mut **tx).await.map_err(|e| format!("写入 {table} 失败：{e}"))?;
         }
     }
     Ok(())
 }
+
+/// A-98：手动更新回滚时回灌更新前自动创建的非敏感配置快照；敏感列按主键保留当前值。
+pub async fn restore_update_snapshot(state: &AppState, snapshot_id: &str) -> Result<Value, String> {
+    let row = sqlx::query("SELECT path, status FROM config_backups WHERE id = ? AND kind = 'update'")
+        .bind(snapshot_id).fetch_optional(&state.pool).await.map_err(|e| e.to_string())?
+        .ok_or_else(|| "更新前配置快照不存在".to_string())?;
+    if row_str(&row, "status") == "deleted" { return Err("更新前配置快照已过期清理".into()); }
+    let path = row_str(&row, "path");
+    let raw = tokio::fs::read(&path).await.map_err(|e| format!("读取配置快照失败：{e}"))?;
+    let doc: Value = serde_json::from_slice(&raw).map_err(|e| format!("配置快照格式无效：{e}"))?;
+    validate_doc(&doc)?;
+    if doc["include_sensitive"].as_bool() == Some(true) { return Err("更新前快照不得包含敏感项".into()); }
+    let mut tx = state.pool.begin().await.map_err(|e| e.to_string())?;
+    insert_doc_tx(&mut tx, &doc).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    let tables = doc["tables"].as_object().map(|m| m.len()).unwrap_or(0);
+    Ok(json!({"snapshot_id": snapshot_id, "tables": tables, "sensitive_columns_preserved": true}))
+}
+
 pub async fn apply_restore(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<ApplyReq>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"backup.manage")?; check_owner(&ctx,t)?;
     if body.confirm != "RESTORE CONFIG" { return Err(ApiError::field(t,"confirm","请输入 RESTORE CONFIG 确认")); }

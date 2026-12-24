@@ -1,11 +1,12 @@
 use axum::{
     Extension, Json,
-    extract::{Path as AxPath, State},
+    extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use sha2::Sha256;
 use sqlx::Row;
 
@@ -80,12 +81,94 @@ async fn send_notification_row(state: &AppState, row: &sqlx::sqlite::SqliteRow, 
 
 fn severity_rank(s: &str) -> u8 { match s { "critical" => 3, "warning" => 2, "info" => 1, _ => 0 } }
 
-pub async fn notify_event(state: &AppState, severity: &str, title: &str, body: &str) {
-    let rows = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE enabled = 1").fetch_all(&state.pool).await.unwrap_or_default();
+fn maintenance_scope_matches(win: &Value, category: &str) -> bool {
+    if win["suppress_alerts"].as_bool() == Some(false) { return false; }
+    let scope = win["scope"].as_str().unwrap_or("all");
+    scope == "all" || scope == category
+}
+
+fn window_is_active(win: &Value) -> bool {
+    let s = win["start_at"].as_str().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
+    let e = win["end_at"].as_str().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
+    match (s, e) { (Some(s), Some(e)) => { let now = chrono::Utc::now(); now >= s && now <= e } _ => false }
+}
+
+/// 返回当前对某类告警生效的维护窗口（支持新数组 `maintenance_windows` 与旧单窗口 `maintenance_window`）。
+pub async fn active_maintenance_for(state: &AppState, category: &str) -> Option<Value> {
+    if let Some(raw) = get_setting(state, "maintenance_windows").await {
+        if let Ok(Value::Array(list)) = serde_json::from_str::<Value>(&raw) {
+            for w in list {
+                if w["cancelled_at"].is_null() && window_is_active(&w) && maintenance_scope_matches(&w, category) { return Some(w); }
+            }
+        }
+    }
+    let raw = get_setting(state, "maintenance_window").await?;
+    let w: Value = serde_json::from_str(&raw).ok()?;
+    if window_is_active(&w) && maintenance_scope_matches(&w, category) { Some(w) } else { None }
+}
+
+/// A-93/D-21：统一通知入口：写入每用户站内通知（维护窗口内标记 muted 仍落库），再按维护/豁免规则投递外部渠道。
+pub async fn notify_event_categorized(state: &AppState, severity: &str, category: &str, dedupe_key: Option<&str>, resource_type: Option<&str>, resource_id: Option<&str>, title: &str, body: &str) {
+    // critical 安全事件与 UPS 低电量必须穿透维护窗口。
+    let exempt = severity == "critical" && matches!(category, "security" | "ups");
+    let muted_window = if exempt { None } else { active_maintenance_for(state, category).await };
+    let muted_id = muted_window.as_ref().map(|w| w["id"].as_str().unwrap_or("legacy").to_string());
+    let now = chrono::Utc::now();
+    if let Some(key) = dedupe_key {
+        let cutoff = (now - chrono::Duration::minutes(15)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let dup: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM user_notifications WHERE dedupe_key = ? AND created_at >= ?").bind(key).bind(&cutoff).fetch_one(&state.pool).await.unwrap_or(0);
+        if dup > 0 { return; }
+    }
+    let now_s = iso_now();
+    let users: Vec<String> = sqlx::query_scalar("SELECT id FROM users WHERE status = 'active'").fetch_all(&state.pool).await.unwrap_or_default();
+    for uid in users {
+        let _ = sqlx::query("INSERT INTO user_notifications (id, user_id, severity, category, title, body, resource_type, resource_id, dedupe_key, state, muted_by_maintenance, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?)")
+            .bind(new_id()).bind(&uid).bind(severity).bind(category).bind(title).bind(body).bind(resource_type).bind(resource_id).bind(dedupe_key).bind(&muted_id).bind(&now_s)
+            .execute(&state.pool).await;
+    }
+    if muted_id.is_some() {
+        // 维护窗口内仅保留站内记录，不发送邮件/Webhook 等外部渠道。
+        return;
+    }
+    let rows = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE enabled = 1 AND kind IN ('webhook', 'email')").fetch_all(&state.pool).await.unwrap_or_default();
     for row in rows {
         if severity_rank(severity) < severity_rank(&row_str(&row, "min_severity")) { continue; }
         let _ = send_notification_row(state, &row, severity, title, body).await;
     }
+}
+
+pub async fn notify_event(state: &AppState, severity: &str, title: &str, body: &str) {
+    notify_event_categorized(state, severity, "system", None, None, None, title, body).await;
+}
+
+pub async fn list_user_notifications(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
+    let trace = &req.0;
+    let limit = q.get("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(50).clamp(1, 200);
+    let unread = matches!(q.get("unread").map(String::as_str), Some("1" | "true"));
+    let severity = q.get("severity").map(String::as_str).filter(|s| matches!(*s, "info" | "warning" | "critical"));
+    let rows = sqlx::query("SELECT id, severity, category, title, body, resource_type, resource_id, state, muted_by_maintenance, created_at, read_at FROM user_notifications WHERE user_id = ? AND (? = 0 OR state = 'unread') AND (? IS NULL OR severity = ?) ORDER BY created_at DESC LIMIT ?")
+        .bind(&ctx.user.id).bind(if unread { 1 } else { 0 }).bind(severity).bind(severity).bind(limit).fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let unread_count: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM user_notifications WHERE user_id = ? AND state = 'unread'").bind(&ctx.user.id).fetch_one(&state.pool).await.unwrap_or(0);
+    let items: Vec<Value> = rows.iter().map(|r| json!({"id":row_str(r,"id"),"severity":row_str(r,"severity"),"category":row_str(r,"category"),"title":row_str(r,"title"),"body":row_str(r,"body"),"resource_type":row_opt_str(r,"resource_type"),"resource_id":row_opt_str(r,"resource_id"),"state":row_str(r,"state"),"muted_by_maintenance":row_opt_str(r,"muted_by_maintenance"),"created_at":row_str(r,"created_at"),"read_at":row_opt_str(r,"read_at")})).collect();
+    Ok(Json(json!({"items": items, "unread_count": unread_count})))
+}
+
+pub async fn mark_user_notification_read(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0;
+    let now = iso_now();
+    let res = sqlx::query("UPDATE user_notifications SET state = 'read', read_at = ? WHERE id = ? AND user_id = ? AND state = 'unread'").bind(&now).bind(&id).bind(&ctx.user.id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    if res.rows_affected() == 0 {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM user_notifications WHERE id = ? AND user_id = ?").bind(&id).bind(&ctx.user.id).fetch_one(&state.pool).await.unwrap_or(0);
+        if exists == 0 { return Err(nf(trace, "通知")); }
+    }
+    Ok(Json(json!({"id": id, "state": "read", "read_at": now})))
+}
+
+pub async fn mark_all_user_notifications_read(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0;
+    let now = iso_now();
+    let res = sqlx::query("UPDATE user_notifications SET state = 'read', read_at = ? WHERE user_id = ? AND state = 'unread'").bind(&now).bind(&ctx.user.id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    Ok(Json(json!({"marked": res.rows_affected(), "read_at": now})))
 }
 
 pub async fn list_notifications(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
@@ -282,7 +365,7 @@ async fn run_scan(state: AppState, id: String, path: String) {
             let now = iso_now();
             let _ = sqlx::query("UPDATE security_scans SET status = 'completed', infected = ?, threats_json = ?, finished_at = ?, updated_at = ? WHERE id = ?")
                 .bind(moved).bind(Value::Array(threats.clone()).to_string()).bind(&now).bind(&now).bind(&id).execute(&state.pool).await;
-            if !threats.is_empty() { notify_event(&state, "critical", "ClamAV 发现威胁", &format!("扫描 {path} 发现 {} 个威胁，已隔离 {moved} 个文件", threats.len())).await; }
+            if !threats.is_empty() { notify_event_categorized(&state, "critical", "security", Some(&format!("clamav:{id}")), Some("security_scan"), Some(&id), "ClamAV 发现威胁", &format!("扫描 {path} 发现 {} 个威胁，已隔离 {moved} 个文件", threats.len())).await; }
         }
         Ok(o) => {
             let now = iso_now();
@@ -397,29 +480,161 @@ pub struct MaintenanceReq { pub start_at: String, pub end_at: String, pub reason
 
 pub async fn get_system_modes(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
-    let mw: Option<Value> = get_setting(&state, "maintenance_window").await.and_then(|v| serde_json::from_str(&v).ok());
+    let windows = load_maintenance_windows(&state, trace).await?;
+    let any_active = windows.iter().find(|w| w["cancelled_at"].is_null() && window_is_active(w)).cloned();
+    let upcoming = windows.iter().find(|w| w["cancelled_at"].is_null() && !window_is_active(w) && w["end_at"].as_str().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).is_some_and(|e| e > chrono::Utc::now())).cloned();
     let offline = get_setting(&state, "offline_mode").await.as_deref() == Some("true");
     let auto_update = get_setting(&state, "auto_update_enabled").await.as_deref() == Some("true");
-    Ok(Json(json!({"maintenance_window": mw, "offline_mode": offline, "auto_update_enabled": auto_update})))
+    let legacy = any_active.clone().or(upcoming);
+    Ok(Json(json!({"maintenance_window": legacy, "maintenance_windows": windows, "active_maintenance": any_active, "offline_mode": offline, "auto_update_enabled": auto_update})))
+}
+
+async fn load_maintenance_windows(state: &AppState, trace: &str) -> ApiResult<Vec<Value>> {
+    let mut windows: Vec<Value> = get_setting(state, "maintenance_windows").await.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    if let Some(raw) = get_setting(state, "maintenance_window").await {
+        if let Ok(legacy) = serde_json::from_str::<Value>(&raw) {
+            if legacy["start_at"].is_string() && !windows.iter().any(|w| w["id"] == "legacy") {
+                let mut w = legacy.clone();
+                if let Some(obj) = w.as_object_mut() {
+                    obj.insert("id".into(), json!("legacy"));
+                    obj.insert("name".into(), json!("维护窗口"));
+                    obj.insert("scope".into(), json!(obj.get("scope").and_then(|s| s.as_str()).unwrap_or("all")));
+                }
+                windows.push(w);
+            }
+        }
+    }
+    windows.sort_by(|a, b| a["start_at"].as_str().unwrap_or("").cmp(b["start_at"].as_str().unwrap_or("")));
+    if windows.len() > 200 { windows.truncate(200); }
+    let now = chrono::Utc::now();
+    for w in windows.iter_mut() {
+        let cancelled = !w["cancelled_at"].is_null();
+        let end = w["end_at"].as_str().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
+        let state_label = if cancelled { "cancelled" } else if window_is_active(w) { "active" } else if end.is_some_and(|e| e > now) { "upcoming" } else { "ended" };
+        if let Some(obj) = w.as_object_mut() { obj.insert("state".into(), json!(state_label)); }
+    }
+    let _ = trace;
+    Ok(windows)
+}
+
+async fn save_maintenance_windows(state: &AppState, windows: &[Value]) -> ApiResult<()> {
+    set_setting(state, "maintenance_windows", &Value::Array(windows.to_vec()).to_string()).await?;
+    let _ = set_setting(state, "maintenance_window", "").await;
+    Ok(())
+}
+
+pub async fn list_maintenance_windows(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let windows = load_maintenance_windows(&state, trace).await?;
+    let active = active_maintenance_for(&state, "all").await;
+    Ok(Json(json!({"items": windows, "active": active})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceWindowReq { pub name: String, pub start_at: String, pub end_at: String, #[serde(default = "default_mw_scope")] pub scope: String, #[serde(default)] pub reason: String }
+fn default_mw_scope() -> String { "all".into() }
+
+pub async fn create_maintenance_window(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<MaintenanceWindowReq>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    if !matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin) { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅管理员或所有者可管理维护窗口")); }
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 64 { return Err(ApiError::field(trace, "name", "名称长度必须 1–64 字符")); }
+    if !matches!(body.scope.as_str(), "all" | "storage" | "backup") { return Err(ApiError::field(trace, "scope", "免打扰范围允许 all、storage、backup")); }
+    if body.reason.chars().count() > 500 { return Err(ApiError::field(trace, "reason", "维护原因过长")); }
+    let start = chrono::DateTime::parse_from_rfc3339(&body.start_at).map_err(|_| ApiError::field(trace, "start_at", "start_at 必须是 RFC3339 时间"))?;
+    let end = chrono::DateTime::parse_from_rfc3339(&body.end_at).map_err(|_| ApiError::field(trace, "end_at", "end_at 必须是 RFC3339 时间"))?;
+    let dur = end.signed_duration_since(start).num_minutes();
+    if end <= start { return Err(ApiError::field(trace, "end_at", "结束时间必须晚于开始时间")); }
+    if !(30..=1440).contains(&dur) { return Err(ApiError::field(trace, "end_at", "维护窗口持续时长必须为 30 分钟–24 小时")); }
+    if start > chrono::Utc::now() + chrono::Duration::days(30) { return Err(ApiError::field(trace, "start_at", "开始时间不能晚于 30 天后")); }
+    let mut windows = load_maintenance_windows(&state, trace).await?;
+    let mut warnings = Vec::new();
+    for w in &windows {
+        if !w["cancelled_at"].is_null() { continue; }
+        let ws = w["start_at"].as_str().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
+        let we = w["end_at"].as_str().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
+        if let (Some(ws), Some(we)) = (ws, we) {
+            if ws < end && we > start { warnings.push(format!("与维护窗口「{}」时间重叠", w["name"].as_str().unwrap_or("未命名"))); }
+        }
+    }
+    let id = new_id(); let now = iso_now();
+    let window = json!({"id": id, "name": name, "start_at": start.with_timezone(&chrono::Utc).to_rfc3339(), "end_at": end.with_timezone(&chrono::Utc).to_rfc3339(), "scope": body.scope, "reason": body.reason, "created_by": ctx.user.id, "created_at": now, "cancelled_at": Value::Null});
+    windows.push(window.clone());
+    save_maintenance_windows(&state, &windows).await?;
+    audit_action(&state, &headers, &ctx, "system.maintenance.create", "maintenance_window", Some(&id), json!({"name": name, "scope": body.scope, "start_at": window["start_at"], "end_at": window["end_at"], "overlap_warnings": warnings})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "window": window, "warnings": warnings}))))
+}
+
+pub async fn cancel_maintenance_window(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    if !matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin) { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅管理员或所有者可取消维护窗口")); }
+    let mut windows = load_maintenance_windows(&state, trace).await?;
+    let now = iso_now();
+    let Some(w) = windows.iter_mut().find(|w| w["id"].as_str() == Some(id.as_str())) else { return Err(nf(trace, "维护窗口")); };
+    if !w["cancelled_at"].is_null() { return Err(ApiError::conflict(trace, "维护窗口已取消")); }
+    let end = w["end_at"].as_str().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
+    if end.is_some_and(|e| e <= chrono::Utc::now()) { return Err(ApiError::conflict(trace, "维护窗口已结束，无法取消")); }
+    w["cancelled_at"] = json!(now);
+    let win_name = w["name"].as_str().unwrap_or("").to_string();
+    save_maintenance_windows(&state, &windows).await?;
+    audit_action(&state, &headers, &ctx, "system.maintenance.cancel", "maintenance_window", Some(&id), json!({"name": win_name})).await;
+    Ok(Json(json!({"cancelled": true, "id": id, "cancelled_at": now})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmergencyMuteReq { pub reason: String }
+pub async fn emergency_mute(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<EmergencyMuteReq>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let reason = body.reason.trim();
+    if reason.is_empty() || reason.chars().count() > 128 { return Err(ApiError::field(trace, "reason", "紧急静音原因长度必须 1–128 字符")); }
+    let mut windows = load_maintenance_windows(&state, trace).await?;
+    if windows.iter().any(|w| w["cancelled_at"].is_null() && w["scope"].as_str().unwrap_or("all") == "all" && window_is_active(w)) {
+        return Err(ApiError::conflict(trace, "已存在生效中的全范围静音窗口"));
+    }
+    let start = chrono::Utc::now(); let end = start + chrono::Duration::hours(1); let id = new_id(); let now = iso_now();
+    let display = if ctx.user.display_name.trim().is_empty() { ctx.user.username.as_str() } else { ctx.user.display_name.trim() };
+    let name = format!("紧急静音 {display}");
+    let window = json!({"id": id, "name": name, "start_at": start.to_rfc3339(), "end_at": end.to_rfc3339(), "scope": "all", "reason": reason, "emergency": true, "created_by": ctx.user.id, "created_at": now, "cancelled_at": Value::Null});
+    windows.push(window.clone());
+    save_maintenance_windows(&state, &windows).await?;
+    audit_action(&state, &headers, &ctx, "system.maintenance.emergency_mute", "maintenance_window", Some(&id), json!({"reason": reason, "end_at": window["end_at"]})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "window": window}))))
 }
 
 pub async fn set_maintenance(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<MaintenanceReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    if !matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin) { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅管理员或所有者可管理维护窗口")); }
     let start = chrono::DateTime::parse_from_rfc3339(&body.start_at).map_err(|_| ApiError::field(trace, "start_at", "start_at 必须是 RFC3339 时间"))?;
     let end = chrono::DateTime::parse_from_rfc3339(&body.end_at).map_err(|_| ApiError::field(trace, "end_at", "end_at 必须是 RFC3339 时间"))?;
     if end <= start { return Err(ApiError::field(trace, "end_at", "结束时间必须晚于开始时间")); }
     if body.reason.chars().count() > 500 { return Err(ApiError::field(trace, "reason", "维护原因过长")); }
-    let value = json!({"start_at": body.start_at, "end_at": body.end_at, "reason": body.reason, "suppress_alerts": body.suppress_alerts});
-    set_setting(&state, "maintenance_window", &value.to_string()).await?;
-    audit_action(&state, &headers, &ctx, "system.maintenance.update", "system_settings", None, value.clone()).await;
-    Ok(Json(json!({"maintenance_window": value})))
+    let mut windows = load_maintenance_windows(&state, trace).await?;
+    let id = new_id(); let now = iso_now();
+    let value = json!({"id": id, "name": "维护窗口", "start_at": start.with_timezone(&chrono::Utc).to_rfc3339(), "end_at": end.with_timezone(&chrono::Utc).to_rfc3339(), "scope": "all", "reason": body.reason, "suppress_alerts": body.suppress_alerts, "created_by": ctx.user.id, "created_at": now, "cancelled_at": Value::Null});
+    windows.push(value.clone());
+    save_maintenance_windows(&state, &windows).await?;
+    audit_action(&state, &headers, &ctx, "system.maintenance.update", "maintenance_window", Some(&id), value.clone()).await;
+    Ok(Json(json!({"maintenance_window": value, "maintenance_windows": windows})))
 }
 
 pub async fn clear_maintenance(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
-    set_setting(&state, "maintenance_window", "").await?;
-    audit_action(&state, &headers, &ctx, "system.maintenance.clear", "system_settings", None, json!({})).await;
-    Ok(Json(json!({"cleared": true})))
+    if !matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin) { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅管理员或所有者可清除维护窗口")); }
+    let mut windows = load_maintenance_windows(&state, trace).await?;
+    let now = iso_now(); let mut cleared = 0;
+    for w in windows.iter_mut() {
+        if w["cancelled_at"].is_null() {
+            if let Some(e) = w["end_at"].as_str().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()) {
+                if e > chrono::Utc::now() { w["cancelled_at"] = json!(now); cleared += 1; }
+            }
+        }
+    }
+    save_maintenance_windows(&state, &windows).await?;
+    let _ = set_setting(&state, "maintenance_window", "").await;
+    audit_action(&state, &headers, &ctx, "system.maintenance.clear", "system_settings", None, json!({"cleared": cleared})).await;
+    Ok(Json(json!({"cleared": true, "count": cleared})))
 }
 
 pub fn maintenance_active(mw: &Option<Value>) -> bool {
