@@ -283,3 +283,8 @@ html[data-theme="dark"] .acc-avatar{background:var(--os-accent-solid);color:var(
 }
 
 hr.rule{border:0;border-top:1px solid var(--line);margin:var(--space-4) 0}
+/* 统一图标补齐：所有按钮/标签/菜单项使用同一 SVG sprite 与光学尺寸 */
+.btn > .ui-ico,.tab > .ui-ico,.seg-btn > .ui-ico,.st-menu button > .ui-ico,.os-menu-item > .ui-ico{width:15px;height:15px;flex:0 0 15px;opacity:.9}
+.tab > .ui-ico{margin-right:6px}
+.btn.sm > .ui-ico{width:14px;height:14px;flex-basis:14px}
+@media (prefers-reduced-motion:reduce){.ui-ico{transition:none}}

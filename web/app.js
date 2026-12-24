@@ -24,7 +24,8 @@ const NAV_ICONS = {
   mounts:'i-server', iscsi:'i-database', versions:'i-history', seek:'i-image', backup:'i-archive',
   videos:'i-film', photos:'i-image', music:'i-music', apps:'i-container', compose:'i-layers', vms:'i-monitor', downloads:'i-download',
   network:'i-globe', ddns:'i-key', users:'i-users', directory:'i-server', security:'i-shield', hardware:'i-cpu',
-  audit:'i-audit', tasks:'i-clock', logs:'i-terminal', ops:'i-settings', account:'i-user', sync:'i-cloud', k8s:'i-layers', ai:'i-sparkles', bandwidth:'i-activity', remote:'i-key'
+  audit:'i-audit', tasks:'i-clock', logs:'i-terminal', ops:'i-settings', account:'i-user', sync:'i-cloud', k8s:'i-layers', ai:'i-sparkles', bandwidth:'i-activity', remote:'i-key',
+  replication:'i-copy'
 };
 const NAV = [
   ['section','概览'],['dashboard','仪表盘'],['alerts','告警中心'],
@@ -34,6 +35,93 @@ const NAV = [
   ['section','网络'],['network','网络与防火墙'],['bandwidth','带宽管理'],['remote','远程访问'],['ddns','DDNS 与证书'],
   ['section','系统'],['account','个人账户'],['users','用户与组'],['directory','目录服务'],['security','安全中心'],['hardware','硬件与电源'],['audit','审计日志'],['tasks','定时任务'],['logs','系统运维'],['ops','更新与运行模式']
 ];
+// 图标统一从 /icons.svg（由 svg.md 原样构建）读取；仅为缺少图标的按钮、标签页和菜单项补齐，不覆盖已经手写的 SVG。
+const UI_ICON_RULES = [
+  [/上一页|上一步|返回|后退/, 'i-arrow-left'], [/下一页|下一步|前进|前往/, 'i-arrow-right'],
+  [/刷新|重新检测|重新扫描|重新载入|重载|重试|重启|重新同步/, 'i-refresh'],
+  [/新增|添加|新建|创建|加入|分配|安装|部署/, 'i-plus'],
+  [/编辑|修改|重命名|属性/, 'i-edit'], [/配置|设置|参数/, 'i-settings'],
+  [/删除|移除|销毁|清空|清理|擦除|卸载/, 'i-trash'], [/保存|保留|确认|确定|应用|完成|提交|通过/, 'i-check'],
+  [/取消|关闭|拒绝|中止|撤销/, 'i-x-circle'], [/搜索|查找|检索/, 'i-search'],
+  [/导出|下载|获取/, 'i-download'], [/导入|上传/, 'i-upload'],
+  [/启动|开启|运行|执行|播放|继续|投送/, 'i-play'], [/停止|停用|暂停|挂起/, 'i-stop-circle'],
+  [/关机|断电/, 'i-power-off'], [/锁定/, 'i-lock'], [/解锁/, 'i-unlock'],
+  [/登录|登录账户/, 'i-log-in'], [/退出|注销/, 'i-log-out'],
+  [/测试|自检|校验|基线|健康|检查/, 'i-shield-check'], [/扫描|巡检/, 'i-scan'],
+  [/日志|终端|诊断/, 'i-terminal'], [/查看|详情|预览|浏览/, 'i-eye'],
+  [/复制|克隆|同步/, 'i-copy'], [/分享|链接|投送/, 'i-share'],
+  [/备份/, 'i-archive'], [/恢复|还原|回滚/, 'i-replay'],
+  [/告警|通知|提醒/, 'i-bell'], [/安全|防护|隔离|封禁|令牌/, 'i-shield'],
+  [/用户|成员|账户|口令|密钥/, 'i-user'], [/用户组|分组|群组/, 'i-users'],
+  [/网络|接口|端口|防火墙|代理|路由/, 'i-globe'], [/存储|磁盘|硬盘|池|数据集|快照|卷/, 'i-hard-drive'],
+  [/文件|目录|文件夹/, 'i-folder'], [/虚拟机|快照/, 'i-monitor'], [/容器|应用|镜像/, 'i-container'],
+  [/监控|流量|带宽|性能/, 'i-activity'], [/任务|定时|计划|调度/, 'i-clock'],
+  [/关联|绑定|连接|断开/, 'i-link'], [/筛选|过滤/, 'i-filter'], [/排序/, 'i-sliders'],
+  [/上传任务|下载任务|传输/, 'i-cloud-upload'], [/隐私|脱敏/, 'i-eye-off'], [/证书|域名|DDNS/, 'i-badge-check'],
+  [/更新|升级/, 'i-arrow-up'], [/更多/, 'i-more-horizontal'], [/重置/, 'i-rotate-ccw'],
+  [/硬件|电源|风扇|温度/, 'i-cpu'], [/审计/, 'i-audit'], [/媒体|影视|视频|影片/, 'i-film'],
+  [/相册|照片|图片/, 'i-image'], [/音乐|音频|播放列表/, 'i-music'], [/AI|OCR|识别/, 'i-sparkles']
+];
+const UI_TAB_ICONS = {
+  overview:'i-gauge', storage:'i-hard-drive', protocol:'i-globe', search:'i-search', cfgbackup:'i-archive',
+  security:'i-shield', network:'i-router', apps:'i-container', media:'i-film', vms:'i-monitor',
+  monitor:'i-activity', tasks:'i-clock', lifecycle:'i-history',
+  '存储运维':'i-hard-drive','协议与 iSCSI':'i-globe','搜索与传输':'i-search','配置备份':'i-archive','安全扩展':'i-shield',
+  '网络扩展':'i-router','应用与容器':'i-container','媒体与识别':'i-film','虚拟机扩展':'i-monitor','监控与告警':'i-activity',
+  '任务与风扇':'i-wind','生命周期与隐私':'i-history',
+  '概览':'i-layout','文件':'i-folder','共享':'i-share','用户':'i-users','系统':'i-settings','网络':'i-globe','影音':'i-film','应用':'i-container',
+  '媒体库':'i-folder','发现':'i-compass','设备':'i-monitor','播放队列':'i-list-unordered','队列':'i-list-unordered','搜索':'i-search',
+  '照片':'i-image','相册':'i-folder-open','人物':'i-users','位置':'i-map-pin','回忆':'i-hourglass','收藏':'i-star',
+  '全部歌曲':'i-music','歌曲':'i-music','专辑':'i-music','艺人':'i-mic','歌单':'i-list-unordered','最近播放':'i-history','我的收藏':'i-heart',
+  '仪表盘':'i-home','告警中心':'i-bell','系统信息':'i-info','日志':'i-terminal','服务':'i-server','容器':'i-container','镜像':'i-layers',
+  '视频':'i-film','浏览':'i-eye','整理':'i-layout','对象':'i-grid','回收站':'i-trash','快照':'i-history','共享':'i-share'
+};
+function uiIconName(el){
+  const text = (el.dataset.iconLabel || el.textContent || '').replace(/\s+/g,' ').trim();
+  if (UI_TAB_ICONS[text]) return UI_TAB_ICONS[text];
+  const isTab = el.matches('.tab,.seg-btn,.st-tab,[role="tab"],.chip-btn,.st-chip');
+  if (isTab) {
+    if (/存储|磁盘/.test(text)) return 'i-hard-drive';
+    if (/概览|总览|仪表/.test(text)) return 'i-layout';
+    if (/日志/.test(text)) return 'i-terminal';
+    if (/备份/.test(text)) return 'i-archive';
+    if (/网络|协议|防火墙|代理/.test(text)) return 'i-globe';
+    if (/安全|认证|基线|审计/.test(text)) return 'i-shield';
+    if (/媒体|视频|影视|播放/.test(text)) return 'i-film';
+    if (/照片|图片/.test(text)) return 'i-image';
+    if (/音乐|音频|歌/.test(text)) return 'i-music';
+    if (/虚拟|快照/.test(text)) return 'i-monitor';
+    if (/监控|告警|任务|计划/.test(text)) return 'i-activity';
+    if (/用户|成员|组/.test(text)) return 'i-users';
+    if (/应用|容器|镜像/.test(text)) return 'i-container';
+  }
+  for (const [re, icon] of UI_ICON_RULES) if (re.test(text)) return icon;
+  if (isTab) return 'i-filter';
+  if (el.matches('.os-btn,.pick-album')) return 'i-chevron-right';
+  if (/重复|相似/.test(text)) return 'i-copy';
+  return '';
+}
+function decorateUiIcons(root=document){
+  if (!root || !root.querySelectorAll) return;
+  const selector = '.btn, button.tab, .seg-btn, .chip-btn, .st-chip, .vbtn, .os-btn, .pick-album, [role="tab"], [role="menuitem"], .st-menu button';
+  root.querySelectorAll(selector).forEach(el => {
+    if (el.querySelector('svg')) return;
+    if (el.classList.contains('icon-only') || el.classList.contains('modal-close')) return;
+    const text = (el.textContent || '').trim();
+    if (!text || text.length > 28) return;
+    const name = uiIconName(el);
+    if (!name) return;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('class','nav-ico ui-ico'); svg.setAttribute('aria-hidden','true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg','use'); use.setAttribute('href','/icons.svg#'+name);
+    svg.appendChild(use); el.insertBefore(svg, el.firstChild);
+  });
+}
+let _uiIconQueued = false;
+function queueUiIcons(){ if (_uiIconQueued) return; _uiIconQueued = true; requestAnimationFrame(() => { _uiIconQueued = false; decorateUiIcons(); }); }
+window.decorateUiIcons = decorateUiIcons;
+if (window.MutationObserver) new MutationObserver(queueUiIcons).observe(document.documentElement, {childList:true, subtree:true});
+document.addEventListener('DOMContentLoaded', () => setTimeout(decorateUiIcons, 0));
 function toast(msg, kind='') { const t=$('#toast'); t.textContent=msg; t.className='toast '+kind; clearTimeout(toast._t); toast._t=setTimeout(()=>t.className='toast hidden', kind==='err'?6000:3000); }
 let _linasLabelSeq = 0, _linasModalPrev = null;
 function associateLabels(root) {
@@ -558,15 +646,15 @@ async function renderFileArea() {
   const main=$('#file-main'); if(!main) return; main.innerHTML='<div class="empty">加载中…</div>';
   if(FILE.view==='trash') {
     try { const r=await api(`/files/trash?dataset_id=${encodeURIComponent(FILE.ds)}`); if(seq!==FILE_RENDER_SEQ) return; FILE.trash=r.items||[];
-      main.innerHTML = `<div class="toolbar"><div class="crumb"><button onclick="FILE.view='browse';renderFileArea()">← 返回文件</button><span>回收站</span></div><button class="btn sm danger" style="margin-left:auto" onclick="purgeTrash('*')">清空回收站</button></div>`+table(['原路径','删除时间','大小','操作'], FILE.trash.map(t=>[esc(t.original_path),fmtDate(t.deleted_at),fmtBytes(t.size),`<div class="row-actions"><button class="btn sm" onclick="restoreTrash(${js(t.id)})">恢复</button><button class="btn sm danger" onclick="purgeTrash(${js(t.id)})">彻底删除</button></div>`]), '回收站为空');
+      main.innerHTML = `<div class="toolbar"><div class="crumb"><button onclick="FILE.view='browse';renderFileArea()"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#i-arrow-left"></use></svg>返回文件</button><span>回收站</span></div><button class="btn sm danger" style="margin-left:auto" onclick="purgeTrash('*')">清空回收站</button></div>`+table(['原路径','删除时间','大小','操作'], FILE.trash.map(t=>[esc(t.original_path),fmtDate(t.deleted_at),fmtBytes(t.size),`<div class="row-actions"><button class="btn sm" onclick="restoreTrash(${js(t.id)})">恢复</button><button class="btn sm danger" onclick="purgeTrash(${js(t.id)})">彻底删除</button></div>`]), '回收站为空');
     } catch(e){ if(seq===FILE_RENDER_SEQ) main.innerHTML=`<div class="empty">${esc(e.message)}</div>`; } return;
   }
   if(FILE.view==='requests') { try { const r=await api('/file-requests'); if(seq!==FILE_RENDER_SEQ) return; FILE.requests=r.items||[];
-      main.innerHTML=`<div class="toolbar"><div class="crumb"><button onclick="FILE.view='browse';renderFileArea()">← 返回文件</button><span>文件请求</span></div><button class="btn sm" onclick="showNewFileRequest()">新建文件请求</button></div>`+table(['标题','公开链接','收件目录','已收','额度','有效期','状态','操作'], FILE.requests.map(q=>[esc(q.title),`<a href="/r/${esc(q.slug)}" target="_blank">/r/${esc(q.slug)}</a>`,esc(q.subpath),`${q.received_files}/${q.max_files} · ${fmtBytes(q.received_bytes)}`,fmtBytes(q.max_total_bytes),fmtDate(q.expires_at),q.state==='active'?tag('收集中','ok'):tag(q.state==='revoked'?'已撤销':q.state==='expired'?'已过期':'已满','warn'),`<div class="row-actions"><button class="btn sm" onclick="copyFileRequestUrl(${js(q.slug)})">复制</button>${q.state==='active'?`<button class="btn sm danger" onclick="revokeFileRequest(${js(q.id)})">撤销</button>`:''}</div>`]), '还没有文件请求');
+      main.innerHTML=`<div class="toolbar"><div class="crumb"><button onclick="FILE.view='browse';renderFileArea()"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#i-arrow-left"></use></svg>返回文件</button><span>文件请求</span></div><button class="btn sm" onclick="showNewFileRequest()">新建文件请求</button></div>`+table(['标题','公开链接','收件目录','已收','额度','有效期','状态','操作'], FILE.requests.map(q=>[esc(q.title),`<a href="/r/${esc(q.slug)}" target="_blank">/r/${esc(q.slug)}</a>`,esc(q.subpath),`${q.received_files}/${q.max_files} · ${fmtBytes(q.received_bytes)}`,fmtBytes(q.max_total_bytes),fmtDate(q.expires_at),q.state==='active'?tag('收集中','ok'):tag(q.state==='revoked'?'已撤销':q.state==='expired'?'已过期':'已满','warn'),`<div class="row-actions"><button class="btn sm" onclick="copyFileRequestUrl(${js(q.slug)})">复制</button>${q.state==='active'?`<button class="btn sm danger" onclick="revokeFileRequest(${js(q.id)})">撤销</button>`:''}</div>`]), '还没有文件请求');
     } catch(e){ if(seq===FILE_RENDER_SEQ) main.innerHTML=`<div class="empty">${esc(e.message)}</div>`; } return;
   }
   if(FILE.view==='links') { try { const r=await api('/shares/links'); if(seq!==FILE_RENDER_SEQ) return; FILE.links=r.items||[];
-      main.innerHTML=`<div class="toolbar"><div class="crumb"><button onclick="FILE.view='browse';renderFileArea()">← 返回文件</button><span>分享链接</span></div><button class="btn sm" onclick="showNewLink()">创建链接</button></div>`+table(['名称','链接','类型','过期','次数','状态','操作'], FILE.links.map(l=>[esc(l.subpath||'根目录'),`<a href="/s/${esc(l.token)}" target="_blank">/s/${esc(l.token)}</a>`,l.allow_upload?'上传+下载':'仅下载',fmtDate(l.expires_at),`${l.download_count||0}/${l.max_downloads||'∞'}`, (l.expires_at && new Date(l.expires_at)<new Date())?tag('可能已过期','warn'):tag('有效','ok'),`<button class="btn sm danger" onclick="deleteLink(${js(l.id)})">删除</button>`]), '暂无分享链接');
+      main.innerHTML=`<div class="toolbar"><div class="crumb"><button onclick="FILE.view='browse';renderFileArea()"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#i-arrow-left"></use></svg>返回文件</button><span>分享链接</span></div><button class="btn sm" onclick="showNewLink()">创建链接</button></div>`+table(['名称','链接','类型','过期','次数','状态','操作'], FILE.links.map(l=>[esc(l.subpath||'根目录'),`<a href="/s/${esc(l.token)}" target="_blank">/s/${esc(l.token)}</a>`,l.allow_upload?'上传+下载':'仅下载',fmtDate(l.expires_at),`${l.download_count||0}/${l.max_downloads||'∞'}`, (l.expires_at && new Date(l.expires_at)<new Date())?tag('可能已过期','warn'):tag('有效','ok'),`<button class="btn sm danger" onclick="deleteLink(${js(l.id)})">删除</button>`]), '暂无分享链接');
     } catch(e){ if(seq===FILE_RENDER_SEQ) main.innerHTML=`<div class="empty">${esc(e.message)}</div>`; } return;
   }
   try {
@@ -769,13 +857,15 @@ window.delBackupJob=async id=>{if(!confirm('删除该备份任务？'))return;tr
 VIEWS.users = async () => {
   setView(header('用户与组','<button class="btn sm primary" onclick="showCreateUser()">新建用户</button><button class="btn sm" onclick="showCreateGroup()">新建组</button>')+`<div class="card"><h3>用户</h3><div id="users-page">加载中…</div></div><div class="card" style="margin-top:14px"><h3>用户组</h3><div id="groups-page"></div></div>`, loadUsers);
 };
-async function loadUsers(){ try{ const [r,g]=await Promise.all([api('/users?page_size=200&sort=username:asc'),api('/groups')]); $('#users-page').innerHTML=table(['用户名','显示名','角色','来源','状态','MFA','最近登录','操作'],(r.items||[]).map(u=>[`<b>${esc(u.username)}</b>`,`${esc(u.display_name)}<div class="sub code">${esc(u.id)}</div>`,esc(u.role?.label||u.role?.name||u.role?.value||JSON.stringify(u.role)),esc(u.auth_source),u.status==='active'?tag('正常','ok'):tag(u.status,'warn'),(u.mfa_methods||[]).length?tag((u.mfa_methods||[]).join(', '),'ok'):tag('未配置','warn'),fmtDate(u.last_login_at),`<div class="row-actions">${u.role?.value!=='owner' && u.role!=='owner'?`<button class="btn sm" onclick="resetUserPwd(${js(u.id)},${js(u.username)})">重置口令</button>${u.status==='active'?`<button class="btn sm" onclick="userStatus(${js(u.id)},'disable')">停用</button>`:`<button class="btn sm" onclick="userStatus(${js(u.id)},'enable')">启用</button>`}<button class="btn sm danger" onclick="userLogout(${js(u.id)})">强制下线</button><button class="btn sm danger" onclick="showDeleteUser(${js(u.id)},${js(u.username)})">删除</button>`:''}</div>`]),'暂无用户'); $('#groups-page').innerHTML=table(['名称','描述','角色','操作'],(g.items||[]).map(x=>[esc(x.name),esc(x.description||''),esc(x.role_binding?.role||x.role_binding||'-'),`<div class="row-actions"><button class="btn sm" onclick="showGroupManage(${js(x.id)},${js(x.name)})">成员与角色</button>${x.kind!=='builtin'?`<button class="btn sm danger" onclick="deleteGroup(${js(x.id)},${js(x.name)})">删除</button>`:''}</div>`]),'暂无用户组'); window._ALL_USERS=r.items||[]; }catch(e){$('#users-page').innerHTML=`<div class="empty">${esc(e.message)}</div>`} }
+async function loadUsers(){ try{ const [r,g]=await Promise.all([api('/users?page_size=200&sort=username:asc'),api('/groups')]); $('#users-page').innerHTML=table(['用户名','显示名','角色','来源','状态','MFA','配额','最近登录','操作'],(r.items||[]).map(u=>[`<b>${esc(u.username)}</b>`,`${esc(u.display_name)}<div class="sub code">${esc(u.id)}</div>`,esc(u.role?.label||u.role?.name||u.role?.value||JSON.stringify(u.role)),esc(u.auth_source),u.status==='active'?tag('正常','ok'):tag(u.status,'warn'),(u.mfa_methods||[]).length?tag((u.mfa_methods||[]).join(', '),'ok'):tag('未配置','warn'),u.quota_bytes?fmtBytes(u.quota_bytes):'不限',fmtDate(u.last_login_at),`<div class="row-actions">${u.role?.value!=='owner' && u.role!=='owner'?`<button class="btn sm" onclick="showEditUserQuota(${js(u.id)},${js(u.username)},${Number(u.quota_bytes||0)},${Number(u.version||0)})">配额</button><button class="btn sm" onclick="resetUserPwd(${js(u.id)},${js(u.username)})">重置口令</button>${u.status==='active'?`<button class="btn sm" onclick="userStatus(${js(u.id)},'disable')">停用</button>`:`<button class="btn sm" onclick="userStatus(${js(u.id)},'enable')">启用</button>`}<button class="btn sm danger" onclick="userLogout(${js(u.id)})">强制下线</button><button class="btn sm danger" onclick="showDeleteUser(${js(u.id)},${js(u.username)})">删除</button>`:''}</div>`]),'暂无用户'); $('#groups-page').innerHTML=table(['名称','描述','角色','操作'],(g.items||[]).map(x=>[esc(x.name),esc(x.description||''),esc(x.role_binding?.role||x.role_binding||'-'),`<div class="row-actions"><button class="btn sm" onclick="showGroupManage(${js(x.id)},${js(x.name)})">成员与角色</button>${x.kind!=='builtin'?`<button class="btn sm danger" onclick="deleteGroup(${js(x.id)},${js(x.name)})">删除</button>`:''}</div>`]),'暂无用户组'); window._ALL_USERS=r.items||[]; }catch(e){$('#users-page').innerHTML=`<div class="empty">${esc(e.message)}</div>`} }
 window.loadUsers=loadUsers;
 window.showCreateUser=()=>modal('新建用户',`<div class="form-row"><div><label>用户名</label><input id="nu-user" placeholder="小写字母开头，3–32 位"></div><div><label>显示名称</label><input id="nu-name"></div><div><label>角色</label><select id="nu-role"><option value="user">User</option><option value="operator">Operator</option><option value="admin">Admin</option></select></div></div><div class="form-row"><div><label>初始口令（可选，留空生成一次性临时口令）</label><input id="nu-pass" type="password" autocomplete="new-password" placeholder="10–128 位"></div><div><label>主目录配额 GB（可选，0 为不限）</label><input id="nu-quota" type="number" min="0" step="1" value="0"></div></div><p class="sub">存在可用存储池时会自动创建主目录 Dataset；未设置初始口令时首次登录需修改临时口令。</p><div class="form-actions"><button class="btn primary" onclick="doCreateUser()">创建</button></div>`);
 window.doCreateUser=async()=>{try{const pass=field('nu-pass'); const quotaGb=Number(field('nu-quota')||0); const body={username:field('nu-user'),display_name:field('nu-name'),role:field('nu-role'),quota_bytes:Math.max(0,Math.round(quotaGb*1024*1024*1024)),create_home:true}; if(pass) body.password=pass; const r=await api('/users',{method:'POST',body}); modal('用户已创建', `<div class="kv"><div class="k">用户名</div><div>${esc(r.username)}</div><div class="k">口令</div><div class="code">${esc(r.temporary_password)}</div>${r.temp_password_expires_at?`<div class="k">临时口令有效期至</div><div>${esc(r.temp_password_expires_at)}</div>`:''}<div class="k">主目录 Dataset</div><div>${r.home_mount_path?esc(r.home_mount_path):'未创建（无可用存储池）'}</div><div class="k">系统账户</div><div>${r.os_account_synced?'已同步':'未同步 · 系统工具不可用'}</div></div><p class="sub">${r.must_change_password?'临时口令仅显示一次；首次登录需修改口令。':'初始口令已设置。'}</p><button class="btn primary" onclick="closeModal();loadUsers()">完成</button>`);}catch(e){showErr(e)}};
 window.resetUserPwd=async(id,name)=>{if(!confirm('重置 '+name+' 的登录口令？将生成临时口令并强制下线。'))return;try{const r=await api(`/users/${id}/reset-password`,{method:'POST'});modal('临时口令',`<div class="kv"><div class="k">用户</div><div>${esc(r.username)}</div><div class="k">临时口令</div><div class="code">${esc(r.temporary_password)}</div><div class="k">过期时间</div><div>${esc(r.temp_password_expires_at)}</div></div>`);}catch(e){showErr(e)}};
 window.userStatus=async(id,act)=>{try{await api(`/users/${id}/${act}`,{method:'POST'});toast('已更新','ok');loadUsers();}catch(e){showErr(e)}};
 window.userLogout=async id=>{if(!confirm('强制该用户所有会话下线？'))return;try{await api(`/users/${id}/revoke-sessions`,{method:'POST'});toast('已下线','ok');}catch(e){showErr(e)}};
+window.showEditUserQuota=(id,username,quotaBytes,version)=>modal('用户配额 · '+username, `<label>主目录配额 GB（0 表示不限制）</label><input id="uq-gb" type="number" min="0" step="1" value="${quotaBytes?Math.round(quotaBytes/1073741824*10)/10:0}"><p class="sub">配额会同步到该用户的主目录 Dataset（ZFS quota）；用户没有主目录时仅保存账户配额，创建主目录后生效。</p><div class="form-actions"><button class="btn primary" onclick="doEditUserQuota(${js(id)},${Number(version||0)})">保存配额</button></div>`);
+window.doEditUserQuota=async(id,version)=>{try{const gb=Math.max(0,Number(field('uq-gb')||0)); await api('/users/'+encodeURIComponent(id),{method:'PATCH',headers:{'If-Match':String(version)},body:{quota_bytes:Math.round(gb*1024*1024*1024)}}); closeModal(); toast('配额已更新','ok'); loadUsers();}catch(e){showErr(e)}};
 window.showDeleteUser=(id,username)=>modal('删除用户 · '+username, `<p class="sub">将撤销该用户的会话与 API 令牌、移除组成员和直接共享授权，并注销本地系统账户。Owner 与当前登录账户不可删除。</p><label>确认用户名（输入 <b>${esc(username)}</b>）</label><input id="du-confirm" autocomplete="off"><label>管理员口令</label><input id="du-pass" type="password" autocomplete="current-password"><label class="check-line"><input type="checkbox" id="du-keep" checked><span>保留主目录 Dataset 并生成 retained-${esc(username)}-YYYYMMDD 共享（取消勾选将删除主目录数据）</span></label><div class="form-actions"><button class="btn danger" onclick="doDeleteUser(${js(id)},${js(username)})">确认删除</button></div>`);
 window.doDeleteUser=async(id,username)=>{ const confirm_username=field('du-confirm'), admin_password=$('#du-pass')?.value||''; if(!confirm_username){return toast('请输入确认用户名','err')} if(!admin_password){return toast('请输入管理员口令','err')} try{ const r=await api(`/users/${encodeURIComponent(id)}`,{method:'DELETE',body:{confirm_username,admin_password,keep_home:!!$('#du-keep')?.checked}}); closeModal(); toast(r.retained_share?`用户已删除，已保留共享 ${r.retained_share}`:'用户已删除','ok'); loadUsers(); }catch(e){showErr(e)} };
 window.showCreateGroup=()=>modal('新建用户组',`<label>组名</label><input id="ng-name"><label>描述</label><input id="ng-desc"><div class="form-actions"><button class="btn primary" onclick="doCreateGroup()">创建</button></div>`);

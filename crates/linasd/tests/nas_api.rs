@@ -114,6 +114,9 @@ async fn nas_core_api_smoke() {
 
     // 本地用户创建（测试环境无 D-Bus 特权代理，DB 记录应创建成功并如实返回未同步）
     let (s,b,_)=req(&t.app,Method::POST,"/api/v1/users",Some(&cookie),&[],Some(json!({"username":"bob","display_name":"Bob User","role":"user"}))).await; assert_eq!(s,StatusCode::CREATED,"{}",b); assert_eq!(b["username"],"bob"); let bob_id=b["id"].as_str().unwrap().to_string();
+    let (s,b,_)=req(&t.app,Method::GET,&format!("/api/v1/users/{bob_id}"),Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",b); let ver=b["version"].as_i64().unwrap();
+    let (s,b,_)=req(&t.app,Method::PATCH,&format!("/api/v1/users/{bob_id}"),Some(&cookie),&[("If-Match",&ver.to_string())],Some(json!({"quota_bytes":10737418240i64}))).await; assert_eq!(s,StatusCode::OK,"{}",b); assert_eq!(b["quota_bytes"],10737418240i64); assert_eq!(b["display_name"],"Bob User");
+    let (s,b,_)=req(&t.app,Method::PATCH,&format!("/api/v1/users/{bob_id}"),Some(&cookie),&[("If-Match",&(ver+1).to_string())],Some(json!({"quota_bytes":-1i64}))).await; assert_eq!(s,StatusCode::UNPROCESSABLE_ENTITY,"{}",b);
 
     // 媒体扩展：歌单、收藏、播放进度、相册共享与外链
     let lib_id="019a0000-0000-7000-8000-000000000950"; let photo_id="019a0000-0000-7000-8000-000000000951"; let audio_id="019a0000-0000-7000-8000-000000000952";

@@ -76,7 +76,7 @@
   }
   function sortArrow(table,key){
     const s=table==='pool'?ST.sortPool:table==='disk'?ST.sortDisk:ST.sortDs;
-    return s.key===key ? `<span class="st-sort-mark" aria-hidden="true">${s.dir>0?'↑':'↓'}</span>` : '';
+    return s.key===key ? `<span class="st-sort-mark" aria-hidden="true">${ico(s.dir>0?'arrow-up':'arrow-down')}</span>` : '';
   }
   function thSort(table,key,label,cls=''){
     return `<th class="${cls}" aria-sort="${((table==='pool'?ST.sortPool:table==='disk'?ST.sortDisk:ST.sortDs).key===key?'ascending':'none')}"><button type="button" class="st-sort" onclick="stSort(${js(table)},${js(key)})">${esc(label)}${sortArrow(table,key)}</button></th>`;
@@ -556,7 +556,7 @@
         <div class="st-search"><label class="sr-only" for="st-ds-q">搜索数据集</label>${ico('search')}<input id="st-ds-q" type="search" placeholder="搜索名称或挂载路径" autocomplete="off" value="${esc(ST.dsQ)}" oninput="stDatasetQ(this.value)"></div>
         <label class="sr-only" for="st-ds-pool">按存储池筛选</label><select id="st-ds-pool" class="st-select" onchange="stDatasetPool(this.value)"><option value="">全部存储池</option>${pools.map(p=>`<option value="${esc(p)}" ${ST.dsPool===p?'selected':''}>${esc(p)}</option>`).join('')}</select>
         <label class="sr-only" for="st-ds-enc">按加密状态筛选</label><select id="st-ds-enc" class="st-select" onchange="stDatasetEnc(this.value)"><option value="all" ${ST.dsEnc==='all'?'selected':''}>全部加密状态</option><option value="encrypted" ${ST.dsEnc==='encrypted'?'selected':''}>已加密</option><option value="unlocked" ${ST.dsEnc==='unlocked'?'selected':''}>已解锁</option><option value="locked" ${ST.dsEnc==='locked'?'selected':''}>已锁定</option><option value="plain" ${ST.dsEnc==='plain'?'selected':''}>未加密</option></select>
-        <button type="button" class="btn sm st-icon-btn" onclick="stSort('dataset','name')" title="在同级节点内按名称排序">${ico('list')} 排序 ${sortArrow('dataset','name')||'<span class="st-sort-mark">↕</span>'}</button>
+        <button type="button" class="btn sm st-icon-btn" onclick="stSort('dataset','name')" title="在同级节点内按名称排序">${ico('list')} 排序 ${sortArrow('dataset','name')||`<span class="st-sort-mark" aria-hidden="true">${ico('sliders')}</span>`}</button>
       </div>
       ${selectedCount('dataset')?`<div class="st-batch"><span>已选 ${selectedCount('dataset')} 个数据集</span><button type="button" class="btn sm" onclick="stBatchSnapshot()">批量创建快照</button><button type="button" class="btn sm" onclick="stClearSelection('dataset')">清除选择</button></div>`:''}
       <div class="st-table-wrap"><table class="st-table st-card-table st-dataset-table" role="treegrid" aria-label="数据集树">

@@ -243,13 +243,13 @@
   window.mmxReload = () => mmxLoad();
 
   function mmxTabsHtml(){
-    const tabs=[['cinema','片库'],['libraries','片源与设备']];
-    return tabs.map(([k,l])=>`<button class="seg-btn ${MM.tab===k?'active':''}" data-tab="${k}" onclick="mmxSwitch('${k}')">${l}</button>`).join('');
+    const tabs=[['cinema','片库','i-film'],['libraries','片源与设备','i-server']];
+    return tabs.map(([k,l,ic])=>`<button class="seg-btn ${MM.tab===k?'active':''}" data-tab="${k}" onclick="mmxSwitch('${k}')">${ico(ic)}${l}</button>`).join('');
   }
   function mmxEmpty(title, desc, action='') { return `<div class="empty-state cinema-empty-state"><span class="empty-ico">${ico('i-film')}</span><b>${esc(title)}</b><p class="sub">${esc(desc)}</p>${action}</div>`; }
   VIEWS.videos = async () => {
     MM.tab='cinema'; MM.q=''; MM.lib='';
-    setView(header('影视','<button class="btn sm" onclick="addMediaLib()">'+ico('i-plus')+' 添加媒体库</button><button class="btn sm" onclick="mmxSwitch(\'libraries\')">片源与设备</button><button class="btn sm" onclick="mmxRefresh()">'+ico('i-refresh')+' 刷新</button>') +
+    setView(header('影视','<button class="btn sm" onclick="addMediaLib()">'+ico('i-plus')+' 添加媒体库</button><button class="btn sm" onclick="mmxSwitch(\'libraries\')">'+ico('i-server')+'片源与设备</button><button class="btn sm" onclick="mmxRefresh()">'+ico('i-refresh')+' 刷新</button>') +
       `<div class="media-shell cinema-shell"><div class="seg-tabs" id="mmx-tabs" role="tablist">${mmxTabsHtml()}</div><div id="mmx-root"><div class="empty">正在准备放映厅…</div></div></div>`, mmxLoad);
   };
   async function mmxLoad(){
@@ -348,7 +348,7 @@
       root.innerHTML=`
         <div class="section-head"><div><h3>片源库</h3><p class="sub">媒体库只属于影视应用，只索引视频文件；不会移动原文件。</p></div><button class="btn sm primary" onclick="addMediaLib()">${ico('i-plus')} 新建媒体库</button></div>
         <div class="mmx-libraries">${libCards}</div>
-        <section class="mmx-section"><div class="section-head"><div><h3>DLNA 服务</h3><p class="sub">让电视、音箱和播放器在同一局域网发现 LINAS。</p></div><button class="btn sm" onclick="editDlna()">配置 DLNA</button></div>
+        <section class="mmx-section"><div class="section-head"><div><h3>DLNA 服务</h3><p class="sub">让电视、音箱和播放器在同一局域网发现 LINAS。</p></div><button class="btn sm" onclick="editDlna()">${ico('i-settings')}配置 DLNA</button></div>
           <div class="card dlna-card"><div class="dlna-state">${d.enabled?tag('已启用','ok'):tag('未启用','warn')} ${stateTag(state)}<b>端口 ${d.port||8200}</b></div><div class="dlna-meta"><div><span>媒体库</span><b>${(d.library_ids||[]).length} 个</b></div><div><span>用户组</span><b>${(d.user_groups||[]).length} 个</b></div><div><span>访问范围</span><b>${(d.user_groups||[]).join(', ')||'未配置'}</b></div></div></div></section>`;
     }catch(e){ root.innerHTML=`<div class="card empty-state"><b>加载失败</b><p class="sub">${esc(e.message)}</p><button class="btn" onclick="mmxLoad()">重试</button></div>`; }
   }
@@ -399,13 +399,13 @@
   const PH={tab:'timeline', q:'', filter:'all', items:[], total:0, albums:[], album:null, albumId:null, albumItems:[], people:[], loadedAlbums:false, loadedPeople:false};
   const PH_FILTERS=[['all','全部'],['favorite','收藏'],['landscape','横图'],['portrait','竖图'],['tagged','有标签']];
   VIEWS.photos = async () => {
-    setView(header('相册','<button class="btn sm" onclick="showCreateAlbum()">'+ico('i-folder-plus')+' 新建相册</button><button class="btn sm" onclick="showMediaDuplicates()">重复项</button><button class="btn sm" onclick="phxReload()">'+ico('i-refresh')+' 刷新</button>')+
+    setView(header('相册','<button class="btn sm" onclick="showCreateAlbum()">'+ico('i-folder-plus')+' 新建相册</button><button class="btn sm" onclick="showMediaDuplicates()">'+ico('i-copy')+'重复项</button><button class="btn sm" onclick="phxReload()">'+ico('i-refresh')+' 刷新</button>')+
       `<div class="media-shell"><div class="seg-tabs" id="phx-tabs" role="tablist">${phxTabsHtml()}</div><div id="phx-body"><div class="empty">正在整理你的时光…</div></div></div>`, phxLoad);
   };
   function phxTabsHtml(){
-    const tabs=[['timeline','时光轴'],['albums','相册'],['people','人物'],['favorites','收藏']];
+    const tabs=[['timeline','时光轴','i-clock'],['albums','相册','i-folder-open'],['people','人物','i-users'],['favorites','收藏','i-heart']];
     const active = PH.tab==='album' ? 'albums' : PH.tab;
-    return tabs.map(([k,l])=>`<button class="seg-btn ${active===k?'active':''}" data-tab="${k}" onclick="phxSwitch('${k}')">${l}</button>`).join('');
+    return tabs.map(([k,l,ic])=>`<button class="seg-btn ${active===k?'active':''}" data-tab="${k}" onclick="phxSwitch('${k}')">${ico(ic)}${l}</button>`).join('');
   }
   window.phxSwitch = tab => { PH.tab=tab; if(tab!=='album'){ PH.album=null; PH.albumId=null; } const tabs=document.querySelectorAll('#phx-tabs .seg-btn'); const active=PH.tab==='album'?'albums':PH.tab; tabs.forEach(b=>b.classList.toggle('active',b.dataset.tab===active)); phxLoad(); };
   window.phxReload = () => { if(PH.tab==='album'&&PH.albumId) return phxLoadAlbum(); return phxLoad(); };

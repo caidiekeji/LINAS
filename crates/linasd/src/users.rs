@@ -380,7 +380,8 @@ pub async fn get_user(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateUserReq {
-    pub display_name: String,
+    pub display_name: Option<String>,
+    pub quota_bytes: Option<i64>,
 }
 
 pub async fn update_user(
@@ -394,8 +395,13 @@ pub async fn update_user(
     let trace_id = &req_id.0;
     require_write(&ctx, trace_id)?;
     let Json(body) = payload.map_err(|_| ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段"))?;
-    validate_display_name(&body.display_name)
-        .map_err(|reason| ApiError::field(trace_id, "display_name", reason))?;
+    if body.display_name.is_none() && body.quota_bytes.is_none() { return Err(ApiError::bad_request(trace_id, "没有可更新的字段")); }
+    if let Some(name) = &body.display_name {
+        validate_display_name(name).map_err(|reason| ApiError::field(trace_id, "display_name", reason))?;
+    }
+    if let Some(quota) = body.quota_bytes {
+        if quota < 0 { return Err(ApiError::field(trace_id, "quota_bytes", "配额不能为负数")); }
+    }
     let expected_version = parse_if_match(&headers, trace_id)?;
     let _guard = state.audit_lock.lock().await;
     let mut tx = state.pool.begin().await.map_err(|e| {
@@ -410,6 +416,7 @@ pub async fn update_user(
         })?
         .ok_or_else(|| ApiError::not_found(trace_id))?;
     let _ = can_manage_target(&state, &ctx, &target, false, trace_id).await?;
+    let home_ds_id: Option<String> = sqlx::query_scalar("SELECT home_dataset_id FROM users WHERE id = ?").bind(&id).fetch_one(&mut *tx).await.map_err(|e| { tracing::error!(error = %e, "load user home dataset failed"); ApiError::internal(trace_id) })?;
     if target.version != expected_version {
         drop(tx);
         let current = load_user_detail(&state, &id, trace_id).await?;
@@ -424,15 +431,35 @@ pub async fn update_user(
         .with_extra("current", current));
     }
     let current_time = iso(now());
-    sqlx::query("UPDATE users SET display_name = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?")
-        .bind(&body.display_name)
+    let new_display = body.display_name.as_deref().map(str::trim).unwrap_or(&target.display_name).to_string();
+    // 配额 0 表示取消配额上限；如果用户已有主目录 Dataset，先同步 ZFS 配额，ZFS 失败时不写数据库，避免界面显示成功但实际未生效。
+    let mut quota_audit: Option<Value> = None;
+    if let Some(quota) = body.quota_bytes {
+        if let Some(ds_id) = home_ds_id.as_deref().filter(|v| !v.is_empty()) {
+            let row = sqlx::query("SELECT d.id, d.name, p.name AS pool_name FROM storage_datasets d JOIN storage_pools p ON p.id = d.pool_id WHERE d.id = ?")
+                .bind(ds_id).fetch_optional(&mut *tx).await.map_err(|e| { tracing::error!(error = %e, "load home dataset for quota update failed"); ApiError::internal(trace_id) })?;
+            if let Some(row) = row {
+                let zfs_name = format!("{}/{}", row_str(&row, "pool_name"), row_str(&row, "name"));
+                let quota_arg = if quota == 0 { "none".to_string() } else { quota.to_string() };
+                let out = crate::nas_common::priv_exec(&state, "zfs", &["set".into(), format!("quota={quota_arg}"), zfs_name.clone()], None, trace_id).await?;
+                if !out.ok { return Err(crate::nas_common::bad_cmd_error(trace_id, "更新用户主目录配额", &out)); }
+                let db_quota = if quota == 0 { None } else { Some(quota) };
+                sqlx::query("UPDATE storage_datasets SET quota_bytes = ?, updated_at = ? WHERE id = ?").bind(db_quota).bind(&current_time).bind(ds_id).execute(&mut *tx).await
+                    .map_err(|e| { tracing::error!(error = %e, "update home dataset quota record failed"); ApiError::internal(trace_id) })?;
+                quota_audit = Some(json!({"home_dataset": zfs_name, "quota_bytes": quota}));
+            }
+        }
+    }
+    sqlx::query("UPDATE users SET display_name = ?, quota_bytes = COALESCE(?, quota_bytes), version = version + 1, updated_at = ? WHERE id = ? AND version = ?")
+        .bind(&new_display)
+        .bind(body.quota_bytes)
         .bind(&current_time)
         .bind(&id)
         .bind(expected_version)
         .execute(&mut *tx)
         .await
         .map_err(|e| {
-            tracing::error!(error = %e, "update target display name failed");
+            tracing::error!(error = %e, "update target user failed");
             ApiError::internal(trace_id)
         })?;
     audit::append_tx(
@@ -447,7 +474,7 @@ pub async fn update_user(
             resource_id: Some(&id),
             outcome: "success",
             reason: None,
-            metadata: json!({"field": "display_name", "from": target.display_name, "to": body.display_name}),
+            metadata: json!({"field": "display_name", "from": target.display_name, "to": new_display, "quota": quota_audit}),
         },
     )
     .await

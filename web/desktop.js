@@ -591,7 +591,7 @@ function osRenderWelcome() {
   if (osCan(['shares.manage'])) checks.push({done:(c.shares_enabled || 0) > 0, label:'文件共享服务', hint:(c.shares_enabled || 0) > 0 ? `已有 ${c.shares_enabled} 个启用共享` : '尚未启用共享服务', action:'shares', btn:'共享服务'});
   if (osCan(['backup.manage'])) checks.push({done:Array.isArray(d.backup) && d.backup.length > 0, label:'首份备份任务', hint:(Array.isArray(d.backup) && d.backup.length) ? `已有 ${d.backup.length} 个备份任务` : '尚未配置备份', action:'backup', btn:'备份与恢复'});
   if (!checks.some(x => !x.done)) { host.classList.add('hidden'); return; }
-  const items = checks.map(x => `<div class="os-welcome-item${x.done ? ' done' : ''}"><span class="os-check">${osIcon(x.done ? 'i-check' : 'i-circle')}</span><div><b>${esc(x.label)}</b><span>${esc(x.hint)}</span></div>${x.done ? '' : `<button class="os-btn" onclick="osOpen('${x.action}')">${esc(x.btn)}</button>`}</div>`).join('');
+  const items = checks.map(x => `<div class="os-welcome-item${x.done ? ' done' : ''}"><span class="os-check">${osIcon(x.done ? 'i-check' : 'i-clock')}</span><div><b>${esc(x.label)}</b><span>${esc(x.hint)}</span></div>${x.done ? '' : `<button class="os-btn" onclick="osOpen('${x.action}')">${esc(x.btn)}</button>`}</div>`).join('');
   host.innerHTML = `<div class="os-widget-head"><span class="left">${osIcon('i-layers')}初始配置</span><button class="os-btn icon" aria-label="关闭欢迎卡" title="关闭欢迎卡" onclick="osDismissWelcome()">${osIcon('i-close')}</button></div>
     <div class="os-widget-value">欢迎，${esc(ME?.user?.display_name || ME?.user?.username || '用户')}</div>
     <div class="os-widget-sub" style="margin-bottom:10px">初始配置状态</div>

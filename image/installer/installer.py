@@ -25,7 +25,8 @@ GIB = 1024 * MIB
 SOURCE_DIR = Path(os.environ.get("LINAS_INSTALL_SOURCE", "/run/linas-live/iso/INSTALL"))
 LIVE_ROOT_SOURCE = "/opt/linas-installer"
 INSTALL_DIR = Path(LIVE_ROOT_SOURCE)
-MIN_BYTES = 8 * GIB
+# compact 布局固定占约 6.75 GiB，再加约 512 MiB 最小数据分区；这样标称 8GB（约 7.45 GiB）的盘也能安装。
+MIN_BYTES = 7 * GIB + 256 * MIB
 POOL_SPLIT_BYTES = 16 * GIB
 DATA_TARGET_BYTES = 8 * GIB
 BLKGETSIZE64 = 0x80081272
@@ -106,7 +107,7 @@ def list_disks() -> list[dict]:
         if os.path.realpath(dev) in mounted:
             used = True
         if size < MIN_BYTES:
-            reason = f"容量不足 8 GiB（{size / GIB:.1f} GiB）"
+            reason = f"容量不足 7.25 GiB（标称 8GB 盘可用；当前 {size / GIB:.2f} GiB）"
         elif used:
             reason = "磁盘或分区正在使用 / 挂载中"
         else:
@@ -281,7 +282,7 @@ def install_disk(device_arg: str) -> None:
             raise RuntimeError(disks[device]["reason"])
         total = block_size(device)
         if total < MIN_BYTES:
-            raise RuntimeError("目标磁盘小于 8 GiB")
+            raise RuntimeError("目标磁盘小于 7.25 GiB")
         set_progress(5, f"写入 GPT 分区表到 {device}")
         parts = write_layout_gpt(device, layout, total)
         ensure_partitions_visible(device)

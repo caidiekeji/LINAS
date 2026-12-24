@@ -1497,7 +1497,7 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
         "version": 1, "disk_guid": layout.disk_guid, "total_bytes": layout.total_bytes,
         "parts": [{"name": p["name"], "role": p["role"], "start": p["start"],
                    "end": p["end"], "unique": p["unique"], "type": p["type"]} for p in layout.parts],
-        "fs_uuids": fs_uuids, "min_bytes": 8 * GIB,
+        "fs_uuids": fs_uuids, "min_bytes": 7 * GIB + 256 * MIB,
     }
     iso = OUT / "linas-0.1.0-amd64-installer.iso"
     if iso.exists():

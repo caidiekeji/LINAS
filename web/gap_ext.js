@@ -2,6 +2,7 @@
 /* LINAS P0-P5 capability governance frontend: real endpoints only, no placeholders. */
 (function(){
   if (typeof VIEWS === 'undefined') return;
+  const GAP_TAB_ICONS = {storage:'i-hard-drive',protocol:'i-globe',search:'i-search',cfgbackup:'i-archive',security:'i-shield',network:'i-router',apps:'i-container',media:'i-film',vms:'i-monitor',monitor:'i-activity',tasks:'i-wind',lifecycle:'i-history'};
   const GAP_TABS = [
     ['storage','存储运维'],['protocol','协议与 iSCSI'],['search','搜索与传输'],['cfgbackup','配置备份'],
     ['security','安全扩展'],['network','网络扩展'],['apps','应用与容器'],['media','媒体与识别'],
@@ -22,7 +23,7 @@
 
   function gapTabs(){
     const el=$('#gap-tabs'); if(!el) return;
-    el.innerHTML = GAP_TABS.map(([k,l])=>`<button class="tab ${GE.tab===k?'active':''}" onclick="gapGo('${k}')">${esc(l)}</button>`).join('');
+    el.innerHTML = GAP_TABS.map(([k,l])=>`<button class="tab ${GE.tab===k?'active':''}" data-icon-label="${esc(l)}" onclick="gapGo('${k}')"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#${GAP_TAB_ICONS[k]||'i-grid'}"></use></svg>${esc(l)}</button>`).join('');
   }
   window.gapGo = t => { GE.tab=t; gapTabs(); loadGapTab(); };
   window.gapRefresh = () => loadGapTab();

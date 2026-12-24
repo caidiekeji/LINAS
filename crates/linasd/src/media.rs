@@ -482,13 +482,21 @@ pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<
         lines.push_str(&format!("port={}\n", body.port));
         let mut seen = 0usize;
         for lib in &body.library_ids {
-            let row = sqlx::query("SELECT l.subpath, l.enabled, d.mount_path FROM media_libraries l JOIN storage_datasets d ON d.id = l.dataset_id WHERE l.id = ?").bind(lib).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+            let row = sqlx::query("SELECT l.subpath, l.enabled, l.kind, d.mount_path FROM media_libraries l JOIN storage_datasets d ON d.id = l.dataset_id WHERE l.id = ?").bind(lib).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
             let row = row.ok_or_else(|| ApiError::field(trace, "library_ids", format!("媒体库不存在: {lib}")))?;
             if row.try_get::<i64,_>("enabled").unwrap_or(1) == 0 { return Err(ApiError::field(trace, "library_ids", format!("媒体库已停用: {lib}"))); }
             let mount = row_str(&row, "mount_path"); let sub = row_str(&row, "subpath");
             let full = if sub.is_empty() { mount } else { format!("{}/{}", mount.trim_end_matches('/'), sub) };
             if !Path::new(&full).is_dir() { continue; }
-            for kind in ["V", "P", "A"] { lines.push_str(&format!("media_dir={kind},{full}\n")); }
+            // 只把媒体库声明的类型写入 MiniDLNA；混合库才同时暴露 V/P/A，避免照片库被当成视频或音乐目录扫描。
+            let library_kind = row_str(&row, "kind").to_ascii_lowercase();
+            let dlna_kinds: Vec<&str> = match library_kind.as_str() {
+                "video" | "videos" | "movie" | "movies" => vec!["V"],
+                "photo" | "photos" | "image" | "images" => vec!["P"],
+                "audio" | "music" => vec!["A"],
+                _ => vec!["V", "P", "A"],
+            };
+            for kind in dlna_kinds { lines.push_str(&format!("media_dir={kind},{full}\n")); }
             seen += 1;
         }
         if seen == 0 { return Err(ApiError::field(trace, "library_ids", "没有可用的媒体库目录")); }

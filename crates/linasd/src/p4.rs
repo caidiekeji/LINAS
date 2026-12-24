@@ -462,7 +462,14 @@ fn ssdp_discover()->Vec<(String,String,String)>{
 }
 async fn dlna_enabled(state:&AppState)->bool{ get_setting(&state.pool,"media.dlna").await.and_then(|v|v["enabled"].as_bool()).unwrap_or(false) }
 async fn allowed_media_path(state:&AppState,path:&str,t:&str)->ApiResult<std::path::PathBuf>{
-    let rows=sqlx::query("SELECT d.mount_path, l.subpath FROM media_libraries l JOIN storage_datasets d ON d.id = l.dataset_id WHERE l.enabled = 1").fetch_all(&state.pool).await.map_err(|_|internal(t))?;
+    // 只允许投送 DLNA 配置中显式暴露的媒体库；未暴露的库即使已启用也不能通过投送读取。
+    let raw:Option<String>=sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
+    let configured:Vec<String>=raw.and_then(|v|serde_json::from_str::<Value>(&v).ok()).and_then(|cfg|cfg["library_ids"].as_array().cloned()).map(|a|a.iter().filter_map(|v|v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    if configured.is_empty(){return Err(ApiError::field(t,"media_path","DLNA 未配置可访问的媒体库"));}
+    let placeholders=vec!["?";configured.len()].join(",");
+    let sql=format!("SELECT d.mount_path, l.subpath FROM media_libraries l JOIN storage_datasets d ON d.id = l.dataset_id WHERE l.enabled = 1 AND l.id IN ({placeholders})");
+    let mut q=sqlx::query(&sql); for id in &configured { q=q.bind(id); }
+    let rows=q.fetch_all(&state.pool).await.map_err(|_|internal(t))?;
     let canonical=std::fs::canonicalize(path).map_err(|_|ApiError::field(t,"media_path","媒体文件不存在或不可读"))?;
     if !canonical.is_file(){return Err(ApiError::field(t,"media_path","媒体路径不是文件"));}
     for r in rows {
@@ -541,6 +548,13 @@ pub struct CastReq { pub renderer_id: String, pub media_path: String }
 pub async fn start_cast(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(b): NasJson<CastReq>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"media.use")?;
     if !dlna_enabled(&state).await { return Err(ApiError::new(t,StatusCode::CONFLICT,"LINAS-DLNA-DISABLED","DLNA 服务未启用","请先在管理员设置中启用 DLNA")); }
+    let cfg_raw:Option<String>=sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
+    let cfg_groups:std::collections::HashSet<String>=cfg_raw.and_then(|v|serde_json::from_str::<Value>(&v).ok()).and_then(|cfg|cfg["user_groups"].as_array().cloned()).map(|a|a.iter().filter_map(|v|v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    if cfg_groups.is_empty(){return Err(ApiError::new(t,StatusCode::FORBIDDEN,"LINAS-DLNA-GROUP","当前账户不在 DLNA 允许的用户组中","请联系管理员在 DLNA 配置中允许你所在的用户组"));}
+    let user_groups=sqlx::query("SELECT g.id, g.name FROM group_members gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ?").bind(&ctx.user.id).fetch_all(&state.pool).await.map_err(|_|internal(t))?;
+    if !user_groups.iter().any(|g|cfg_groups.contains(&row_str(g,"id"))||cfg_groups.contains(&row_str(g,"name"))) {
+        return Err(ApiError::new(t,StatusCode::FORBIDDEN,"LINAS-DLNA-GROUP","当前账户不在 DLNA 允许的用户组中","请联系管理员在 DLNA 配置中允许你所在的用户组"));
+    }
     let r=sqlx::query("SELECT name,location,control_url FROM dlna_renderers WHERE id=?").bind(&b.renderer_id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"DLNA 渲染器"))?;
     if row_str(&r,"control_url").is_empty(){return Err(ApiError::new(t,axum::http::StatusCode::UNPROCESSABLE_ENTITY,"LINAS-DLNA-NO-CONTROL","渲染器缺少控制端点","重新发现渲染器后再试"));}
     if b.media_path.trim().is_empty()||b.media_path.contains("..")||b.media_path.contains('\0')||b.media_path.len()>1024{return Err(ApiError::field(t,"media_path","媒体路径不合法"));}

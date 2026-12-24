@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+<!-- SVG 图标 Sprite：放到 <body> 任意位置，不会显示 -->
+<svg id="sprite" xmlns="http://www.w3.org/2000/svg" style="display:none">
 
   <!-- ================= 基础 ================= -->
   <symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-cat="基础" data-name="首页"><path d="M3 9.5 12 2l9 7.5V20a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><path d="M9 22v-7h6v7"></path></symbol>
