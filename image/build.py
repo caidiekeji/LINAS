@@ -1337,7 +1337,7 @@ def build_installer_initrd(dest: Path) -> tuple[Path, list[str]]:
         dep_map[mod.strip()] = [d.strip() for d in deps.split() if d.strip()]
     wanted_names = [
         "loop.ko.xz", "cdrom.ko.xz", "isofs.ko.xz", "overlay.ko.xz",
-        "sr_mod.ko.xz", "sd_mod.ko.xz", "libata.ko.xz", "ata_piix.ko.xz",
+        "sr_mod.ko.xz", "sd_mod.ko.xz", "libata.ko.xz", "ata_piix.ko.xz", "virtio_pci.ko.xz",
         "ahci.ko.xz", "libahci.ko.xz", "virtio_scsi.ko.xz", "virtio_blk.ko.xz",
         "nvme.ko.xz", "nvme-core.ko.xz", "usb-common.ko.xz", "usbcore.ko.xz",
         "xhci-hcd.ko.xz", "xhci-pci.ko.xz", "xhci-pci-renesas.ko.xz",
@@ -1500,10 +1500,19 @@ def build_live_rootfs(rootfs: Path) -> Path:
     if proc.returncode != 0:
         raise RuntimeError("live rootfs injection failed:\n" + proc.stdout[-2000:])
     e2fsck_fix(live)
-    # 1.5 GiB is enough for the minimal rootfs and the signed K3s package payload.
-    target = 1536 * MIB
-    run(["resize2fs", str(live), "1536M"])
-    run(["truncate", "-s", "1536M", live])
+    # LIVE.IMG 逻辑字节数会原样计入 ISO；默认 1664M 给离线组件仓库留余量，同时让 ISO 远低于 Release 2 GiB 上限。
+    import re as _re
+    size_mib = 1664
+    for _ in range(3):
+        proc = subprocess.run(["resize2fs", str(live), f"{size_mib}M"], capture_output=True, text=True)
+        if proc.returncode == 0:
+            break
+        m = _re.search(r"minimum \((\d+)\)", (proc.stderr or "") + (proc.stdout or ""))
+        if not m:
+            raise RuntimeError(f"live rootfs resize2fs failed: {proc.stderr or proc.stdout}")
+        size_mib = (int(m.group(1)) * 4) // 1024 + 64
+    run(["resize2fs", str(live), f"{size_mib}M"])
+    run(["truncate", "-s", f"{size_mib}M", live])
     e2fsck_fix(live)
     print(f"live rootfs ready: {live.stat().st_size // MIB} MiB", flush=True)
     return live
