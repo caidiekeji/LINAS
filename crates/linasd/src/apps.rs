@@ -306,7 +306,7 @@ async fn vnc_port_for(state: &AppState, name: &str, trace: &str) -> Option<i64> 
 
 pub async fn list_vms(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
-    let rows = sqlx::query("SELECT id, name, vcpus, memory_mb, disk_gb, iso_path, network, vnc_port, state, created_at, updated_at FROM vms ORDER BY created_at ASC")
+    let rows = sqlx::query("SELECT id, name, vcpus, memory_mb, disk_gb, iso_path, network, vnc_port, state, os_type, created_at, updated_at FROM vms ORDER BY created_at ASC")
         .fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
     let kvm = std::path::Path::new("/dev/kvm").exists();
     let mut items = Vec::new();
@@ -317,14 +317,15 @@ pub async fn list_vms(State(state): State<AppState>, Extension(req): Extension<R
         let vnc = if live == "running" { vnc_port_for(&state, &name, trace).await.or(r.try_get::<Option<i64>, _>("vnc_port").unwrap_or(None)) } else { r.try_get::<Option<i64>, _>("vnc_port").unwrap_or(None) };
         items.push(json!({"id": id, "name": name, "vcpus": r.try_get::<i64, _>("vcpus").unwrap_or(1), "memory_mb": r.try_get::<i64, _>("memory_mb").unwrap_or(0),
             "disk_gb": r.try_get::<i64, _>("disk_gb").unwrap_or(0), "iso_path": row_str(&r, "iso_path"), "network": row_str(&r, "network"),
-            "vnc_port": vnc, "state": live, "created_at": row_str(&r, "created_at"), "updated_at": row_str(&r, "updated_at")}));
+            "vnc_port": vnc, "state": live, "os_type": row_str(&r, "os_type"), "created_at": row_str(&r, "created_at"), "updated_at": row_str(&r, "updated_at")}));
     }
     Ok(Json(json!({"items": items, "kvm_available": kvm, "libvirt_live": kvm || items.iter().any(|i| i["state"] != "missing")})))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct VmReq { pub name: String, #[serde(default = "default_vcpus")] pub vcpus: i64, #[serde(default = "default_mem")] pub memory_mb: i64, #[serde(default = "default_disk")] pub disk_gb: i64, #[serde(default)] pub iso_path: String, #[serde(default = "default_net")] pub network: String, #[serde(default)] pub start: bool, #[serde(default = "default_vm_firmware")] pub firmware: String, #[serde(default = "default_vm_machine")] pub machine: String, #[serde(default = "default_vm_cpu_mode")] pub cpu_mode: String, #[serde(default)] pub tpm: bool, #[serde(default)] pub autostart: bool }
+pub struct VmReq { pub name: String, #[serde(default = "default_vcpus")] pub vcpus: i64, #[serde(default = "default_mem")] pub memory_mb: i64, #[serde(default = "default_disk")] pub disk_gb: i64, #[serde(default)] pub iso_path: String, #[serde(default = "default_net")] pub network: String, #[serde(default)] pub start: bool, #[serde(default = "default_vm_os_type")] pub os_type: String, #[serde(default = "default_vm_firmware")] pub firmware: String, #[serde(default = "default_vm_machine")] pub machine: String, #[serde(default = "default_vm_cpu_mode")] pub cpu_mode: String, #[serde(default)] pub tpm: bool, #[serde(default)] pub autostart: bool }
+fn default_vm_os_type() -> String { "linux".into() }
 fn default_vm_firmware() -> String { "uefi".into() } fn default_vm_machine() -> String { "q35".into() } fn default_vm_cpu_mode() -> String { "host-passthrough".into() }
 fn default_vcpus() -> i64 { 2 } fn default_mem() -> i64 { 2048 } fn default_disk() -> i64 { 20 } fn default_net() -> String { "default".into() }
 
@@ -347,6 +348,7 @@ pub async fn create_vm(State(state): State<AppState>, Extension(req): Extension<
         if !iso.starts_with("/mnt/") && !iso.starts_with("/var/lib/libvirt/images/") { return Err(ApiError::field(trace, "iso_path", "ISO 路径必须位于 /mnt/ 或 /var/lib/libvirt/images/ 下")); }
         if iso.contains("..") || !iso.to_ascii_lowercase().ends_with(".iso") || !std::path::Path::new(&iso).is_file() { return Err(ApiError::field(trace, "iso_path", "ISO 文件不存在或不是 .iso 文件")); }
     }
+    if !matches!(body.os_type.as_str(), "linux" | "windows" | "windows11" | "bsd" | "other") { return Err(ApiError::field(trace, "os_type", "OS 类型仅支持 linux、windows、windows11、bsd 或 other")); }
     if !matches!(body.firmware.as_str(), "uefi" | "bios") { return Err(ApiError::field(trace, "firmware", "固件类型仅支持 uefi 或 bios")); }
     if !matches!(body.machine.as_str(), "q35" | "i440fx") { return Err(ApiError::field(trace, "machine", "机型仅支持 q35 或 i440fx")); }
     if !matches!(body.cpu_mode.as_str(), "host-model" | "host-passthrough") { return Err(ApiError::field(trace, "cpu_mode", "CPU 模式仅支持 host-model 或 host-passthrough")); }
@@ -377,8 +379,8 @@ pub async fn create_vm(State(state): State<AppState>, Extension(req): Extension<
     let nics = json!([{"idx":0,"kind":"network","model":"virtio","bridge":body.network,"enabled":true}]);
     let disks = json!([{"idx":0,"target":"vda","bus":"virtio","format":"qcow2","path":disk_path,"readonly":false}]);
     let db_ok = async {
-        sqlx::query("INSERT INTO vms (id, name, vcpus, memory_mb, disk_gb, iso_path, network, vnc_port, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .bind(&id).bind(&body.name).bind(body.vcpus).bind(body.memory_mb).bind(body.disk_gb).bind(&iso).bind(&body.network).bind(vnc).bind(&cur_state).bind(&now).bind(&now)
+        sqlx::query("INSERT INTO vms (id, name, vcpus, memory_mb, disk_gb, iso_path, network, vnc_port, state, os_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(&id).bind(&body.name).bind(body.vcpus).bind(body.memory_mb).bind(body.disk_gb).bind(&iso).bind(&body.network).bind(vnc).bind(&cur_state).bind(&body.os_type).bind(&now).bind(&now)
             .execute(&state.pool).await.map_err(|_| internal(trace))?;
         sqlx::query("INSERT INTO vm_runtime_configs (vm_id,machine,firmware,cpu_mode,nics_json,disks_json,passthrough_json,tpm,autostart,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
             .bind(&id).bind(&body.machine).bind(&body.firmware).bind(&body.cpu_mode).bind(nics.to_string()).bind(disks.to_string()).bind("[]").bind(i64::from(body.tpm)).bind(i64::from(body.autostart)).bind(&now)
@@ -386,8 +388,8 @@ pub async fn create_vm(State(state): State<AppState>, Extension(req): Extension<
         Ok::<(), ApiError>(())
     }.await;
     if let Err(e) = db_ok { let _ = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "undefine".into(), name.clone(), "--nvram".into()], None, trace).await; let _ = priv_exec(&state, "rm".into(), &["-f".into(), disk_path], None, trace).await; return Err(e); }
-    audit_action(&state, &headers, &ctx, "vms.create", "vm", Some(&id), json!({"name": body.name, "vcpus": body.vcpus, "memory_mb": body.memory_mb, "disk_gb": body.disk_gb, "firmware": body.firmware, "machine": body.machine, "tpm": body.tpm, "autostart": body.autostart})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id": id, "name": body.name, "state": cur_state, "vnc_port": vnc, "firmware": body.firmware, "tpm": body.tpm, "autostart": body.autostart}))))
+    audit_action(&state, &headers, &ctx, "vms.create", "vm", Some(&id), json!({"name": body.name, "vcpus": body.vcpus, "memory_mb": body.memory_mb, "disk_gb": body.disk_gb, "os_type": body.os_type, "firmware": body.firmware, "machine": body.machine, "tpm": body.tpm, "autostart": body.autostart})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "name": body.name, "state": cur_state, "vnc_port": vnc, "os_type": body.os_type, "firmware": body.firmware, "tpm": body.tpm, "autostart": body.autostart}))))
 }
 
 #[derive(Debug, Deserialize)]
@@ -431,25 +433,69 @@ pub async fn list_vm_snapshots(State(state): State<AppState>, Extension(req): Ex
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct VmSnapshotReq { pub name: String }
+pub struct VmSnapshotReq { pub name: String, #[serde(default)] pub quiesce: bool }
+
+async fn vm_snapshot_names(state: &AppState, domain: &str, trace: &str) -> ApiResult<Vec<String>> {
+    let out = priv_exec(state, "virsh", &["-c".into(), "qemu:///system".into(), "snapshot-list".into(), domain.to_string(), "--name".into()], None, trace).await?;
+    if !out.ok { return Err(bad_cmd_error(trace, "读取虚拟机快照列表", &out)); }
+    Ok(out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
 
 pub async fn create_vm_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<VmSnapshotReq>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let trace = &req.0; require_cap(&ctx, trace, "vms.operate")?;
+    let trace = &req.0; require_cap(&ctx, trace, "vms.manage")?;
     let (_, name, _, _, _, _, _, _, _) = vm_row(&state, &id, trace).await?;
     if !valid_name(&body.name, 64) { return Err(ApiError::field(trace, "name", "快照名称不合法")); }
-    let out = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "snapshot-create-as".into(), vm_name(&name), body.name.clone()], None, trace).await?;
+    let domain = vm_name(&name);
+    let existing = vm_snapshot_names(&state, &domain, trace).await?;
+    if existing.len() >= 16 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-VM-SNAPSHOT-LIMIT", "快照数量已达上限", "每台虚拟机最多保留 16 个快照，请先删除不再需要的快照")); }
+    if existing.iter().any(|s| s == &body.name) { return Err(conflict(trace, "同名虚拟机快照已存在")); }
+    let mut args = vec!["-c".to_string(), "qemu:///system".into(), "snapshot-create-as".into(), domain.clone(), body.name.clone()];
+    if body.quiesce { args.push("--quiesce".into()); }
+    let out = priv_exec(&state, "virsh", &args, None, trace).await?;
     if !out.ok { return Err(bad_cmd_error(trace, "创建虚拟机快照", &out)); }
-    audit_action(&state, &headers, &ctx, "vms.snapshot.create", "vm", Some(&id), json!({"snapshot": body.name})).await;
-    Ok((StatusCode::CREATED, Json(json!({"created": true, "name": body.name}))))
+    audit_action(&state, &headers, &ctx, "vms.snapshot.create", "vm", Some(&id), json!({"snapshot": body.name, "quiesce": body.quiesce})).await;
+    Ok((StatusCode::CREATED, Json(json!({"created": true, "name": body.name, "quiesce": body.quiesce}))))
 }
 
 pub async fn delete_vm_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath((id, snap)): AxPath<(String, String)>) -> ApiResult<Json<Value>> {
-    let trace = &req.0; require_cap(&ctx, trace, "vms.operate")?;
+    let trace = &req.0; require_cap(&ctx, trace, "vms.manage")?;
     let (_, name, _, _, _, _, _, _, _) = vm_row(&state, &id, trace).await?;
     if !valid_name(&snap, 64) { return Err(ApiError::field(trace, "name", "快照名称不合法")); }
     let out = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "snapshot-delete".into(), vm_name(&name), snap.clone()], None, trace).await?;
     if !out.ok { return Err(bad_cmd_error(trace, "删除虚拟机快照", &out)); }
+    audit_action(&state, &headers, &ctx, "vms.snapshot.delete", "vm", Some(&id), json!({"snapshot": snap})).await;
     Ok(Json(json!({"deleted": true, "name": snap})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmSnapshotRollbackReq { pub confirm: String, #[serde(default)] pub accept_no_pre_restore: bool }
+
+pub async fn rollback_vm_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath((id, snap)): AxPath<(String, String)>, NasJson(body): NasJson<VmSnapshotRollbackReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "vms.manage")?;
+    let (_, name, _, _, _, _, _, _, _) = vm_row(&state, &id, trace).await?;
+    if !valid_name(&snap, 64) { return Err(ApiError::field(trace, "name", "快照名称不合法")); }
+    if body.confirm.trim() != snap { return Err(ApiError::field(trace, "confirm", "请输入要回滚的快照名称以确认回滚")); }
+    let domain = vm_name(&name);
+    let live = vm_live_state(&state, &name, trace).await;
+    if matches!(live.as_str(), "running" | "paused" | "pmsuspended") { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-VM-RUNNING", "虚拟机正在运行", "回滚快照前请先停止虚拟机")); }
+    let snapshots = vm_snapshot_names(&state, &domain, trace).await?;
+    if !snapshots.iter().any(|s| s == &snap) { return Err(nf(trace, "虚拟机快照")); }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let suffix: String = new_id().chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
+    let pre_name = format!("pre_restore_{secs}_{suffix}");
+    let pre = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "snapshot-create-as".into(), domain.clone(), pre_name.clone()], None, trace).await?;
+    let pre_restore = if pre.ok { Some(pre_name.clone()) } else if body.accept_no_pre_restore { None } else {
+        let detail = pre.stderr.lines().last().unwrap_or("创建 pre_restore 安全快照失败").chars().take(240).collect::<String>();
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-VM-PRE-RESTORE-FAILED", "无法创建回滚前安全快照", format!("{detail}；可确认接受风险后跳过安全快照重试")));
+    };
+    let out = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "snapshot-revert".into(), domain, snap.clone()], None, trace).await?;
+    if !out.ok { return Err(bad_cmd_error(trace, "回滚虚拟机快照", &out)); }
+    let live = vm_live_state(&state, &name, trace).await;
+    let vnc = if live == "running" { vnc_port_for(&state, &name, trace).await } else { None };
+    let _ = sqlx::query("UPDATE vms SET state = ?, vnc_port = ?, updated_at = ? WHERE id = ?").bind(&live).bind(vnc).bind(iso_now()).bind(&id).execute(&state.pool).await;
+    audit_action(&state, &headers, &ctx, "vms.snapshot.rollback", "vm", Some(&id), json!({"snapshot": snap, "pre_restore": pre_restore})).await;
+    Ok(Json(json!({"rolled_back": true, "snapshot": snap, "pre_restore": pre_restore, "state": live, "vnc_port": vnc})))
 }
 
 pub async fn list_isos(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {

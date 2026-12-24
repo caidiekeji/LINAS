@@ -256,3 +256,28 @@ html[data-theme="dark"] .acc-avatar{background:var(--os-accent-solid);color:var(
   #gap-tabs .tab{min-height:40px}
   #gap-body .toolbar .btn{min-height:40px}
 }
+
+/* F-67 VM 创建向导：桌面双栏摘要常驻，移动端单列重排、步骤可横向滑动 */
+.vm-wizard-steps{display:flex;gap:6px;overflow-x:auto;padding-bottom:6px;margin-bottom:12px;scrollbar-width:none}
+.vm-wizard-steps::-webkit-scrollbar{display:none}
+.vm-step-btn{display:inline-flex;align-items:center;gap:6px;min-height:40px;padding:6px 10px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--muted);font:inherit;cursor:pointer;white-space:nowrap}
+.vm-step-btn i{font-style:normal;width:20px;height:20px;border-radius:50%;display:grid;place-items:center;background:var(--line);color:var(--text);font-size:12px}
+.vm-step-btn.is-active{border-color:var(--accent);color:var(--text);background:var(--accent-soft)}
+.vm-step-btn.is-active i{background:var(--accent);color:var(--on-accent)}
+.vm-wizard-body{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(220px,.85fr);gap:16px;align-items:start}
+.vm-step-panel{display:none}
+.vm-step-panel.is-active{display:block}
+.vm-step-panel h4,.vm-wizard-summary h4{margin:0 0 10px;font-size:14px}
+.vm-wizard-summary{padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--surface-muted);position:sticky;top:0}
+.vm-summary-list{display:grid;gap:8px;margin-bottom:8px}
+.vm-summary-list div{display:flex;justify-content:space-between;gap:10px;font-size:13px}
+.vm-summary-list span{color:var(--muted);flex:none}
+.vm-summary-list b{font-weight:600;text-align:right;overflow-wrap:anywhere}
+.vm-wizard-actions{justify-content:flex-end}
+@media (max-width:768px){
+  .vm-wizard-body{grid-template-columns:1fr}
+  .vm-wizard-summary{position:static;order:-1}
+  .vm-step-btn{min-height:44px;padding:8px 12px}
+  .vm-wizard-actions{position:sticky;bottom:0;background:var(--bg);padding:10px 0 calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--line);z-index:2}
+  .vm-wizard-actions .btn{flex:1;min-height:44px}
+}
