@@ -100,30 +100,86 @@ pub async fn audit_export(State(state): State<AppState>, Extension(req): Extensi
     let format=q.get("format").map(String::as_str).unwrap_or("jsonl");
     if !matches!(format,"csv"|"jsonl"){return Err(ApiError::field(t,"format","格式仅支持 csv 或 jsonl"));}
     if let (Some(f),Some(to))=(q.get("from"),q.get("to")) { if let (Ok(fd),Ok(td))=(chrono::DateTime::parse_from_rfc3339(f),chrono::DateTime::parse_from_rfc3339(to)) { if td<fd{return Err(ApiError::field(t,"to","结束时间必须晚于开始时间"));} if (td-fd).num_days()>365{return Err(ApiError::field(t,"from","导出时间范围最大 365 天"));} } }
-    let (mut sql,filters)=audit_filters(&q); sql.push_str(" ORDER BY e.rowid DESC LIMIT 100000");
+    const LIMIT_BYTES: i64 = 100 * 1024 * 1024;
+    let (mut sql,filters)=audit_filters(&q);
+    let suffix=sql.split(" WHERE 1=1").nth(1).unwrap_or("").to_string();
+    let est_sql=format!("SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(e.id)+LENGTH(e.ts)+LENGTH(e.action)+LENGTH(e.resource_type)+LENGTH(e.outcome)+COALESCE(LENGTH(e.reason),0)+COALESCE(LENGTH(e.metadata),0)+160),0) AS b FROM audit_events e LEFT JOIN users u ON u.id=e.actor_id WHERE 1=1{suffix}");
+    let mut est_q=sqlx::query(&est_sql); for f in &filters { est_q=est_q.bind(f); }
+    let est_row=est_q.fetch_one(&state.pool).await.map_err(|_| internal(t))?;
+    let total_rows: i64=est_row.try_get("c").unwrap_or(0);
+    let est_bytes: i64=est_row.try_get("b").unwrap_or(0);
+    let parts: Option<usize>=match q.get("parts") { None=>None, Some(v)=>Some(v.parse::<usize>().map_err(|_| ApiError::field(t,"parts","分卷数必须为 1–12 的整数"))?), };
+    if let Some(n)=parts { if n==0 || n>12 { return Err(ApiError::field(t,"parts","分卷数最多 12 个")); } }
+    if est_bytes > LIMIT_BYTES {
+        match parts {
+            None => return Err(ApiError::new(t, StatusCode::PAYLOAD_TOO_LARGE, "LINAS-LIMIT-001", "导出超过 100 MiB 上限", format!("当前约 {:.1} MiB / {total_rows} 行；请缩小时间范围、降低精度，或指定 parts=1..12 分卷导出", est_bytes as f64 / 1048576.0))),
+            Some(1) => return Err(ApiError::new(t, StatusCode::PAYLOAD_TOO_LARGE, "LINAS-LIMIT-001", "单卷导出超过 100 MiB 上限", "请增加分卷数（最多 12 卷）或缩小范围")),
+            Some(_) => {}
+        }
+    }
+    sql.push_str(" ORDER BY e.rowid DESC");
     let mut query=sqlx::query(&sql); for f in &filters { query=query.bind(f); }
     let rows=query.fetch_all(&state.pool).await.map_err(|_| internal(t))?;
     let include_meta=q.get("fields").map(String::as_str).unwrap_or("standard")!="standard";
+    let mut out=String::new();
     if format=="csv" {
-        let mut out=String::from("\u{feff}id,ts,actor_type,actor_id,actor_username,source_ip,action,resource_type,resource_id,outcome,reason");
+        out.push_str("\u{feff}id,ts,actor_type,actor_id,actor_username,source_ip,action,resource_type,resource_id,outcome,reason");
         if include_meta { out.push_str(",metadata"); } out.push('\n');
         for r in &rows {
             let mut line=vec![row_str(r,"id"),row_str(r,"ts"),row_str(r,"actor_type"),row_opt_str(r,"actor_id").unwrap_or_default(),row_opt_str(r,"actor_username").unwrap_or_default(),row_opt_str(r,"source_ip").unwrap_or_default(),row_str(r,"action"),row_str(r,"resource_type"),row_opt_str(r,"resource_id").unwrap_or_default(),row_str(r,"outcome"),row_opt_str(r,"reason").unwrap_or_default()];
             if include_meta { line.push(redact_meta(&row_str(r,"metadata"))); }
             out.push_str(&line.iter().map(|s| escape_csv(s)).collect::<Vec<_>>().join(",")); out.push('\n');
         }
-        audit_action(&state,&headers,&ctx,"audit.export","audit",None,json!({"format":"csv","rows":rows.len()})).await;
+    } else {
+        for r in &rows {
+            let mut v=json!({"id":row_str(r,"id"),"ts":row_str(r,"ts"),"actor_type":row_str(r,"actor_type"),"actor_id":row_opt_str(r,"actor_id"),"actor_username":row_opt_str(r,"actor_username"),"source_ip":row_opt_str(r,"source_ip"),"action":row_str(r,"action"),"resource_type":row_str(r,"resource_type"),"resource_id":row_opt_str(r,"resource_id"),"outcome":row_str(r,"outcome"),"reason":row_opt_str(r,"reason")});
+            if include_meta { if let Ok(m)=serde_json::from_str::<Value>(&redact_meta(&row_str(r,"metadata"))) { v["metadata"]=m; } }
+            out.push_str(&v.to_string()); out.push('\n');
+        }
+    }
+    if out.len() as i64 > LIMIT_BYTES && parts.unwrap_or(1)<=1 {
+        return Err(ApiError::new(t, StatusCode::PAYLOAD_TOO_LARGE, "LINAS-LIMIT-001", "导出超过 100 MiB 上限", "请缩小范围或使用分卷导出（parts 最多 12）"));
+    }
+    if parts.unwrap_or(1)>1 || out.len() as i64 > LIMIT_BYTES {
+        let n=parts.unwrap_or(1);
+        let lines: Vec<&str>=out.lines().collect();
+        let header=if format=="csv" && !lines.is_empty() { Some(lines[0]) } else { None };
+        let body: Vec<&str>=if header.is_some() { lines[1..].to_vec() } else { lines };
+        let per=(body.len()+n-1)/n;
+        let mut buf=std::io::Cursor::new(Vec::new());
+        {
+            let mut zw=zip::ZipWriter::new(&mut buf);
+            let opts=zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            use std::io::Write as _;
+            for idx in 0..n {
+                let chunk=&body[idx*per..std::cmp::min(body.len(), (idx+1)*per)];
+                let mut part=String::new();
+                if let Some(h)=header { part.push_str(h); part.push('\n'); }
+                for l in chunk { part.push_str(l); part.push('\n'); }
+                if part.len() as i64 > LIMIT_BYTES {
+                    return Err(ApiError::new(t, StatusCode::PAYLOAD_TOO_LARGE, "LINAS-LIMIT-001", "分卷仍超过 100 MiB 上限", "请增加分卷数（最多 12 卷）或缩小范围"));
+                }
+                let name=if format=="csv" { format!("linas-audit-export-{:02}.csv", idx+1) } else { format!("linas-audit-export-{:02}.jsonl", idx+1) };
+                zw.start_file(name, opts).map_err(|_| internal(t))?;
+                zw.write_all(part.as_bytes()).map_err(|_| internal(t))?;
+            }
+            zw.finish().map_err(|_| internal(t))?;
+        }
+        audit_action(&state,&headers,&ctx,"audit.export","audit",None,json!({"format":format,"rows":rows.len(),"parts":n,"bytes":buf.get_ref().len()})).await;
+        return Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE,"application/zip").header(header::CONTENT_DISPOSITION,"attachment; filename=\"linas-audit-export.zip\"").header(header::CACHE_CONTROL,"no-store").body(Body::from(buf.into_inner())).unwrap());
+    }
+    audit_action(&state,&headers,&ctx,"audit.export","audit",None,json!({"format":format,"rows":rows.len()})).await;
+    if format=="csv" {
         return Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE,"text/csv; charset=utf-8").header(header::CONTENT_DISPOSITION,"attachment; filename=\"linas-audit-export.csv\"").body(Body::from(out)).unwrap());
     }
-    let mut out=String::new();
-    for r in &rows {
-        let mut v=json!({"id":row_str(r,"id"),"ts":row_str(r,"ts"),"actor_type":row_str(r,"actor_type"),"actor_id":row_opt_str(r,"actor_id"),"actor_username":row_opt_str(r,"actor_username"),"source_ip":row_opt_str(r,"source_ip"),"action":row_str(r,"action"),"resource_type":row_str(r,"resource_type"),"resource_id":row_opt_str(r,"resource_id"),"outcome":row_str(r,"outcome"),"reason":row_opt_str(r,"reason")});
-        if include_meta { if let Ok(m)=serde_json::from_str::<Value>(&redact_meta(&row_str(r,"metadata"))) { v["metadata"]=m; } }
-        out.push_str(&v.to_string()); out.push('\n');
-    }
-    audit_action(&state,&headers,&ctx,"audit.export","audit",None,json!({"format":"jsonl","rows":rows.len()})).await;
     Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE,"application/x-ndjson; charset=utf-8").header(header::CONTENT_DISPOSITION,"attachment; filename=\"linas-audit-export.jsonl\"").body(Body::from(out)).unwrap())
 }
+
+pub async fn audit_delete_immutable(Extension(req): Extension<RequestId>, _headers: HeaderMap, _ctx: crate::auth::AuthContext) -> ApiResult<Response> {
+    let t=&req.0;
+    Err(ApiError::new(t, StatusCode::METHOD_NOT_ALLOWED, "LINAS-AUDIT-IMMUTABLE", "审计日志不可删除", "审计事件为只追加不可变记录，系统不支持删除或改写"))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionReq { pub online_days: u32 }

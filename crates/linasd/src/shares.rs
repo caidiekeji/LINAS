@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Path};
+use std::{collections::{HashMap, HashSet}, path::Path};
 
 use axum::{
     Extension, Json,
@@ -262,21 +262,35 @@ async fn apply_fs_acls(state: &AppState, path: &str, acls: &[(String, String, St
 async fn protocol_cfg(state: &AppState, key: &str) -> Value {
     let raw: Option<String> = sqlx::query_scalar("SELECT value_json FROM protocol_settings WHERE key = ?").bind(key).fetch_optional(&state.pool).await.unwrap_or(None);
     raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| match key {
-        "smb" => json!({"enabled": true, "signing": "mandatory", "encryption": true, "multichannel": true, "time_machine": false, "network_discovery": true}),
+        "smb" => json!({"enabled": true, "signing": "mandatory", "encryption": false, "multichannel": true, "time_machine": false, "network_discovery": true}),
         "nfs" => json!({"enabled": true, "nfsv4_1": true, "nfsv3": false, "allowed_cidrs": []}),
         "webdav" => json!({"enabled": true, "request_body_limit_bytes": 21474836480i64, "read_only": false, "idle_timeout_seconds": 3600}),
         _ => json!({}),
     })
 }
 
+async fn restore_locked_datasets(state: &AppState) -> HashSet<String> {
+    sqlx::query_scalar::<_, String>("SELECT DISTINCT dataset_id FROM backup_restore_jobs WHERE status = 'running'")
+        .fetch_all(&state.pool).await.unwrap_or_default().into_iter().collect()
+}
+
+fn share_restore_locked(locked: &HashSet<String>, share: &Value) -> bool {
+    share.get("dataset_id").and_then(Value::as_str).is_some_and(|id| locked.contains(id))
+}
+
+fn read_only_acls(acls: &[(String, String, String)]) -> Vec<(String, String, String)> {
+    acls.iter().map(|(t, s, _)| (t.clone(), s.clone(), "ro".to_string())).collect()
+}
+
 async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiResult<()> {
+    let restore_locked = restore_locked_datasets(state).await;
     match protocol {
         "smb" => {
             let shares = share_rows(state, Some("smb"), trace).await?;
             let cfg = protocol_cfg(state, "smb").await;
             let enabled = cfg["enabled"].as_bool().unwrap_or(true);
             let signing = match cfg["signing"].as_str().unwrap_or("mandatory") { "auto" => "auto", "disabled" => "no", _ => "mandatory" };
-            let encrypt = if cfg["encryption"].as_bool().unwrap_or(true) { "required" } else { "default" };
+            let encrypt = if cfg["encryption"].as_bool().unwrap_or(false) { "required" } else { "default" };
             let multi = if cfg["multichannel"].as_bool().unwrap_or(true) { "yes" } else { "no" };
             let discovery = if cfg["network_discovery"].as_bool().unwrap_or(true) { "" } else { "   disable netbios = yes\n" };
             let tm = if cfg["time_machine"].as_bool().unwrap_or(false) { "   fruit:time machine = yes\n   fruit:model = MacSamba\n   vfs objects = fruit streams_xattr\n" } else { "" };
@@ -295,12 +309,21 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
                 if !has_user_acl && !guest_ok { continue; }
                 apply_fs_acls(state, &full, &acls, trace).await;
                 let is_worm = share["worm"].as_bool().unwrap_or(false);
-                let ro = share["read_only"].as_bool().unwrap_or(false) || is_worm;
+                let restore_ro = share_restore_locked(&restore_locked, share);
+                let ro = share["read_only"].as_bool().unwrap_or(false) || is_worm || restore_ro;
+                if restore_ro { apply_fs_acls(state, &full, &read_only_acls(&acls), trace).await; }
                 config.push_str(&samba_share_block(name, &full, share["comment"].as_str().unwrap_or(""), ro, guest_ok && !is_worm, &acls));
             }
+            let _ = priv_exec(state, "mkdir", &["-p".into(), "/run/linas/render".into()], None, trace).await;
+            let staged = "/run/linas/render/linas-smb.conf";
+            priv_write_file(state, staged, &config, 0o644, trace).await?;
+            let check = priv_exec(state, "testparm", &["-s".into(), staged.into()], None, trace).await?;
+            if !check.ok {
+                let _ = priv_exec(state, "rm", &["-f".into(), staged.into()], None, trace).await;
+                return Err(crate::nas_common::bad_cmd_error(trace, "校验 Samba 配置", &check));
+            }
             priv_write_file(state, "/etc/samba/linas/linas.conf", &config, 0o644, trace).await?;
-            let check = priv_exec(state, "testparm", &["-s".into(), "/etc/samba/smb.conf".into()], None, trace).await?;
-            if !check.ok { return Err(crate::nas_common::bad_cmd_error(trace, "校验 Samba 配置", &check)); }
+            let _ = priv_exec(state, "rm", &["-f".into(), staged.into()], None, trace).await;
             let enabled_count = if enabled { shares.iter().filter(|s| s["enabled"].as_bool().unwrap_or(false)).count() } else { 0 };
             if enabled_count > 0 {
                 let units: Vec<String> = if discovery.is_empty() { vec!["enable".into(), "--now".into(), "smbd".into(), "nmbd".into()] } else { vec!["enable".into(), "--now".into(), "smbd".into()] };
@@ -331,16 +354,21 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
                 if !allowed_cidrs.is_empty() { hosts.retain(|h| allowed_cidrs.iter().any(|c| c == h)); }
                 let write_hosts: Vec<String> = acls.iter().filter(|(t, _, p)| t == "host" && p == "rw").map(|(_, h, _)| safe_conf_value(h)).collect();
                 let nfs_worm = share["worm"].as_bool().unwrap_or(false);
-                let new_ro = share["read_only"].as_bool().unwrap_or(false) || nfs_worm;
-                let default_ro = new_ro;
+                let restore_ro = share_restore_locked(&restore_locked, share);
+                let share_ro = share["read_only"].as_bool().unwrap_or(false) || nfs_worm || restore_ro;
                 // 默认拒绝：未配置 host ACL 的 NFS 共享不导出，绝不回退为 * 全网开放。
                 if hosts.is_empty() { continue; }
                 let mut entries: Vec<(String, String)> = Vec::new();
-                for h in hosts { entries.push((if nfs_worm { "ro".to_string() } else if !default_ro || write_hosts.contains(&h) { "rw".to_string() } else { "ro".to_string() }, h)); }
+                for h in hosts {
+                    let mode = if share_ro || !write_hosts.contains(&h) { "ro" } else { "rw" };
+                    entries.push((mode.to_string(), h));
+                }
                 for (mode, host) in entries {
                     config.push_str(&format!("\"{}\" {}({},sync,no_subtree_check,root_squash,fsid={})\n", safe_conf_value(&full), host, mode, fsid));
                 }
             }
+            let old_exports = tokio::fs::read_to_string("/etc/exports.d/linas.exports").await.unwrap_or_default();
+            let old_nfs_conf = tokio::fs::read_to_string("/etc/nfs.conf.d/90-linas.conf").await.ok();
             priv_write_file(state, "/etc/exports.d/linas.exports", &config, 0o644, trace).await?;
             let nfs_conf = format!("# Managed by LINAS\n[nfsd]\nvers3={}\nvers4.1=y\n", if v3 { "y" } else { "n" });
             let _ = priv_write_file(state, "/etc/nfs.conf.d/90-linas.conf", &nfs_conf, 0o644, trace).await;
@@ -348,7 +376,12 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
             if enabled_count > 0 {
                 let _ = priv_exec(state, "systemctl", &["enable".into(), "--now".into(), "nfs-server".into()], None, trace).await;
                 let out = priv_exec(state, "exportfs", &["-ra".into()], None, trace).await?;
-                if !out.ok { return Err(crate::nas_common::bad_cmd_error(trace, "重载 NFS 导出", &out)); }
+                if !out.ok {
+                    let _ = priv_write_file(state, "/etc/exports.d/linas.exports", &old_exports, 0o644, trace).await;
+                    if let Some(old) = old_nfs_conf { let _ = priv_write_file(state, "/etc/nfs.conf.d/90-linas.conf", &old, 0o644, trace).await; }
+                    let _ = priv_exec(state, "exportfs", &["-ra".into()], None, trace).await;
+                    return Err(crate::nas_common::bad_cmd_error(trace, "重载 NFS 导出", &out));
+                }
             } else {
                 let _ = priv_exec(state, "systemctl", &["disable".into(), "--now".into(), "nfs-server".into()], None, trace).await;
                 let _ = priv_exec(state, "exportfs", &["-ua".into()], None, trace).await;
@@ -422,8 +455,9 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
                 let raw_acls: Vec<(String, String, String)> = acl_rows.into_iter().map(|r| (row_str(&r, "subject_type"), row_str(&r, "subject_id"), row_str(&r, "permission"))).collect();
                 if raw_acls.is_empty() { continue; }
                 let resolved = resolve_acl_names(state, &raw_acls).await;
-                apply_fs_acls(state, &full, &resolved, trace).await;
-                let share_readonly = share["read_only"].as_bool().unwrap_or(false) || share["worm"].as_bool().unwrap_or(false);
+                let restore_ro = share_restore_locked(&restore_locked, share);
+                if restore_ro { apply_fs_acls(state, &full, &read_only_acls(&resolved), trace).await; } else { apply_fs_acls(state, &full, &resolved, trace).await; }
+                let share_readonly = share["read_only"].as_bool().unwrap_or(false) || share["worm"].as_bool().unwrap_or(false) || restore_ro;
                 let mut any_user = false;
                 for (uid, username) in &active_users {
                     let mut permission: Option<&str> = None;
@@ -479,12 +513,14 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
                 let raw_acls: Vec<(String, String, String)> = acl_rows.into_iter().map(|r| (row_str(&r, "subject_type"), row_str(&r, "subject_id"), row_str(&r, "permission"))).collect();
                 let acls = resolve_acl_names(state, &raw_acls).await;
                 if !acls.iter().any(|(t, _, _)| t == "user" || t == "group") { continue; }
-                apply_fs_acls(state, &full, &acls, trace).await;
+                let restore_ro = share_restore_locked(&restore_locked, share);
+                let ro = share["read_only"].as_bool().unwrap_or(false) || share["worm"].as_bool().unwrap_or(false) || restore_ro;
+                if restore_ro { apply_fs_acls(state, &full, &read_only_acls(&acls), trace).await; } else { apply_fs_acls(state, &full, &acls, trace).await; }
                 enabled_count += 1;
-                let mut block = format!("\n[{}]\npath = {}\nread only = {}\n", safe_conf_value(name), safe_conf_value(&full), if share["read_only"].as_bool().unwrap_or(false) { "yes" } else { "no" });
+                let mut block = format!("\n[{}]\npath = {}\nread only = {}\n", safe_conf_value(name), safe_conf_value(&full), if ro { "yes" } else { "no" });
                 let mut users: Vec<String> = acls.iter().filter(|(t, _, _)| t == "user").map(|(_, s, _)| safe_conf_value(s)).collect();
                 for (t, s, _) in &acls { if t == "group" { let g = format!("@{}", safe_conf_value(s)); if !users.contains(&g) { users.push(g); } } }
-                let rw: Vec<String> = acls.iter().filter(|(_, _, p)| p == "rw").map(|(t, s, _)| if t == "group" { format!("@{}", safe_conf_value(s)) } else { safe_conf_value(s) }).collect();
+                let rw: Vec<String> = if ro { Vec::new() } else { acls.iter().filter(|(_, _, p)| p == "rw").map(|(t, s, _)| if t == "group" { format!("@{}", safe_conf_value(s)) } else { safe_conf_value(s) }).collect() };
                 block.push_str(&format!("valid users = {}\n", users.join(", ")));
                 if !rw.is_empty() { block.push_str(&format!("rwlist = {}\n", rw.join(", "))); }
                 config.push_str(&block);
@@ -528,7 +564,8 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
                 let acl_rows = sqlx::query("SELECT subject_type, subject_id, permission FROM share_acls WHERE share_id = ?").bind(share["id"].as_str().unwrap_or("")).fetch_all(&state.pool).await.unwrap_or_default();
                 let raw_acls: Vec<(String, String, String)> = acl_rows.into_iter().map(|r| (row_str(&r, "subject_type"), row_str(&r, "subject_id"), row_str(&r, "permission"))).collect();
                 let acls = resolve_acl_names(state, &raw_acls).await;
-                apply_fs_acls(state, &full, &acls, trace).await;
+                let restore_ro = share_restore_locked(&restore_locked, share);
+                if restore_ro { apply_fs_acls(state, &full, &read_only_acls(&acls), trace).await; } else { apply_fs_acls(state, &full, &acls, trace).await; }
                 let mut allowed: Vec<String> = acls.iter().filter(|(t, _, _)| t == "user").map(|(_, s, _)| s.clone()).filter(|u| users.contains(u)).collect();
                 for (kind, subject, _) in &acls {
                     if kind == "group" {
@@ -538,7 +575,7 @@ async fn apply_protocol(state: &AppState, protocol: &str, trace: &str) -> ApiRes
                     }
                 }
                 if allowed.is_empty() { continue; } // 默认拒绝：未匹配到 ACL 用户的共享不生成 rsync 配置
-                config.push_str(&format!("\n[{}]\npath = {}\ncomment = {}\nread only = {}\nauth users = {}\n", safe_conf_value(name), safe_conf_value(&full), safe_conf_value(share["comment"].as_str().unwrap_or("")), if share["read_only"].as_bool().unwrap_or(false) { "yes" } else { "no" }, allowed.join(",")));
+                config.push_str(&format!("\n[{}]\npath = {}\ncomment = {}\nread only = {}\nauth users = {}\n", safe_conf_value(name), safe_conf_value(&full), safe_conf_value(share["comment"].as_str().unwrap_or("")), if share["read_only"].as_bool().unwrap_or(false) || share["worm"].as_bool().unwrap_or(false) || restore_ro { "yes" } else { "no" }, allowed.join(",")));
             }
             priv_write_file(state, "/etc/linas/rsyncd.conf", &config, 0o644, trace).await?;
             let unit = "[Unit]\nDescription=LINAS Rsync Daemon\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=/usr/bin/rsync --daemon --no-detach --config=/etc/linas/rsyncd.conf\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n";
@@ -564,6 +601,21 @@ pub async fn refresh_protocol_files(state: &AppState, trace: &str) {
             if let Err(error) = apply_protocol(state, protocol, trace).await { tracing::warn!(%protocol, error = ?error, "refresh file protocol failed"); }
         }
     }
+}
+
+/// 恢复任务开始/结束时同步协议层只读状态；只重载已启用协议，避免在未配置协议的主机上阻断恢复。
+pub async fn sync_restore_protection(state: &AppState, trace: &str) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for protocol in ["smb", "nfs", "ftp", "afp", "rsync"] {
+        let active: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM shares WHERE protocol = ? AND enabled = 1")
+            .bind(protocol).fetch_one(&state.pool).await.unwrap_or(0);
+        if active == 0 { continue; }
+        if let Err(error) = apply_protocol(state, protocol, trace).await {
+            tracing::error!(%protocol, error = ?error, "apply restore read-only protection failed");
+            failures.push(format!("{protocol}: {}", error.detail));
+        }
+    }
+    if failures.is_empty() { Ok(()) } else { Err(failures.join("；")) }
 }
 
 pub async fn protocol_status(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {

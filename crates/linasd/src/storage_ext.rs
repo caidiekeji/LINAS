@@ -47,7 +47,7 @@ pub async fn unlock_dataset(State(state): State<AppState>, Extension(req): Exten
     let key_path = write_key(&state, &id, &passphrase, trace).await?;
     let _ = priv_exec(&state, "zfs", &["set".into(), format!("keylocation=file://{key_path}"), zfs_name.clone()], None, trace).await;
     let load = priv_exec(&state, "zfs", &["load-key".into(), zfs_name.clone()], None, trace).await?;
-    if !load.ok { let _ = tokio::fs::remove_file(&key_path).await; return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-ENC-KEY", "无法解锁加密数据集", load.stderr.trim().chars().take(200).collect::<String>())); }
+    if !load.ok { let _ = tokio::fs::remove_file(&key_path).await; return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-STORAGE-KEY", "加密数据集口令错误", load.stderr.trim().chars().take(200).collect::<String>())); }
     let mount = priv_exec(&state, "zfs", &["mount".into(), zfs_name.clone()], None, trace).await?;
     if !mount.ok { return Err(bad_cmd_error(trace, "挂载数据集", &mount)); }
     let _ = priv_exec(&state, "chown", &["985:985".into(), pool_mount(&state, &id, trace).await.unwrap_or_default()], None, trace).await;

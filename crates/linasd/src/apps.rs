@@ -652,6 +652,27 @@ pub async fn create_download(State(state): State<AppState>, Extension(req): Exte
     if !(body.url.starts_with("http://") || body.url.starts_with("https://") || body.url.starts_with("ftp://") || body.url.starts_with("magnet:?")) || body.url.len() > 4096 || body.url.contains(['\n', '\r', '\0']) {
         return Err(ApiError::field(trace, "url", "下载 URL 仅支持 http、https、ftp、magnet 且不能包含控制字符"));
     }
+    const META_LIMIT: u64 = 50 * 1024 * 1024;
+    let policy = crate::nas_common::get_setting(&state.pool, "apps.global_policy").await.unwrap_or(Value::Null);
+    let allowed: Vec<String> = policy["downloads"]["allowed_groups"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_else(|| vec!["administrators".into(), "operators".into()]);
+    let is_privileged = matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin | crate::auth::Role::Operator);
+    let in_group: i64 = if allowed.is_empty() { 1 } else {
+        let mut q = String::from("SELECT COUNT(*) FROM group_members gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND (g.name IN (");
+        for i in 0..allowed.len() { if i > 0 { q.push(','); } q.push('?'); }
+        q.push_str(") OR g.id IN ("); for i in 0..allowed.len() { if i > 0 { q.push(','); } q.push('?'); } q.push_str("))");
+        let mut query = sqlx::query_scalar::<_, i64>(&q).bind(&ctx.user.id);
+        for a in &allowed { query = query.bind(a); }
+        for a in &allowed { query = query.bind(a); }
+        query.fetch_one(&state.pool).await.unwrap_or(0)
+    };
+    if !is_privileged && in_group == 0 {
+        return Err(ApiError::new(trace, StatusCode::FORBIDDEN, "LINAS-AUTHZ-001", "当前用户不在下载服务授权组", "请联系管理员将你加入下载服务 allowed_groups"));
+    }
+    if body.url.starts_with("magnet:?") {
+        for pair in body.url.split(|c| c == '?' || c == '&').skip(1) {
+            if let Some(v) = pair.strip_prefix("xl=") { if let Ok(n) = v.parse::<u64>() { if n > META_LIMIT { return Err(ApiError::new(trace, StatusCode::PAYLOAD_TOO_LARGE, "LINAS-DOWNLOAD-META", "磁力元数据超过 50 MiB 上限", format!("声明的元数据大小 {:.1} MiB 超过 50 MiB，未创建任务", n as f64 / 1048576.0))); } } }
+        }
+    }
     let mount: Option<String> = sqlx::query_scalar("SELECT mount_path FROM storage_datasets WHERE id = ?").bind(&body.dataset_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
     let mount = mount.ok_or_else(|| nf(trace, "数据集"))?;
     let rel = clean_relative(&body.path).map_err(|e| ApiError::field(trace, "path", e))?;
@@ -661,9 +682,21 @@ pub async fn create_download(State(state): State<AppState>, Extension(req): Exte
     if !canonical_dir.starts_with(&canonical_mount) || !canonical_dir.is_dir() { return Err(ApiError::field(trace, "path", "下载目录非法")); }
     let mut opts = json!({"dir": canonical_dir.to_string_lossy(), "continue": "true", "max-connection-per-server": "4"});
     if let Some(name) = &body.filename { if !valid_name(name, 255) { return Err(ApiError::field(trace, "filename", "文件名不合法")); } opts["out"] = json!(name); }
+    let is_magnet = body.url.starts_with("magnet:?");
     let gid = aria2_call(&state, "aria2.addUri", vec![json!([body.url]), opts], trace).await?;
+    if is_magnet {
+        // 磁力链接的元数据在添加后才解析；超过 50 MiB 时立即移除任务并返回专用错误码。
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if let Ok(st) = aria2_call(&state, "aria2.tellStatus", vec![gid.clone(), json!(["totalLength", "bittorrent", "status"])], trace).await {
+            let total = st["totalLength"].as_str().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            if total > META_LIMIT {
+                let _ = aria2_call(&state, "aria2.forceRemove", vec![gid.clone()], trace).await;
+                return Err(ApiError::new(trace, StatusCode::PAYLOAD_TOO_LARGE, "LINAS-DOWNLOAD-META", "磁力元数据超过 50 MiB 上限", format!("解析元数据 {:.1} MiB 超过 50 MiB，已移除任务", total as f64 / 1048576.0)).with_extra("gid", gid));
+            }
+        }
+    }
     audit_action(&state, &headers, &ctx, "downloads.create", "download", gid.as_str(), json!({"url": body.url, "dataset_id": body.dataset_id})).await;
-    Ok((StatusCode::CREATED, Json(json!({"gid": gid, "status": "queued"}))))
+    Ok((StatusCode::ACCEPTED, Json(json!({"gid": gid, "status": "queued"}))))
 }
 
 #[derive(Debug, Deserialize)]

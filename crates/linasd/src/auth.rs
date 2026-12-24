@@ -608,6 +608,9 @@ async fn auth_from_api_token(
         .map_err(|e| { tracing::error!(error = %e, "compute token effective role failed"); ApiError::internal(trace_id) })?;
     let policy = policy::load(&state.pool).await
         .map_err(|e| { tracing::error!(error = %e, "load auth policy failed"); ApiError::internal(trace_id) })?;
+    if !policy.api_token_enabled {
+        return Err(ApiError::forbidden(trace_id, "LINAS-TOKEN-DISABLED", "管理员已禁用 API 令牌"));
+    }
     if requires_mfa(role, &user, &policy) && user.mfa_methods.is_empty() {
         return Err(ApiError::forbidden(trace_id, "LINAS-MFA-ENROLL-REQUIRED", "账户必须先完成 MFA 设置才能使用 API 令牌"));
     }
@@ -1177,6 +1180,10 @@ pub async fn setup_owner(
 ) -> ApiResult<Response> {
     let trace_id = &req_id.0;
     let Json(body) = payload.map_err(|_| extraction_failure(trace_id))?;
+    let existing_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.pool).await.unwrap_or(0);
+    if existing_users > 0 {
+        return Err(ApiError::new(trace_id, StatusCode::GONE, "LINAS-ONBOARDING-DONE", "设备已完成首次初始化", "已存在用户，不能重复执行首次初始化"));
+    }
 
     let mut field_errors = Vec::new();
     if let Err(reason) = validate_username(&body.username) {
@@ -1221,10 +1228,7 @@ pub async fn setup_owner(
             ApiError::internal(trace_id)
         })?;
     if user_count > 0 {
-        return Err(ApiError::conflict(
-            trace_id,
-            "设备已完成首次初始化，不能重复创建 Owner",
-        ));
+        return Err(ApiError::new(trace_id, StatusCode::GONE, "LINAS-ONBOARDING-DONE", "设备已完成首次初始化", "已存在用户，不能重复创建 Owner"));
     }
     let result = sqlx::query(
         "INSERT INTO users \
@@ -3127,7 +3131,8 @@ pub async fn init_app(
         .route("/api/v1/security/webhooks", get(crate::security::list_webhooks).post(crate::security::create_webhook))
         .route("/api/v1/security/webhooks/{id}", axum::routing::delete(crate::security::delete_webhook))
         .route("/api/v1/security/webhooks/{id}/test", post(crate::security::test_webhook))
-        .route("/api/v1/audit/events", get(crate::security::list_audit))
+        .route("/api/v1/audit/events", get(crate::security::list_audit).delete(crate::security_ext::audit_delete_immutable))
+        .route("/api/v1/audit/events/{id}", axum::routing::delete(crate::security_ext::audit_delete_immutable))
         .route("/api/v1/audit/verify", get(crate::security::verify_audit))
         .route("/api/v1/storage/filesystem-health", get(crate::fshealth::list_health))
         .route("/api/v1/storage/filesystem-health/check", post(crate::fshealth::run_check))
@@ -3173,6 +3178,7 @@ pub async fn init_app(
         .route("/api/v1/system/diagnostics", get(crate::security::diagnostics_archive))
         .route("/api/v1/system/diagnostics/packages", get(crate::security::list_diagnostics))
         .route("/api/v1/system/diagnostics/packages/{id}/download", get(crate::security::download_diagnostics))
+        .route("/api/v1/system/diagnostics/packages/{id}/link", post(crate::security::refresh_diagnostics_link))
         .route("/api/v1/system/diagnostics/packages/{id}", axum::routing::delete(crate::security::delete_diagnostics))
         .route("/api/v1/system/power", post(crate::security::power_action))
         .route("/api/v1/system/tasks", get(crate::security::list_tasks).post(crate::security::create_task))
@@ -3435,6 +3441,9 @@ pub async fn init_app(
         .route("/api/v1/system/privacy/data-map", get(crate::p5::data_map))
         .fallback(fallback_not_found)
         .with_state(state.clone())
+        .layer(middleware::from_fn(
+            crate::security::shutdown_guard,
+        ))
         .layer(middleware::from_fn(
             crate::request_id::request_id_middleware,
         ));

@@ -42,6 +42,11 @@ fn is_secret_column(c: &str) -> bool { let l = c.to_ascii_lowercase(); SECRET_HI
 fn dir(state: &AppState) -> PathBuf { state.config.data_dir.join("config-backups") }
 fn sha_hex(b: &[u8]) -> String { format!("{:x}", Sha256::digest(b)) }
 fn version() -> String { std::env::var("LINAS_VERSION").unwrap_or_else(|_| option_env!("CARGO_PKG_VERSION").unwrap_or("dev").to_string()) }
+fn semver_tuple(v: &str) -> Option<(u64,u64,u64)> {
+    let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
+    let mut it = core.split('.');
+    Some((it.next()?.parse().ok()?, it.next().unwrap_or("0").parse().ok()?, it.next().unwrap_or("0").parse().ok()?))
+}
 
 fn encrypt_envelope(plain: &[u8], pass: &str) -> Result<Value, String> {
     let mut salt = [0u8; 16]; let mut nonce = [0u8; 12]; rand::thread_rng().fill_bytes(&mut salt); rand::thread_rng().fill_bytes(&mut nonce);
@@ -273,6 +278,10 @@ pub async fn import_preflight(State(state): State<AppState>, Extension(req): Ext
     if body.filename.trim().is_empty() { return Err(ApiError::field(t,"filename","文件名不能为空")); }
     let (doc, decrypted) = decode_backup(&body.content_base64, body.passphrase.as_deref()).map_err(|e| ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-CONFIG-INVALID", "无法导入配置备份", e))?;
     validate_doc(&doc).map_err(|e| ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-CONFIG-INVALID", "不支持的配置备份", e))?;
+    let source_version = doc["system_version"].as_str().unwrap_or("");
+    if let (Some(src), Some(cur)) = (semver_tuple(source_version), semver_tuple(&version())) {
+        if src > cur { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-CONFIG-NEWER", "配置包版本高于当前系统", format!("配置包由 {source_version} 导出，当前系统为 {}，禁止导入；未写入任何配置", version())).with_extra("source_system_version", source_version).with_extra("current_system_version", version())); }
+    }
     let tables = doc["tables"].as_object().cloned().unwrap_or_default();
     let mut summary = Vec::new(); for (name, data) in &tables { summary.push(json!({"table":name,"rows":data["rows"].as_array().map(|a| a.len()).unwrap_or(0),"columns":data["columns"]})); }
     let id=new_id(); let now=iso_now();

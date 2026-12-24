@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io::Write as _, path::PathBuf};
+use std::{collections::HashMap, io::Write as _, path::PathBuf, sync::atomic::{AtomicBool, Ordering}};
 
 use axum::{
     Extension, Json,
@@ -24,6 +24,20 @@ use crate::{
 };
 
 type HmacSha256 = Hmac<Sha256>;
+
+static DIAG_BUSY: AtomicBool = AtomicBool::new(false);
+pub static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+pub fn is_shutting_down() -> bool { SHUTTING_DOWN.load(Ordering::SeqCst) }
+struct DiagBusyGuard;
+impl Drop for DiagBusyGuard { fn drop(&mut self) { DIAG_BUSY.store(false, Ordering::SeqCst); } }
+
+fn diag_redact_checked(text: &str, trace: &str) -> ApiResult<String> {
+    let redacted = redact_diagnostic_text(text);
+    if redacted.contains("PRIVATE KEY-----") || redacted.to_ascii_lowercase().contains("password=secret") {
+        return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-DIAG-SANITIZE", "敏感内容清洗失败", "诊断包检测到未脱敏的密钥或口令，已中止生成"));
+    }
+    Ok(redacted)
+}
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
 fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
@@ -594,18 +608,49 @@ fn mask_identifiers(text: &str) -> String {
 
 pub async fn diagnostics_archive(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Response> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    if DIAG_BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DIAG-BUSY", "诊断包正在生成", "已有诊断包生成任务运行中，请等待完成"));
+    }
+    let _busy = DiagBusyGuard;
     diagnostics_cleanup(&state).await;
     let diag_dir = state.config.data_dir.join("diagnostics"); std::fs::create_dir_all(&diag_dir).ok();
     let pkg_id = new_id(); let path: PathBuf = diag_dir.join(format!("diagnostics-{pkg_id}.zip"));
     let metrics = tokio::task::spawn_blocking(crate::monitor::sample_metrics).await.map_err(|_| internal(trace))?.to_json();
-    let journal_raw = priv_exec(&state, "journalctl", &["-n".into(), "1000".into(), "--no-pager".into(), "-o".into(), "short-iso".into()], None, trace).await.map(|o| o.stdout).unwrap_or_else(|_| "journal unavailable".into());
-    let journal = redact_diagnostic_text(&journal_raw);
-    let units = priv_exec(&state, "systemctl", &["list-units".into(), "--type=service".into(), "--state=failed".into(), "--no-pager".into(), "--no-legend".into()], None, trace).await.map(|o| o.stdout).unwrap_or_default();
+    let journal_raw = priv_exec(&state, "journalctl", &["-p".into(), "err".into(), "--since".into(), "-7 days".into(), "-n".into(), "5000".into(), "--no-pager".into(), "-o".into(), "short-iso".into()], None, trace).await.map(|o| o.stdout).unwrap_or_else(|_| "journal unavailable".into());
+    let journal = diag_redact_checked(&journal_raw, trace)?;
+    let cmd_text = |out: crate::nas_common::CmdOutput| format!("{}\n{}", out.stdout, out.stderr);
+    let uname = priv_exec(&state, "uname", &["-a".into()], None, trace).await.map(cmd_text).unwrap_or_else(|_| "uname unavailable".into());
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default().lines().filter(|l| l.starts_with("model name") || l.starts_with("processor")).take(64).collect::<Vec<_>>().join("\n");
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default().lines().filter(|l| l.starts_with("MemTotal") || l.starts_with("MemAvailable") || l.starts_with("SwapTotal")).collect::<Vec<_>>().join("\n");
+    let block = priv_exec(&state, "lsblk", &["-dno".into(), "NAME,MODEL,SIZE,ROTA,HOTPLUG,TRAN".into()], None, trace).await.map(cmd_text).unwrap_or_default();
+    let hardware = diag_redact_checked(&format!("{uname}\n{cpuinfo}\n{meminfo}\n{block}"), trace)?;
+    let zpool_status = priv_exec(&state, "zpool", &["status".into(), "-P".into()], None, trace).await.map(cmd_text).unwrap_or_default();
+    let zpool_list = priv_exec(&state, "zpool", &["list".into(), "-Hp".into()], None, trace).await.map(cmd_text).unwrap_or_default();
+    let zfs_list = sqlx::query("SELECT pool_id, name, readonly, encrypted, locked FROM storage_datasets ORDER BY pool_id, name").fetch_all(&state.pool).await.unwrap_or_default();
+    let datasets = zfs_list.iter().map(|r| format!("{}/{} readonly={} encrypted={} locked={}", row_str(r,"pool_id"), row_str(r,"name"), r.try_get::<i64,_>("readonly").unwrap_or(0), r.try_get::<i64,_>("encrypted").unwrap_or(0), r.try_get::<i64,_>("locked").unwrap_or(0))).collect::<Vec<_>>().join("\n");
+    let storage = diag_redact_checked(&format!("{zpool_status}\n{zpool_list}\n{datasets}"), trace)?;
+    let ip_addr = priv_exec(&state, "ip", &["-br".into(), "addr".into()], None, trace).await.map(cmd_text).unwrap_or_default();
+    let ip_route = priv_exec(&state, "ip", &["route".into(), "show".into()], None, trace).await.map(cmd_text).unwrap_or_default();
+    let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let fw_count = priv_exec(&state, "nft", &["list".into(), "ruleset".into()], None, trace).await.map(|o| format!("nftables rules: {}", o.stdout.lines().filter(|l| l.contains("rule ")).count())).unwrap_or_else(|_| "nftables unavailable".into());
+    let network = diag_redact_checked(&format!("{ip_addr}\n{ip_route}\n{resolv}\n{fw_count}"), trace)?;
+    let failed_units = priv_exec(&state, "systemctl", &["list-units".into(), "--type=service".into(), "--state=failed".into(), "--no-pager".into(), "--no-legend".into()], None, trace).await.map(cmd_text).unwrap_or_default();
+    let docker_ps = priv_exec(&state, "docker", &["ps".into(), "-a".into(), "--format".into(), "{{.Names}} {{.Status}} {{.Image}}".into()], None, trace).await.map(cmd_text).unwrap_or_default();
+    let docker_logs = priv_exec(&state, "docker", &["ps".into(), "-aq".into()], None, trace).await.map(|o| o.stdout).unwrap_or_default().lines().take(20).filter_map(|id| id.split_whitespace().next()).map(|id| (id.to_string())).collect::<Vec<_>>();
+    let mut docker_tail = String::new();
+    for id in docker_logs { if let Ok(o) = priv_exec(&state, "docker", &["logs".into(), "--tail".into(), "100".into(), id.clone()], None, trace).await { docker_tail.push_str(&format!("== {id} ==\n{}{}\n", o.stdout, o.stderr)); } }
+    let virsh = priv_exec(&state, "virsh", &["list".into(), "--all".into()], None, trace).await.map(cmd_text).unwrap_or_default();
+    let services = diag_redact_checked(&format!("{failed_units}\n{docker_ps}\n{docker_tail}\n{virsh}"), trace)?;
+    let alerts_rows = sqlx::query("SELECT severity, state, resource_type, resource_id, summary, occurrence_count, last_seen_at FROM alerts ORDER BY last_seen_at DESC LIMIT 100").fetch_all(&state.pool).await.unwrap_or_default();
+    let alerts: Vec<Value> = alerts_rows.iter().map(|r| json!({"severity":row_str(r,"severity"),"state":row_str(r,"state"),"resource_type":row_str(r,"resource_type"),"summary":row_str(r,"summary"),"occurrence_count":r.try_get::<i64,_>("occurrence_count").unwrap_or(1),"last_seen_at":row_str(r,"last_seen_at")})).collect();
+    let failed_restores = sqlx::query("SELECT id, dataset_id, status, error, created_at FROM backup_restore_jobs WHERE status = 'failed' ORDER BY created_at DESC LIMIT 50").fetch_all(&state.pool).await.unwrap_or_default();
+    let failed_jobs: Vec<Value> = failed_restores.iter().map(|r| json!({"kind":"restore","id":row_str(r,"id"),"error":row_str(r,"error"),"created_at":row_str(r,"created_at")})).collect();
     let settings_rows = sqlx::query("SELECT key, value FROM system_settings WHERE key NOT LIKE '%secret%' AND key NOT LIKE '%token%' AND key NOT LIKE '%password%'").fetch_all(&state.pool).await.unwrap_or_default();
     let mut settings = serde_json::Map::new();
     for r in settings_rows { let val: Value = serde_json::from_str(&row_str(&r, "value")).unwrap_or(Value::Null); settings.insert(row_str(&r, "key"), val); }
-    let summary = json!({"generated_at": iso_now(), "package_id": pkg_id, "metrics": metrics, "failed_units": redact_diagnostic_text(&units), "settings": settings, "hostname": std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim(), "kernel": std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim(), "redaction": "secrets and personal identifiers masked"});
+    let summary = json!({"generated_at": iso_now(), "package_id": pkg_id, "metrics": metrics, "failed_units": redact_diagnostic_text(&failed_units), "settings": settings, "alerts": alerts, "failed_jobs": failed_jobs, "hostname": std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim(), "kernel": std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim(), "redaction": "secrets, WireGuard/ACME/certificate private keys, passwords, tokens and personal identifiers masked"});
     let path2 = path.clone(); let package_id = pkg_id.clone();
+    let extra = vec![("hardware.txt".to_string(), hardware), ("storage.txt".to_string(), storage), ("network.txt".to_string(), network), ("services.txt".to_string(), services), ("alerts.json".to_string(), serde_json::to_string_pretty(&summary["alerts"]).unwrap_or_default()), ("failed-jobs.json".to_string(), serde_json::to_string_pretty(&summary["failed_jobs"]).unwrap_or_default())];
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let file = std::fs::File::create(&path2).map_err(|e| e.to_string())?;
         let mut zip = zip::ZipWriter::new(file);
@@ -614,24 +659,33 @@ pub async fn diagnostics_archive(State(state): State<AppState>, Extension(req): 
         zip.write_all(serde_json::to_string_pretty(&summary).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
         zip.start_file("journal.txt", options).map_err(|e| e.to_string())?;
         zip.write_all(journal.as_bytes()).map_err(|e| e.to_string())?;
+        zip.start_file("linasd-logs.txt", options).map_err(|e| e.to_string())?;
+        let app_logs = std::fs::read_to_string("/var/log/linasd.log").unwrap_or_default().lines().rev().take(5000).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        zip.write_all(app_logs.as_bytes()).map_err(|e| e.to_string())?;
+        for (name, content) in extra {
+            zip.start_file(name, options).map_err(|e| e.to_string())?;
+            zip.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        }
         zip.finish().map_err(|e| e.to_string())?;
         Ok(())
     }).await.map_err(|_| internal(trace))?.map_err(|e| ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-DIAG-001", "生成诊断包失败", e))?;
+    let meta = tokio::fs::metadata(&path).await.map_err(|_| internal(trace))?;
+    if meta.len() > 100 * 1024 * 1024 { let _ = tokio::fs::remove_file(&path).await; return Err(ApiError::new(trace, StatusCode::PAYLOAD_TOO_LARGE, "LINAS-LIMIT-001", "诊断包超过 100 MiB 上限", "请缩小日志时间范围后重试")); }
     let bytes = tokio::fs::read(&path).await.map_err(|_| internal(trace))?;
     let size = bytes.len() as i64; let digest: String = sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     let now = iso_now(); let expires = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
     let _ = sqlx::query("INSERT INTO diagnostics_packages (id, filename, path, size_bytes, sha256, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&pkg_id).bind(format!("linas-diagnostics-{pkg_id}.zip")).bind(path.to_string_lossy().to_string()).bind(size).bind(&digest).bind(&ctx.user.id).bind(&now).bind(&expires)
         .execute(&state.pool).await;
-    audit_action(&state, &headers, &ctx, "system.diagnostics.create", "diagnostics_package", Some(&pkg_id), json!({"size_bytes": size, "sha256": digest, "expires_at": expires})).await;
+    audit_action(&state, &headers, &ctx, "system.diagnostics.create", "diagnostics_package", Some(&pkg_id), json!({"size_bytes": size, "sha256": digest, "expires_at": expires, "link_ttl_hours": 24, "retention_hours": 72})).await;
     let stream = ReaderStream::with_capacity(std::io::Cursor::new(bytes), 64 * 1024);
     let filename = format!("linas-diagnostics-{pkg_id}.zip");
-    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/zip").header("x-linas-package-id", &pkg_id).header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")).header(header::CACHE_CONTROL, "no-store").body(Body::from_stream(stream)).map_err(|_| internal(trace))
+    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/zip").header("x-linas-package-id", &pkg_id).header("x-linas-link-expires-at", &expires).header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")).header(header::CACHE_CONTROL, "no-store").body(Body::from_stream(stream)).map_err(|_| internal(trace))
 }
 
 pub async fn diagnostics_cleanup(state: &AppState) {
-    let now = iso_now();
-    let rows = sqlx::query("SELECT id, path FROM diagnostics_packages WHERE expires_at <= ?").bind(&now).fetch_all(&state.pool).await.unwrap_or_default();
+    let cutoff = (Utc::now() - ChronoDuration::hours(72)).to_rfc3339();
+    let rows = sqlx::query("SELECT id, path FROM diagnostics_packages WHERE created_at <= ? OR id NOT IN (SELECT id FROM diagnostics_packages ORDER BY created_at DESC LIMIT 10)").bind(&cutoff).fetch_all(&state.pool).await.unwrap_or_default();
     for r in rows {
         let id = row_str(&r, "id"); let path = row_str(&r, "path");
         if path.contains("/diagnostics/") { let _ = tokio::fs::remove_file(&path).await; }
@@ -642,19 +696,47 @@ pub async fn diagnostics_cleanup(state: &AppState) {
 pub async fn list_diagnostics(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     diagnostics_cleanup(&state).await;
-    let rows = sqlx::query("SELECT id, filename, size_bytes, sha256, created_at, expires_at FROM diagnostics_packages ORDER BY created_at DESC LIMIT 100").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.iter().map(|r| json!({"id": row_str(&r,"id"), "filename": row_str(&r,"filename"), "size_bytes": r.try_get::<i64,_>("size_bytes").unwrap_or(0), "sha256": row_str(&r,"sha256"), "created_at": row_str(&r,"created_at"), "expires_at": row_str(&r,"expires_at")})).collect();
-    Ok(Json(json!({"items": items, "retention_hours": 24})))
+    let now = Utc::now();
+    let rows = sqlx::query("SELECT id, filename, size_bytes, sha256, created_by, created_at, expires_at FROM diagnostics_packages ORDER BY created_at DESC LIMIT 10").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.iter().map(|r| {
+        let exp = row_str(r, "expires_at");
+        let link_expired = DateTime::parse_from_rfc3339(&exp).map(|d| d.with_timezone(&Utc) <= now).unwrap_or(true);
+        json!({"id": row_str(r,"id"), "filename": row_str(r,"filename"), "size_bytes": r.try_get::<i64,_>("size_bytes").unwrap_or(0), "sha256": row_str(r,"sha256"), "created_by": row_opt_str(r,"created_by"), "created_at": row_str(r,"created_at"), "expires_at": exp, "link_expired": link_expired, "download_url": if link_expired { Value::Null } else { json!(format!("/api/v1/system/diagnostics/packages/{}/download", row_str(r,"id"))) }})
+    }).collect();
+    Ok(Json(json!({"items": items, "link_ttl_hours": 24, "retention_hours": 72, "max_packages": 10})))
+}
+
+pub async fn refresh_diagnostics_link(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    if ctx.effective_role != crate::auth::Role::Admin && ctx.effective_role != crate::auth::Role::Owner {
+        return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅管理员可重新生成诊断包下载链接"));
+    }
+    diagnostics_cleanup(&state).await;
+    let row = sqlx::query("SELECT filename, path, created_at FROM diagnostics_packages WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "诊断包"))?;
+    let path = row_str(&row, "path");
+    if !path.contains("/diagnostics/") || tokio::fs::metadata(&path).await.is_err() { return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-GONE", "诊断包文件已清理", "请重新生成诊断包")); }
+    let expires = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
+    sqlx::query("UPDATE diagnostics_packages SET expires_at = ? WHERE id = ?").bind(&expires).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "system.diagnostics.link_refresh", "diagnostics_package", Some(&id), json!({"expires_at": expires})).await;
+    Ok(Json(json!({"id": id, "expires_at": expires, "link_ttl_hours": 24, "download_url": format!("/api/v1/system/diagnostics/packages/{id}/download")})))
 }
 
 pub async fn download_diagnostics(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Response> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    if ctx.effective_role != crate::auth::Role::Admin && ctx.effective_role != crate::auth::Role::Owner {
+        return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅管理员可下载诊断包"));
+    }
     diagnostics_cleanup(&state).await;
-    let row = sqlx::query("SELECT filename, path FROM diagnostics_packages WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "诊断包"))?;
+    let row = sqlx::query("SELECT filename, path, expires_at FROM diagnostics_packages WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::GONE, "LINAS-GONE", "诊断包不存在或已过期", "请由管理员重新生成诊断包"))?;
+    let exp = row_str(&row, "expires_at");
+    if DateTime::parse_from_rfc3339(&exp).map(|d| d.with_timezone(&Utc) <= Utc::now()).unwrap_or(true) {
+        return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-GONE", "诊断包下载链接已过期", "下载链接 24 小时有效；管理员可在 3 天保留期内重新生成链接"));
+    }
     let filename = row_str(&row, "filename"); let path = row_str(&row, "path");
     if !path.contains("/diagnostics/") { return Err(internal(trace)); }
-    let bytes = tokio::fs::read(&path).await.map_err(|_| nf(trace, "诊断包"))?;
+    let bytes = tokio::fs::read(&path).await.map_err(|_| ApiError::new(trace, StatusCode::GONE, "LINAS-GONE", "诊断包文件已清理", "请重新生成诊断包"))?;
     let stream = ReaderStream::with_capacity(std::io::Cursor::new(bytes), 64 * 1024);
+    audit_action(&state, &headers, &ctx, "system.diagnostics.downloaded", "diagnostics_package", Some(&id), json!({})).await;
     Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/zip").header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")).header(header::CACHE_CONTROL, "no-store").body(Body::from_stream(stream)).map_err(|_| internal(trace))
 }
 
@@ -681,17 +763,40 @@ pub async fn updates_status(State(state): State<AppState>, Extension(req): Exten
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PowerReq { pub action: String, pub confirm: String }
+pub struct PowerReq { pub action: String, pub confirm: String, #[serde(default)] pub force: bool }
+
+pub async fn shutdown_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        let m = req.method();
+        let path = req.uri().path();
+        let is_read = m == axum::http::Method::GET || m == axum::http::Method::HEAD || m == axum::http::Method::OPTIONS;
+        let allowed = path == "/api/v1/system/power" || path.starts_with("/api/v1/emergency/");
+        if !is_read && !allowed {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"code":"LINAS-SHUTTING-DOWN","message":"系统正在关机或重启，写操作已暂停","data":null,"requestId":null}))).into_response();
+        }
+    }
+    next.run(req).await
+}
 
 pub async fn power_action(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<PowerReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
     if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅所有者可执行电源操作")); }
     let expected = match body.action.as_str() { "reboot" => "REBOOT", "poweroff" => "POWEROFF", _ => return Err(ApiError::field(trace, "action", "action 允许 reboot、poweroff")) };
     if body.confirm != expected { return Err(ApiError::field(trace, "confirm", format!("确认文本必须为 {expected}"))); }
-    audit_action(&state, &headers, &ctx, "system.power", "system", Some(&body.action), json!({})).await;
+    if !body.force {
+        let mut blockers: Vec<Value> = Vec::new();
+        if let Ok(rows) = sqlx::query("SELECT id, dataset_id FROM backup_restore_jobs WHERE status = 'running' LIMIT 20").fetch_all(&state.pool).await { for r in rows { blockers.push(json!({"kind":"restore","id":row_str(&r,"id"),"resource_id":row_str(&r,"dataset_id")})); } }
+        if let Ok(rows) = sqlx::query("SELECT id, disk FROM disk_erase_jobs WHERE state = 'running' LIMIT 20").fetch_all(&state.pool).await { for r in rows { blockers.push(json!({"kind":"disk_erase","id":row_str(&r,"id"),"resource_id":row_str(&r,"disk")})); } }
+        if let Ok(rows) = sqlx::query("SELECT id, app_id FROM app_upgrade_jobs WHERE state = 'running' LIMIT 20").fetch_all(&state.pool).await { for r in rows { blockers.push(json!({"kind":"app_upgrade","id":row_str(&r,"id"),"resource_id":row_str(&r,"app_id")})); } }
+        if !blockers.is_empty() {
+            return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SHUTTING-DOWN", "有关键任务正在运行，阻止关机/重启", "请等待任务结束，或携带 force=true 仍然关机并强制结束").with_extra("blockers", json!(blockers)).with_extra("can_force", json!(true)));
+        }
+    }
+    audit_action(&state, &headers, &ctx, "system.power", "system", Some(&body.action), json!({"force": body.force})).await;
     let out = priv_exec(&state, "systemctl", &[body.action.clone(), "--no-block".into()], None, trace).await?;
     if !out.ok { return Err(bad_cmd_error(trace, "执行电源操作", &out)); }
-    Ok(Json(json!({"scheduled": true, "action": body.action})))
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    Ok(Json(json!({"scheduled": true, "action": body.action, "shutting_down": true})))
 }
 
 #[cfg(test)]

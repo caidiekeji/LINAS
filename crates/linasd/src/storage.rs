@@ -1483,8 +1483,10 @@ pub async fn delete_dataset(
     let (id, pool, name, _) = dataset_row(&state, &id, trace).await?;
     if body.confirm != name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于数据集名称")); }
     let zfs_name = format!("{pool}/{name}");
-    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM storage_snapshots WHERE dataset_id = ? AND immutable = 1").bind(&id).fetch_one(&state.pool).await.unwrap_or(0);
-    if held > 0 { return Err(conflict(trace, format!("数据集包含 {held} 个不可变快照，请先释放 WORM 锁"))); }
+    let now_iso = iso_now();
+    let held_names: Vec<String> = sqlx::query_scalar("SELECT name FROM storage_snapshots WHERE dataset_id = ? AND (immutable = 1 OR (hold = 1 AND (hold_until IS NULL OR hold_until > ?))) ORDER BY hold_until ASC")
+        .bind(&id).bind(&now_iso).fetch_all(&state.pool).await.unwrap_or_default();
+    if !held_names.is_empty() { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-PROTECTED", "存在保护快照", format!("数据集包含 {} 个未到期保护快照：{}", held_names.len(), held_names.join("、")))); }
     let (fs_type, _) = pool_fs_info(&state, &pool).await;
     if fs_type == "btrfs" {
         let mount_path = format!("/mnt/{pool}/{name}");
@@ -1514,7 +1516,7 @@ pub async fn list_snapshots(State(state): State<AppState>, Extension(req): Exten
     let trace = &req.0;
     require_cap(&ctx, trace, "monitor.read")?;
     let (id, pool, name, _) = dataset_row(&state, &id, trace).await?;
-    let rows = sqlx::query("SELECT id, name, created_at, immutable, immutable_until, immutable_set_at FROM storage_snapshots WHERE dataset_id = ? ORDER BY created_at DESC").bind(&id)
+    let rows = sqlx::query("SELECT id, name, created_at, immutable, immutable_until, immutable_set_at, hold, hold_until, hold_reason, hold_created_by FROM storage_snapshots WHERE dataset_id = ? ORDER BY created_at DESC").bind(&id)
         .fetch_all(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "list snapshots failed"); ApiError::internal(trace) })?;
     let fs_type = dataset_fs_type(&state, &id).await;
     let live_set: std::collections::HashSet<String> = list_fs_snapshot_names(&state, &id).await.into_iter().collect();
@@ -1522,11 +1524,19 @@ pub async fn list_snapshots(State(state): State<AppState>, Extension(req): Exten
     let items: Vec<Value> = rows.into_iter().map(|row| {
         let sname = row_str(&row, "name");
         let live = if fs_type == "btrfs" { live_set.contains(&sname) } else { live_set.contains(&format!("{pool}/{name}@{sname}")) };
+        let hold_until = row_opt_str(&row, "hold_until");
+        let hold_active = row.try_get::<i64, _>("hold").unwrap_or(0) != 0
+            && hold_until.as_deref().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|v| v.with_timezone(&Utc) > Utc::now()).unwrap_or(true);
         json!({"id": row_str(&row, "id"), "name": sname, "full_name": format!("{pool}/{name}@{sname}"),
             "created_at": row_str(&row, "created_at"), "available": live,
             "immutable": row.try_get::<i64, _>("immutable").unwrap_or(0) != 0,
             "immutable_until": row_opt_str(&row, "immutable_until"),
-            "immutable_set_at": row_opt_str(&row, "immutable_set_at")})
+            "immutable_set_at": row_opt_str(&row, "immutable_set_at"),
+            "hold": hold_active,
+            "hold_until": hold_until,
+            "hold_expired": row.try_get::<i64, _>("hold").unwrap_or(0) != 0 && !hold_active,
+            "hold_reason": row_opt_str(&row, "hold_reason"),
+            "hold_created_by": row_opt_str(&row, "hold_created_by")})
     }).collect();
     Ok(Json(json!({"dataset_id": id, "fs_type": fs_type, "supports_snapshots": fs_type != "ext4", "items": items})))
 }
@@ -1559,8 +1569,11 @@ pub async fn delete_snapshot(State(state): State<AppState>, Extension(req): Exte
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.operate")?;
     let sc = snapshot_row(&state, &id, trace).await?;
-    let immutable: i64 = sqlx::query_scalar("SELECT immutable FROM storage_snapshots WHERE id = ?").bind(&sc.id).fetch_one(&state.pool).await.unwrap_or(0);
-    if immutable != 0 { return Err(conflict(trace, "该快照受 WORM 不可变保护，需保留期到期并释放锁后才能删除")); }
+    let (immutable, hold, hold_until): (i64, i64, Option<String>) = sqlx::query_as("SELECT immutable, hold, hold_until FROM storage_snapshots WHERE id = ?").bind(&sc.id).fetch_one(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
+    let hold_active = hold != 0 && hold_until.as_deref().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|v| v.with_timezone(&Utc) > Utc::now()).unwrap_or(true);
+    if immutable != 0 || hold_active {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-PROTECTED", "快照受保护", if hold_active { format!("保护快照尚未到期（{}），请先由 Owner 提前解除", hold_until.unwrap_or_default()) } else { "快照处于不可变保护中，需到期并释放后才能删除".to_string() }));
+    }
     delete_fs_snapshot(&state, &sc.dataset_id, &sc.name, trace).await?;
     sqlx::query("DELETE FROM storage_snapshots WHERE id = ?").bind(&sc.id).execute(&state.pool).await.ok();
     let full = format!("{}@{}", sc.zfs, sc.name);
@@ -1574,30 +1587,36 @@ pub struct HoldSnapshotReq {
     pub days: u32,
     #[serde(default)]
     pub confirm: String,
+    #[serde(default)]
+    pub reason: String,
 }
 
 pub async fn hold_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<HoldSnapshotReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.manage")?;
     let sc = snapshot_row(&state, &id, trace).await?;
-    if body.confirm != sc.name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
-    if body.days == 0 || body.days > 3650 { return Err(ApiError::field(trace, "days", "保留天数必须在 1–3650 天之间")); }
-    let immutable: i64 = sqlx::query_scalar("SELECT immutable FROM storage_snapshots WHERE id = ?").bind(&sc.id).fetch_one(&state.pool).await.unwrap_or(0);
-    if immutable != 0 { return Err(conflict(trace, "该快照已处于 WORM 不可变保留状态")); }
-    if sc.fs_type == "ext4" { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SNAP-UNSUPPORTED", "ext4 不支持快照", "ext4 数据集不支持快照与不可变保留")); }
-    let full = format!("{}@{}", sc.zfs, sc.name);
-    if sc.fs_type == "zfs" {
-        let out = priv_exec(&state, "zfs", &["hold".into(), "linas-worm".into(), full.clone()], None, trace).await?;
-        if !out.ok { return Err(bad_cmd_error(trace, "设置不可变快照", &out)); }
-    }
+    if !body.confirm.is_empty() && body.confirm != sc.name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
+    if body.days == 0 || body.days > 3650 { return Err(ApiError::field(trace, "days", "保护天数必须在 1–3650 天之间")); }
+    let reason = body.reason.trim();
+    if reason.chars().count() < 4 || reason.chars().count() > 128 { return Err(ApiError::field(trace, "reason", "保护原因长度必须为 4–128 字符")); }
+    if sc.fs_type == "ext4" { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SNAP-UNSUPPORTED", "ext4 不支持快照", "ext4 数据集不支持快照与保护")); }
+    let row = sqlx::query("SELECT hold, hold_until FROM storage_snapshots WHERE id = ?").bind(&sc.id).fetch_optional(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "load snapshot hold failed"); ApiError::internal(trace) })?.ok_or_else(|| not_found(trace, "快照"))?;
     let now = Utc::now();
-    let set_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
-    let until = (now + ChronoDuration::days(body.days as i64)).to_rfc3339_opts(SecondsFormat::Millis, true);
-    sqlx::query("UPDATE storage_snapshots SET immutable = 1, immutable_until = ?, immutable_set_at = ?, updated_at = ? WHERE id = ?")
-        .bind(&until).bind(&set_at).bind(&set_at).bind(&sc.id).execute(&state.pool).await
+    let until = now + ChronoDuration::days(body.days as i64);
+    let until_s = until.to_rfc3339_opts(SecondsFormat::Millis, true);
+    if row.try_get::<i64, _>("hold").unwrap_or(0) != 0 {
+        let old_raw = row_opt_str(&row, "hold_until").unwrap_or_default();
+        let old = DateTime::parse_from_rfc3339(&old_raw).map(|v| v.with_timezone(&Utc)).unwrap_or(now);
+        if until <= old { return Err(ApiError::field(trace, "days", "延长保护后的到期时间必须晚于原到期时间；缩短请先提前解除")); }
+        if until > now + ChronoDuration::days(3650) { return Err(ApiError::field(trace, "days", "延长后的保护到期时间不能超过当前时间 3650 天")); }
+    }
+    let set_at = iso_now();
+    sqlx::query("UPDATE storage_snapshots SET hold = 1, hold_until = ?, hold_reason = ?, hold_created_by = ?, updated_at = ? WHERE id = ?")
+        .bind(&until_s).bind(reason).bind(&ctx.user.id).bind(&set_at).bind(&sc.id).execute(&state.pool).await
         .map_err(|e| { tracing::error!(error = %e, "update snapshot hold failed"); ApiError::internal(trace) })?;
-    audit_action(&state, &headers, &ctx, "storage.snapshot.hold", "storage_snapshot", Some(&full), json!({"days": body.days, "immutable_until": until, "fs_type": sc.fs_type})).await;
-    Ok(Json(json!({"held": true, "full_name": full, "days": body.days, "immutable_until": until, "fs_type": sc.fs_type})))
+    let full = format!("{}@{}", sc.zfs, sc.name);
+    audit_action(&state, &headers, &ctx, "storage.snapshot.protect", "storage_snapshot", Some(&full), json!({"days": body.days, "hold_until": until_s, "reason": reason, "fs_type": sc.fs_type})).await;
+    Ok(Json(json!({"held": true, "protected": true, "full_name": full, "days": body.days, "hold_until": until_s, "reason": reason, "fs_type": sc.fs_type})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1605,31 +1624,72 @@ pub async fn hold_snapshot(State(state): State<AppState>, Extension(req): Extens
 pub struct ReleaseSnapshotReq {
     #[serde(default)]
     pub confirm: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub current_password: String,
+    #[serde(default)]
+    pub mfa_code: Option<String>,
 }
 
 pub async fn release_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<ReleaseSnapshotReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
-    require_cap(&ctx, trace, "storage.manage")?;
     let sc = snapshot_row(&state, &id, trace).await?;
-    if body.confirm != sc.name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
-    let row = sqlx::query("SELECT immutable, immutable_until FROM storage_snapshots WHERE id = ?").bind(&sc.id)
+    let row = sqlx::query("SELECT hold, hold_until, immutable, immutable_until FROM storage_snapshots WHERE id = ?").bind(&sc.id)
         .fetch_optional(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "load snapshot hold failed"); ApiError::internal(trace) })?
         .ok_or_else(|| not_found(trace, "快照"))?;
-    if row.try_get::<i64, _>("immutable").unwrap_or(0) == 0 { return Err(conflict(trace, "该快照未设置 WORM 不可变保留")); }
+    let hold = row.try_get::<i64, _>("hold").unwrap_or(0) != 0;
+    let immutable = row.try_get::<i64, _>("immutable").unwrap_or(0) != 0;
+    if !hold && !immutable { return Err(conflict(trace, "该快照未设置保护")); }
+    let full = format!("{}@{}", sc.zfs, sc.name);
+    if hold {
+        if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::new(trace, StatusCode::FORBIDDEN, "LINAS-OWNER-REQUIRED", "仅所有者可提前解除", "提前解除保护快照需要 Owner 账户完成口令与 MFA 验证")); }
+        if body.confirm != "RELEASE" { return Err(ApiError::field(trace, "confirm", "确认文本必须为 RELEASE")); }
+        let reason = body.reason.trim();
+        if reason.chars().count() < 4 { return Err(ApiError::field(trace, "reason", "提前解除原因至少 4 个字符")); }
+        if body.current_password.is_empty() { return Err(ApiError::field(trace, "current_password", "请输入当前账户口令")); }
+        let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?").bind(&ctx.user.id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
+        if !hash.as_deref().map(|h| crate::crypto::verify_password(&body.current_password, h)).unwrap_or(false) {
+            return Err(ApiError::field(trace, "current_password", "当前账户口令不正确"));
+        }
+        if !ctx.user.mfa_methods.is_empty() {
+            let fresh = ctx.session.mfa_verified_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| Utc::now().signed_duration_since(d.with_timezone(&Utc)) <= ChronoDuration::minutes(5)).unwrap_or(false);
+            let mut mfa_ok = fresh;
+            if !mfa_ok {
+                if let Some(code) = body.mfa_code.as_deref().filter(|c| !c.trim().is_empty()) {
+                    let secret_enc: Option<String> = sqlx::query_scalar("SELECT totp_secret_enc FROM users WHERE id = ?").bind(&ctx.user.id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
+                    if let Some(enc) = secret_enc {
+                        if let Ok(raw) = state.master_key.open(&enc) {
+                            if let Ok(secret) = String::from_utf8(raw) {
+                                if let Some(step) = crate::totp::verify(&secret, code.trim(), ctx.user.totp_last_step.map(|v| v as u64), chrono::Utc::now().timestamp() as u64) {
+                                    let _ = sqlx::query("UPDATE users SET totp_last_step = ?, updated_at = ? WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)").bind(step as i64).bind(iso_now()).bind(&ctx.user.id).bind(step as i64).execute(&state.pool).await;
+                                    mfa_ok = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !mfa_ok { return Err(ApiError::new(trace, StatusCode::FORBIDDEN, "LINAS-MFA-REQUIRED", "需要 MFA 验证", "请输入当前 TOTP 动态码，或先调用 /auth/reverify 完成 MFA 重验")); }
+        }
+        let now = iso_now();
+        sqlx::query("UPDATE storage_snapshots SET hold = 0, hold_until = NULL, updated_at = ? WHERE id = ?").bind(&now).bind(&sc.id).execute(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
+        audit_action(&state, &headers, &ctx, "storage.snapshot.unprotect", "storage_snapshot", Some(&full), json!({"reason": reason, "early_release": true, "hold_until": row_opt_str(&row, "hold_until")})).await;
+        return Ok(Json(json!({"released": true, "full_name": full, "fs_type": sc.fs_type, "reason": reason})));
+    }
+    // 兼容旧 WORM 不可变快照释放：保留期到期后释放 ZFS hold。
+    require_cap(&ctx, trace, "storage.manage")?;
+    if body.confirm != sc.name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
     let until_raw = row_opt_str(&row, "immutable_until").ok_or_else(|| conflict(trace, "快照缺少保留期记录"))?;
     let until = DateTime::parse_from_rfc3339(&until_raw).map_err(|_| conflict(trace, "快照保留期记录格式无效"))?.with_timezone(&Utc);
-    if Utc::now() < until {
-        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-LOCKED", "不可变快照仍在保留期内", format!("保留期至 {until_raw}，到期后才能释放 WORM 锁")));
-    }
-    let full = format!("{}@{}", sc.zfs, sc.name);
+    if Utc::now() < until { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-LOCKED", "不可变快照仍在保留期内", format!("保留期至 {until_raw}，到期后才能释放 WORM 锁"))); }
     if sc.fs_type == "zfs" {
         let out = priv_exec(&state, "zfs", &["release".into(), "linas-worm".into(), full.clone()], None, trace).await?;
         if !out.ok { return Err(bad_cmd_error(trace, "释放不可变快照", &out)); }
     }
     let now = iso_now();
     sqlx::query("UPDATE storage_snapshots SET immutable = 0, immutable_until = NULL, immutable_set_at = NULL, updated_at = ? WHERE id = ?")
-        .bind(&now).bind(&sc.id).execute(&state.pool).await
-        .map_err(|e| { tracing::error!(error = %e, "update snapshot release failed"); ApiError::internal(trace) })?;
+        .bind(&now).bind(&sc.id).execute(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
     audit_action(&state, &headers, &ctx, "storage.snapshot.release", "storage_snapshot", Some(&full), json!({"released_at": now, "fs_type": sc.fs_type})).await;
     Ok(Json(json!({"released": true, "full_name": full, "fs_type": sc.fs_type, "readonly_preserved": sc.fs_type == "btrfs"})))
 }
@@ -1645,6 +1705,13 @@ pub async fn rollback_snapshot(State(state): State<AppState>, Extension(req): Ex
     if body.confirm != sc.name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
     let full = format!("{}@{}", sc.zfs, sc.name);
     if sc.fs_type == "ext4" { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SNAP-UNSUPPORTED", "ext4 不支持快照回滚", "ext4 数据集不支持快照回滚")); }
+    let target_created: String = sqlx::query_scalar("SELECT created_at FROM storage_snapshots WHERE id = ?").bind(&sc.id).fetch_optional(&state.pool).await.ok().flatten().unwrap_or_default();
+    let now_iso = iso_now();
+    let protected_newer: Vec<String> = sqlx::query_scalar("SELECT name FROM storage_snapshots WHERE dataset_id = ? AND created_at > ? AND (immutable = 1 OR (hold = 1 AND (hold_until IS NULL OR hold_until > ?))) ORDER BY created_at ASC")
+        .bind(&sc.dataset_id).bind(&target_created).bind(&now_iso).fetch_all(&state.pool).await.unwrap_or_default();
+    if !protected_newer.is_empty() {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-PROTECTED", "较新的保护快照阻止回滚", format!("以下较新快照受保护，无法回滚：{}", protected_newer.join("、"))));
+    }
     if sc.fs_type == "zfs" {
         let mut args = vec!["rollback".to_string()];
         if body.force { args.push("-r".into()); }
@@ -1658,7 +1725,6 @@ pub async fn rollback_snapshot(State(state): State<AppState>, Extension(req): Ex
         // Btrfs：把当前子卷移到临时路径保留现场，再从只读快照创建可写子卷；存在更新快照且未 force 时拒绝。
         let snap_path = btrfs_snap_path(&sc.pool, &sc.ds_name, &sc.name);
         if !Path::new(&snap_path).exists() { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-MISSING", "快照不在磁盘上", "Btrfs 快照子卷不存在，可能已被外部删除")); }
-        let target_created: String = sqlx::query_scalar("SELECT created_at FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(&sc.dataset_id).bind(&sc.name).fetch_optional(&state.pool).await.ok().flatten().unwrap_or_default();
         let newer_names: Vec<String> = if target_created.is_empty() { vec![] } else {
             sqlx::query_scalar("SELECT name FROM storage_snapshots WHERE dataset_id = ? AND name != ? AND created_at > ? ORDER BY created_at ASC")
                 .bind(&sc.dataset_id).bind(&sc.name).bind(&target_created).fetch_all(&state.pool).await.unwrap_or_default()

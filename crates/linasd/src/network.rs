@@ -929,20 +929,31 @@ pub async fn webdav_auth(State(state): State<AppState>, Extension(req): Extensio
     let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(raw.trim()) else { return unauthorized(); };
     let Ok(text) = String::from_utf8(decoded) else { return unauthorized(); };
     let Some((username, password)) = text.split_once(':') else { return unauthorized(); };
-    let user = match sqlx::query("SELECT id, password_hash, status FROM users WHERE username = ?").bind(username).fetch_optional(&state.pool).await { Ok(v) => v, Err(_) => return ApiError::internal(trace).into_response() };
+    let user = match sqlx::query("SELECT id, status FROM users WHERE username = ?").bind(username).fetch_optional(&state.pool).await { Ok(v) => v, Err(_) => return ApiError::internal(trace).into_response() };
     let Some(user) = user else { return unauthorized(); };
     if user.try_get::<String, _>("status").unwrap_or_default() != "active" { return unauthorized(); }
-    let Some(hash) = user.try_get::<Option<String>, _>("password_hash").unwrap_or(None) else { return unauthorized(); };
-    let password_owned = password.to_string();
-    let verify_hash = hash.clone();
-    let valid = tokio::task::spawn_blocking(move || crate::crypto::verify_password(&password_owned, &verify_hash)).await.unwrap_or(false);
-    if !valid { return unauthorized(); }
     let user_id = user.try_get::<String, _>("id").unwrap_or_default();
+    // WebDAV 只接受“用户名 + API Token（files.use）”，不传输账户口令。
+    let policy = match crate::policy::load(&state.pool).await { Ok(p) => p, Err(_) => return ApiError::internal(trace).into_response() };
+    if !policy.api_token_enabled { return (StatusCode::FORBIDDEN, "管理员已禁用 API 令牌").into_response(); }
+    let token_hash = crate::crypto::sha256(password.as_bytes());
+    let token = match sqlx::query("SELECT id, scopes_json, expires_at FROM api_tokens WHERE user_id = ? AND token_hash = ? AND revoked_at IS NULL")
+        .bind(&user_id).bind(token_hash.as_slice()).fetch_optional(&state.pool).await {
+        Ok(Some(row)) => row, Ok(None) => return unauthorized(), Err(_) => return ApiError::internal(trace).into_response(),
+    };
+    let scopes: Vec<String> = serde_json::from_str(&token.try_get::<String, _>("scopes_json").unwrap_or_else(|_| "[]".into())).unwrap_or_default();
+    if !scopes.iter().any(|s| s == "files.use") { return (StatusCode::FORBIDDEN, "API Token 缺少 files.use 权限").into_response(); }
+    if let Some(exp) = token.try_get::<Option<String>, _>("expires_at").unwrap_or(None) {
+        if chrono::DateTime::parse_from_rfc3339(&exp).map(|d| d.with_timezone(&chrono::Utc) <= chrono::Utc::now()).unwrap_or(true) { return unauthorized(); }
+    }
+    let token_id = token.try_get::<String, _>("id").unwrap_or_default();
+    let now = iso_now();
+    let _ = sqlx::query("UPDATE api_tokens SET last_used_at = ?, updated_at = ? WHERE id = ?").bind(&now).bind(&now).bind(&token_id).execute(&state.pool).await;
     let uri = headers.get("x-original-uri").and_then(|v| v.to_str().ok()).unwrap_or("");
     let path = uri.split('?').next().unwrap_or("").trim_start_matches("/webdav/");
     let share_name = path.split('/').next().unwrap_or("");
     if share_name.is_empty() { return unauthorized(); }
-    let share = match sqlx::query("SELECT s.id, s.read_only FROM shares s JOIN storage_datasets d ON d.id = s.dataset_id WHERE s.protocol = 'webdav' AND s.enabled = 1 AND s.name = ? LIMIT 1")
+    let share = match sqlx::query("SELECT s.id, s.dataset_id, s.read_only FROM shares s JOIN storage_datasets d ON d.id = s.dataset_id WHERE s.protocol = 'webdav' AND s.enabled = 1 AND s.name = ? LIMIT 1")
         .bind(share_name).fetch_optional(&state.pool).await {
         Ok(Some(row)) => row, Ok(None) => return unauthorized(), Err(_) => return ApiError::internal(trace).into_response(),
     };
@@ -979,6 +990,14 @@ pub async fn webdav_auth(State(state): State<AppState>, Extension(req): Extensio
     }
     if is_write && (read_only || matched_permission.as_deref() == Some("ro")) {
         return (StatusCode::FORBIDDEN, "此 WebDAV 共享为只读").into_response();
+    }
+    if is_write {
+        let dataset_id = share.try_get::<String, _>("dataset_id").unwrap_or_default();
+        let restore_locked: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM backup_restore_jobs WHERE dataset_id = ? AND status = 'running'")
+            .bind(&dataset_id).fetch_one(&state.pool).await.unwrap_or(0);
+        if restore_locked > 0 {
+            return (StatusCode::FORBIDDEN, "目标数据集正在恢复，暂时只读").into_response();
+        }
     }
     let client_ip = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()).map(str::trim).filter(|v| !v.is_empty()).unwrap_or("127.0.0.1").to_string();
     let ua: String = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(512).collect();

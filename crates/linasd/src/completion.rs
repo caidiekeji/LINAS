@@ -123,8 +123,13 @@ async fn run_policy_once(state: &AppState, id: &str, dataset_id: &str, prefix: &
         .bind(dataset_id).bind(format!("{prefix}-%")).fetch_all(&state.pool).await.unwrap_or_default();
     let remove_count = names.len().saturating_sub(keep.max(0) as usize);
     for old in names.into_iter().take(remove_count) {
-        let immutable: i64 = sqlx::query_scalar("SELECT immutable FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(dataset_id).bind(&old).fetch_one(&state.pool).await.unwrap_or(0);
-        if immutable != 0 { continue; }
+        let row = sqlx::query("SELECT immutable, hold, hold_until FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(dataset_id).bind(&old).fetch_optional(&state.pool).await.ok().flatten();
+        let protected = row.as_ref().map(|r| {
+            let imm = r.try_get::<i64,_>("immutable").unwrap_or(0) != 0;
+            let hold = r.try_get::<i64,_>("hold").unwrap_or(0) != 0 && r.try_get::<Option<String>,_>("hold_until").unwrap_or(None).and_then(|v| chrono::DateTime::parse_from_rfc3339(&v).ok()).map(|v| v.with_timezone(&chrono::Utc) > chrono::Utc::now()).unwrap_or(true);
+            imm || hold
+        }).unwrap_or(false);
+        if protected { continue; }
         if crate::storage::delete_fs_snapshot(state, dataset_id, &old, trace).await.is_ok() {
             let _ = sqlx::query("DELETE FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(dataset_id).bind(&old).execute(&state.pool).await;
         }

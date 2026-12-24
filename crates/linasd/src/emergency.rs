@@ -107,6 +107,7 @@ pub async fn shutdown(State(state): State<AppState>, Extension(req): Extension<R
     }
     let out = priv_exec(&state, "systemctl", &["poweroff".into(), "--no-block".into()], None, trace).await?;
     if !out.ok { return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-EMERGENCY-SHUTDOWN", "安全关机失败", out.stderr.chars().take(300).collect::<String>())); }
+    crate::security::SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(Json(json!({"shutting_down": true, "forced": body.force, "at": iso_now()})))
 }
 

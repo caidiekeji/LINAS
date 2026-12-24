@@ -35,12 +35,15 @@ fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
 fn bad_request(trace: &str, msg: impl Into<String>) -> ApiError { ApiError::bad_request(trace, msg) }
 
 async fn dataset_info(state: &AppState, id: &str, trace: &str) -> ApiResult<(String, PathBuf, bool)> {
-    let row = sqlx::query("SELECT name, mount_path, readonly FROM storage_datasets WHERE id = ?").bind(id)
+    let row = sqlx::query("SELECT name, mount_path, readonly, locked FROM storage_datasets WHERE id = ?").bind(id)
         .fetch_optional(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "load dataset for files failed"); internal(trace) })?
         .ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "数据集不存在"))?;
     let name = row_str(&row, "name");
     let root = PathBuf::from(row_str(&row, "mount_path"));
     let readonly = row.try_get::<i64, _>("readonly").unwrap_or(0) != 0;
+    if row.try_get::<i64, _>("locked").unwrap_or(0) != 0 {
+        return Err(ApiError::new(trace, StatusCode::LOCKED, "LINAS-STORAGE-LOCKED", "数据集已锁定", "该加密数据集尚未解锁，请先在存储管理中加载密钥"));
+    }
     let meta = tokio::fs::metadata(&root).await.map_err(|_| ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-UNAVAILABLE", "数据集未挂载", "数据集挂载路径当前不可用"))?;
     if !meta.is_dir() { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-UNAVAILABLE", "数据集不可用", "数据集挂载路径不是目录")); }
     let root = tokio::fs::canonicalize(&root).await.map_err(|_| internal(trace))?;
@@ -88,7 +91,7 @@ fn safe_join(root: &StdPath, rel: &str) -> ApiResult<PathBuf> {
 
 fn require_write_rights(ctx: &crate::auth::AuthContext, trace: &str, readonly: bool) -> ApiResult<()> {
     require_cap(ctx, trace, "files.use")?;
-    if readonly { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-READONLY", "数据集只读", "该数据集当前为只读，无法修改文件")); }
+    if readonly { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-STORAGE-READONLY", "数据集只读", "该数据集当前为只读，无法修改文件")); }
     Ok(())
 }
 

@@ -181,8 +181,10 @@ fn valid_iso_name(name: &str) -> bool {
         && !name.contains("..") && !name.starts_with('.')
 }
 
-pub async fn upload_iso(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(filename): AxPath<String>, body: Body) -> ApiResult<(StatusCode, Json<Value>)> {
+pub async fn upload_iso(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(filename): AxPath<String>, Query(q): Query<std::collections::HashMap<String,String>>, body: Body) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0; require_cap(&ctx, trace, "vms.manage")?;
+    let expected_sha = ["x-checksum-sha256", "x-content-sha256", "x-linas-sha256"].iter().find_map(|k| headers.get(*k).and_then(|v| v.to_str().ok())).map(str::to_string).or_else(|| q.get("sha256").cloned()).filter(|s| !s.trim().is_empty());
+    if let Some(s) = &expected_sha { if s.len()!=64 || !s.chars().all(|c| c.is_ascii_hexdigit()) { return Err(ApiError::field(trace, "sha256", "SHA-256 必须为 64 位十六进制字符串")); } }
     if !valid_iso_name(&filename) { return Err(ApiError::field(trace, "filename", "ISO 文件名不合法，仅允许字母数字和 . - _ + 空格且必须以 .iso 结尾")); }
     let content_length = headers.get(axum::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     if content_length > 20 * 1024 * 1024 * 1024 { return Err(ApiError::bad_request(trace, "ISO 文件超过 20 GiB 上限")); }
@@ -207,6 +209,22 @@ pub async fn upload_iso(State(state): State<AppState>, Extension(req): Extension
     let _ = file.flush().await; drop(file);
     if let Some(err) = failed { let _ = tokio::fs::remove_file(&tmp_path).await; return Err(ApiError::bad_request(trace, err)); }
     if written == 0 { let _ = tokio::fs::remove_file(&tmp_path).await; return Err(ApiError::bad_request(trace, "上传内容为空")); }
+    if let Some(expected) = &expected_sha {
+        use sha2::{Digest as _, Sha256};
+        let expect = expected.to_ascii_lowercase();
+        let tmp_for_hash = tmp_path.clone();
+        let actual = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let mut f = std::fs::File::open(&tmp_for_hash).map_err(|e| e.to_string())?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 1024 * 1024];
+            loop { use std::io::Read as _; let n = f.read(&mut buf).map_err(|e| e.to_string())?; if n == 0 { break; } hasher.update(&buf[..n]); }
+            Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>())
+        }).await.map_err(|_| internal(trace))?.map_err(|e| ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-ISO-001", "计算 ISO 校验和失败", e))?;
+        if actual != expect {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-CHECKSUM-MISMATCH", "ISO 校验和不匹配", format!("期望 {expect}，实际 {actual}；已删除临时文件，未创建资产")).with_extra("expected_sha256", expect).with_extra("actual_sha256", actual));
+        }
+    }
     let dest_dir = "/system-data/libvirt/images/isos";
     priv_exec(&state, "mkdir", &["-p".into(), dest_dir.into()], None, trace).await?;
     let dest = format!("{dest_dir}/{filename}");
@@ -225,8 +243,8 @@ pub async fn delete_iso(State(state): State<AppState>, Extension(req): Extension
     let trace = &req.0; require_cap(&ctx, trace, "vms.manage")?;
     let path = body.path.trim();
     if !path.starts_with("/var/lib/libvirt/images/") || !path.ends_with(".iso") || path.contains("..") { return Err(ApiError::field(trace, "path", "ISO 路径必须位于 /var/lib/libvirt/images/ 下")); }
-    let in_use: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vms WHERE iso_path = ? AND state = 'running'").bind(path).fetch_one(&state.pool).await.unwrap_or(0);
-    if in_use > 0 { return Err(conflict(trace, "ISO 正被运行中的虚拟机使用")); }
+    let vm_names: Vec<String> = sqlx::query_scalar("SELECT name FROM vms WHERE iso_path = ? ORDER BY name").bind(path).fetch_all(&state.pool).await.unwrap_or_default();
+    if !vm_names.is_empty() { return Err(ApiError::conflict(trace, format!("ISO 正被虚拟机挂载，请先修改虚拟机介质：{}", vm_names.join("、"))).with_extra("vms", json!(vm_names))); }
     let out = priv_exec(&state, "rm", &["-f".into(), path.into()], None, trace).await?;
     if !out.ok { return Err(bad_cmd_error(trace, "删除 ISO", &out)); }
     audit_action(&state, &headers, &ctx, "vms.iso.delete", "iso", Some(path), json!({})).await;

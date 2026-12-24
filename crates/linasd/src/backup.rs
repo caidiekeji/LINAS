@@ -70,13 +70,16 @@ async fn build_runtime(state: &AppState, target_row: &sqlx::sqlite::SqliteRow, t
     let config: Value = serde_json::from_str(&row_str(target_row, "config_json")).unwrap_or_else(|_| json!({}));
     let enc = row_str(target_row, "password_enc");
     let password = state.master_key.open(&enc).ok().and_then(|b| String::from_utf8(b).ok()).ok_or_else(|| ApiError::internal(trace))?;
-    let mut env = vec![("RESTIC_PASSWORD".to_string(), password.clone())];
-    match kind.as_str() {
+    build_runtime_from_parts(&kind, &config, &password, trace).await
+}
+
+async fn build_runtime_from_parts(kind: &str, config: &Value, password: &str, trace: &str) -> ApiResult<TargetRuntime> {
+    let mut env = vec![("RESTIC_PASSWORD".to_string(), password.to_string())];
+    match kind {
         "local" | "usb" => {
             let path = config["path"].as_str().unwrap_or("");
             let dir = allowed_local_path(path).map_err(|e| ApiError::internal(trace))?;
-            let _ = state;
-            Ok(TargetRuntime { repository: dir.to_string_lossy().to_string(), env, password, local_dir: Some(dir) })
+            Ok(TargetRuntime { repository: dir.to_string_lossy().to_string(), env, password: password.to_string(), local_dir: Some(dir) })
         }
         "s3" => {
             let endpoint = config["endpoint"].as_str().ok_or_else(|| ApiError::internal(trace))?;
@@ -86,19 +89,22 @@ async fn build_runtime(state: &AppState, target_row: &sqlx::sqlite::SqliteRow, t
             env.push(("AWS_ACCESS_KEY_ID".into(), config["access_key_id"].as_str().unwrap_or("").to_string()));
             env.push(("AWS_SECRET_ACCESS_KEY".into(), config["secret_access_key"].as_str().unwrap_or("").to_string()));
             if let Some(region) = config["region"].as_str() { env.push(("AWS_DEFAULT_REGION".into(), region.to_string())); }
-            Ok(TargetRuntime { repository: repo, env, password, local_dir: None })
+            Ok(TargetRuntime { repository: repo, env, password: password.to_string(), local_dir: None })
         }
         "sftp" => {
             let host = config["host"].as_str().unwrap_or(""); let user = config["user"].as_str().unwrap_or(""); let path = config["path"].as_str().unwrap_or("");
             if host.is_empty() || user.is_empty() || path.is_empty() { return Err(ApiError::internal(trace)); }
-            if let Some(key) = config["ssh_key_path"].as_str().filter(|s| !s.is_empty()) {
-                let sftp_cmd = format!("ssh -i {} -o BatchMode=yes -o StrictHostKeyChecking=accept-new -s", key);
-                env.push(("RESTIC_REPOSITORY".into(), format!("sftp:{user}@{host}:{path}")));
-                env.push(("RESTIC_SFTP_COMMAND".into(), sftp_cmd));
-                // restic reads sftp.command from repository option; pass via -o in args helper instead
-                env.push(("LINAS_SFTP_COMMAND".into(), format!("ssh -i {} -o BatchMode=yes -o StrictHostKeyChecking=accept-new -s", key)));
-            }
-            Ok(TargetRuntime { repository: format!("sftp:{user}@{host}:{path}"), env, password, local_dir: None })
+            let sftp_cmd = if let Some(key) = config["ssh_key_path"].as_str().filter(|s| !s.is_empty()) {
+                format!("ssh -i {} -o BatchMode=yes -o StrictHostKeyChecking=accept-new -s", key)
+            } else if let Some(pw) = config["password"].as_str().filter(|s| !s.is_empty()) {
+                env.push(("SSHPASS".into(), pw.to_string()));
+                "sshpass -e ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password -o NumberOfPasswordPrompts=1 -o StrictHostKeyChecking=accept-new -s".to_string()
+            } else {
+                "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -s".to_string()
+            };
+            env.push(("RESTIC_REPOSITORY".into(), format!("sftp:{user}@{host}:{path}")));
+            env.push(("LINAS_SFTP_COMMAND".into(), sftp_cmd));
+            Ok(TargetRuntime { repository: format!("sftp:{user}@{host}:{path}"), env, password: password.to_string(), local_dir: None })
         }
         "webdav" => {
             let url = config["url"].as_str().unwrap_or(""); let user = config["user"].as_str().unwrap_or(""); let pass = config["password"].as_str().unwrap_or(""); let path = config["path"].as_str().unwrap_or("");
@@ -109,7 +115,7 @@ async fn build_runtime(state: &AppState, target_row: &sqlx::sqlite::SqliteRow, t
             env.push(("RCLONE_CONFIG_LINAS_VENDOR".into(), "other".into()));
             env.push(("RCLONE_CONFIG_LINAS_USER".into(), user.to_string()));
             env.push(("RCLONE_CONFIG_LINAS_PASS".into(), obscured));
-            Ok(TargetRuntime { repository: format!("rclone:linas:/{}", path.trim_matches('/')), env, password, local_dir: None })
+            Ok(TargetRuntime { repository: format!("rclone:linas:/{}", path.trim_matches('/')), env, password: password.to_string(), local_dir: None })
         }
         _ => Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BACKUP-KIND", "不支持的备份目标", "kind 允许 local、usb、s3、sftp、webdav")),
     }
@@ -133,11 +139,33 @@ fn validate_target_body(body: &TargetReq, trace: &str) -> ApiResult<()> {
     match body.kind.as_str() {
         "local" | "usb" => { let p = body.config["path"].as_str().unwrap_or(""); allowed_local_path(p).map_err(|e| ApiError::field(trace, "config", e))?; }
         "s3" => { for key in ["endpoint", "bucket", "access_key_id", "secret_access_key"] { if body.config[key].as_str().is_none_or(str::is_empty) { return Err(ApiError::field(trace, "config", format!("S3 目标缺少 {key}"))); } } }
-        "sftp" => { for key in ["host", "user", "path"] { if body.config[key].as_str().is_none_or(str::is_empty) { return Err(ApiError::field(trace, "config", format!("SFTP 目标缺少 {key}"))); } } }
+        "sftp" => { for key in ["host", "user", "path"] { if body.config[key].as_str().is_none_or(str::is_empty) { return Err(ApiError::field(trace, "config", format!("SFTP 目标缺少 {key}"))); } } if body.config["ssh_key_path"].as_str().is_none_or(str::is_empty) && body.config["password"].as_str().is_none_or(str::is_empty) { return Err(ApiError::field(trace, "config", "SFTP 目标需要 ssh_key_path 或 password")); } }
         "webdav" => { for key in ["url", "user", "password"] { if body.config[key].as_str().is_none_or(str::is_empty) { return Err(ApiError::field(trace, "config", format!("WebDAV 目标缺少 {key}"))); } } if !body.config["url"].as_str().unwrap_or("").starts_with("http") { return Err(ApiError::field(trace, "config", "WebDAV URL 必须以 http:// 或 https:// 开头")); } }
         _ => return Err(ApiError::field(trace, "kind", "kind 允许 local、usb、s3、sftp、webdav")),
     }
     Ok(())
+}
+
+fn is_auth_failure(msg: &str) -> bool {
+    let l = msg.to_ascii_lowercase();
+    l.contains("permission denied") || l.contains("authentication failed") || l.contains("auth failed") || l.contains("unauthorized") || l.contains("invalid credentials") || l.contains("401") || l.contains("403") || l.contains("access denied")
+}
+
+async fn probe_target_parts(kind: &str, config: &Value, password: &str, trace: &str) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    let mut rt = build_runtime_from_parts(kind, config, password, trace).await.map_err(|e| e.detail)?;
+    rt.env.push(("RESTIC_REPOSITORY".into(), rt.repository.clone()));
+    let prefix = global_repo_args(&rt);
+    if let Some(dir) = &rt.local_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建仓库目录失败：{e}"))?;
+        let probe = dir.join(format!(".linas-probe-{}", Uuid::now_v7()));
+        std::fs::write(&probe, b"linas-backup-probe").map_err(|e| format!("仓库目录不可写：{e}"))?;
+        let _ = std::fs::remove_file(&probe);
+    }
+    let mut args = prefix.clone(); args.push("snapshots".into()); args.push("--json".into());
+    let (ok, _out, err) = restic_exec(&rt.env, &args, Some(&format!("{}\n", rt.password)), 30).await?;
+    if ok { return Ok(format!("仓库可用 · 延迟 {} ms", started.elapsed().as_millis())); }
+    Err(format!("读取仓库失败：{}", err.trim().chars().take(300).collect::<String>()))
 }
 
 pub async fn create_target(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<TargetReq>) -> ApiResult<(StatusCode, Json<Value>)> {
@@ -149,6 +177,12 @@ pub async fn create_target(State(state): State<AppState>, Extension(req): Extens
     if matches!(body.kind.as_str(), "local" | "usb") { if let Some(path) = body.config["path"].as_str() { let _ = std::fs::create_dir_all(path); } }
     if body.immutable && !matches!(body.kind.as_str(), "local" | "usb" | "s3") { return Err(ApiError::field(trace, "immutable", "只有本地/USB 或配置了对象锁的 S3 目标支持不可变副本")); }
     if body.offline && !matches!(body.kind.as_str(), "local" | "usb") { return Err(ApiError::field(trace, "offline", "离线副本仅支持本地/USB 可插拔介质")); }
+    if matches!(body.kind.as_str(), "sftp" | "webdav") {
+        if let Err(msg) = probe_target_parts(&body.kind, &body.config, &body.password, trace).await {
+            if is_auth_failure(&msg) { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BACKUP-AUTH", "备份目标认证失败", msg)); }
+            return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BACKUP-001", "备份目标不可达", msg));
+        }
+    }
     let id = new_id(); let now = iso_now();
     sqlx::query("INSERT INTO backup_targets (id, name, kind, config_json, password_enc, offsite, immutable, offline, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&id).bind(&body.name).bind(&body.kind).bind(body.config.to_string()).bind(&password_enc).bind(if body.offsite {1} else {0}).bind(if body.immutable {1} else {0}).bind(if body.offline {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
@@ -158,8 +192,8 @@ pub async fn create_target(State(state): State<AppState>, Extension(req): Extens
 
 pub async fn delete_target(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "backup.manage")?;
-    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM backup_jobs WHERE target_id = ?").bind(&id).fetch_one(&state.pool).await.unwrap_or(0);
-    if jobs > 0 { return Err(ApiError::conflict(trace, "仍有备份任务引用该目标，请先删除任务")); }
+    let job_names: Vec<String> = sqlx::query_scalar("SELECT name FROM backup_jobs WHERE target_id = ? ORDER BY created_at ASC").bind(&id).fetch_all(&state.pool).await.unwrap_or_default();
+    if !job_names.is_empty() { return Err(ApiError::conflict(trace, format!("仍有备份任务引用该目标，请先删除任务：{}", job_names.join("、"))).with_extra("jobs", json!(job_names))); }
     let immutable: i64 = sqlx::query_scalar("SELECT immutable FROM backup_targets WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.ok().flatten().unwrap_or(0);
     if immutable != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-BACKUP-IMMUTABLE", "不可变备份目标", "不可变副本配置不能直接删除；请先关闭不可变标记")); }
     let res = sqlx::query("DELETE FROM backup_targets WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
@@ -739,8 +773,11 @@ pub async fn test_target(State(state): State<AppState>, Extension(req): Extensio
     let trace = &req.0; require_cap(&ctx, trace, "backup.manage")?;
     let row = sqlx::query("SELECT id, name, kind, config_json, password_enc FROM backup_targets WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份目标"))?;
     let started = std::time::Instant::now();
+    let kind = row_str(&row, "kind");
+    let config: Value = serde_json::from_str(&row_str(&row, "config_json")).unwrap_or_else(|_| json!({}));
+    let password = state.master_key.open(&row_str(&row, "password_enc")).ok().and_then(|b| String::from_utf8(b).ok()).ok_or_else(|| internal(trace))?;
     let result: Result<String, String> = async {
-        let mut rt = build_runtime(&state, &row, trace).await.map_err(|e| e.detail)?;
+        let mut rt = build_runtime_from_parts(&kind, &config, &password, trace).await.map_err(|e| e.detail)?;
         rt.env.push(("RESTIC_REPOSITORY".into(), rt.repository.clone()));
         let prefix = global_repo_args(&rt);
         if let Some(dir) = &rt.local_dir {
@@ -766,7 +803,7 @@ pub async fn test_target(State(state): State<AppState>, Extension(req): Extensio
     audit_action(&state, &headers, &ctx, "backup.target.test", "backup_target", Some(&id), json!({"status": status, "latency_ms": started.elapsed().as_millis()})).await;
     match result {
         Ok(msg) => Ok(Json(json!({"ok": true, "status": status, "message": msg, "latency_ms": started.elapsed().as_millis(), "tested_at": now}))),
-        Err(msg) => Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BACKUP-001", "备份目标不可达", msg).with_extra("tested_at", now)),
+        Err(msg) => { let code = if is_auth_failure(&msg) { "LINAS-BACKUP-AUTH" } else { "LINAS-BACKUP-001" }; let title = if code == "LINAS-BACKUP-AUTH" { "备份目标认证失败" } else { "备份目标不可达" }; Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, code, title, msg).with_extra("tested_at", now)) }, 
     }
 }
 
@@ -837,6 +874,10 @@ fn restore_protected_target(mount: &str, subpath: &str) -> Option<&'static str> 
 
 /// 恢复期间目标数据集写入保护：运行中的恢复作业占用数据集时，新的写入请求返回 503。
 pub async fn ensure_dataset_writable(state: &AppState, dataset_id: &str, trace: &str) -> ApiResult<()> {
+    if let Ok(Some(row)) = sqlx::query("SELECT readonly, locked FROM storage_datasets WHERE id = ?").bind(dataset_id).fetch_optional(&state.pool).await {
+        if row.try_get::<i64,_>("locked").unwrap_or(0) != 0 { return Err(ApiError::new(trace, StatusCode::LOCKED, "LINAS-STORAGE-LOCKED", "数据集已锁定", "该加密数据集尚未解锁，无法写入")); }
+        if row.try_get::<i64,_>("readonly").unwrap_or(0) != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-STORAGE-READONLY", "数据集只读", "该数据集当前为只读，无法写入")); }
+    }
     let running: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM backup_restore_jobs WHERE dataset_id = ? AND status = 'running'").bind(dataset_id).fetch_one(&state.pool).await.unwrap_or(0);
     if running > 0 {
         return Err(ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-RESTORE-LOCKED", "数据集正在恢复，暂时只读", "恢复作业运行期间目标数据集对外保持只读，请等待恢复完成后再写入"));
@@ -1098,6 +1139,22 @@ pub async fn create_restore_job(State(state): State<AppState>, Extension(req): E
     let _ = inserted;
     tx.commit().await.map_err(|_| internal(trace))?;
     if let Ok(mut map) = restore_prechecks().lock() { map.remove(&body.precheck_token); }
+    if let Err(error) = crate::shares::sync_restore_protection(&state, trace).await {
+        let now = iso_now();
+        let message = format!("启用协议共享只读保护失败：{error}");
+        let _ = sqlx::query("UPDATE backup_restore_jobs SET status = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE id = ?")
+            .bind(message.chars().take(1000).collect::<String>()).bind(&now).bind(&now).bind(&restore_id).execute(&state.pool).await;
+        let _ = crate::shares::sync_restore_protection(&state, trace).await;
+        return Err(ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-RESTORE-PROTOCOL-LOCK", "无法锁定协议共享写入", error));
+    }
+    // 协议配置重载期间外部客户端仍可能写入；落锁后再次校验目标摘要，避免恢复覆盖新写入。
+    if restore_target_digest(&dest_root) != p_digest {
+        let now = iso_now();
+        let _ = sqlx::query("UPDATE backup_restore_jobs SET status = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE id = ?")
+            .bind("启用协议只读保护期间目标目录发生了变化").bind(&now).bind(&now).bind(&restore_id).execute(&state.pool).await;
+        let _ = crate::shares::sync_restore_protection(&state, trace).await;
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-TARGET-CHANGED", "目标在预检后已变化", "启用协议只读保护期间目标目录发生了变化，请等待写入结束后重新预检"));
+    }
     spawn_restore_worker(state.clone(), restore_id.clone()).await;
     audit_action(&state, &headers, &ctx, "backup.restore.create", "backup_restore_job", Some(&restore_id), json!({"job_id": id, "snapshot": body.snapshot, "dataset_id": body.dataset_id, "target_subpath": p_sub, "conflict_policy": p_policy, "pre_restore_snapshot": pre_snapshot})).await;
     Ok((StatusCode::ACCEPTED, Json(json!({"id": restore_id, "status": "running", "pre_restore_snapshot": pre_snapshot}))))
@@ -1199,6 +1256,13 @@ impl RestoreOwnerMap {
 }
 
 async fn execute_restore_job(state: AppState, restore_id: &str) {
+    execute_restore_job_inner(state.clone(), restore_id).await;
+    if let Err(error) = crate::shares::sync_restore_protection(&state, "restore-worker").await {
+        tracing::error!(restore_id = %restore_id, error = %error, "refresh protocol read-only protection after restore failed");
+    }
+}
+
+async fn execute_restore_job_inner(state: AppState, restore_id: &str) {
     let trace = "restore-worker";
     let note_fail = |message: String| { let state = state.clone(); let rid = restore_id.to_string(); async move {
         let now = iso_now();
@@ -1378,6 +1442,14 @@ pub async fn retry_restore_job(State(state): State<AppState>, Extension(req): Ex
     sqlx::query("INSERT INTO backup_restore_jobs (id, job_id, target_id, snapshot_id, dataset_id, target_subpath, include_json, conflict_policy, verify_checksum, status, attempt, created_by, created_at, started_at, updated_at, pre_restore_snapshot, precheck_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)")
         .bind(&new_id).bind(row_str(&row, "job_id")).bind(row_str(&row, "target_id")).bind(row_str(&row, "snapshot_id")).bind(row_str(&row, "dataset_id")).bind(row_str(&row, "target_subpath")).bind(json!(retry_include).to_string()).bind(row_str(&row, "conflict_policy")).bind(row.try_get::<i64, _>("verify_checksum").unwrap_or(1)).bind(attempt).bind(&ctx.user.id).bind(&now).bind(&now).bind(&now).bind(pre_snapshot.clone().unwrap_or_default()).bind(json!({"retry_of": id, "pre_restore_snapshot": pre_snapshot}).to_string())
         .execute(&state.pool).await.map_err(|_| internal(trace))?;
+    if let Err(error) = crate::shares::sync_restore_protection(&state, trace).await {
+        let now = iso_now();
+        let message = format!("启用协议共享只读保护失败：{error}");
+        let _ = sqlx::query("UPDATE backup_restore_jobs SET status = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE id = ?")
+            .bind(message.chars().take(1000).collect::<String>()).bind(&now).bind(&now).bind(&new_id).execute(&state.pool).await;
+        let _ = crate::shares::sync_restore_protection(&state, trace).await;
+        return Err(ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-RESTORE-PROTOCOL-LOCK", "无法锁定协议共享写入", error));
+    }
     spawn_restore_worker(state.clone(), new_id.clone()).await;
     audit_action(&state, &headers, &ctx, "backup.restore.retry", "backup_restore_job", Some(&new_id), json!({"previous_id": id, "attempt": attempt})).await;
     Ok((StatusCode::ACCEPTED, Json(json!({"id": new_id, "attempt": attempt, "status": "running"}))))
@@ -1394,11 +1466,17 @@ pub async fn reconcile_interrupted_restores(state: &AppState) {
     let boot = restore_boot_time().clone();
     let rows = match sqlx::query("SELECT id, dataset_id FROM backup_restore_jobs WHERE status = 'running' AND started_at < ?").bind(&boot).fetch_all(&state.pool).await { Ok(r) => r, Err(e) => { tracing::warn!(error = %e, "reconcile interrupted restores query failed"); return; } };
     let now = iso_now();
+    let mut released = false;
     for r in rows {
         let id = row_str(&r, "id");
         if let Ok(res) = sqlx::query("UPDATE backup_restore_jobs SET status = 'failed', error = '服务重启导致恢复中断（interrupted），已恢复文件可能不完整，请检查目标后重试', finished_at = ?, updated_at = ? WHERE id = ? AND status = 'running'")
             .bind(&now).bind(&now).bind(&id).execute(&state.pool).await {
-            if res.rows_affected() > 0 { tracing::warn!(restore_id = %id, "restore job interrupted by service restart"); }
+            if res.rows_affected() > 0 { tracing::warn!(restore_id = %id, "restore job interrupted by service restart"); released = true; }
+        }
+    }
+    if released {
+        if let Err(error) = crate::shares::sync_restore_protection(state, "restore-reconcile").await {
+            tracing::error!(error = %error, "refresh protocol read-only protection after interrupted restore failed");
         }
     }
 }
