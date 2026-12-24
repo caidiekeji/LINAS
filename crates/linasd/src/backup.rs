@@ -1,9 +1,11 @@
-use std::{collections::HashMap, path::PathBuf, process::Stdio, time::Duration};
+use std::{collections::{HashMap, HashSet}, path::PathBuf, process::Stdio, sync::{Mutex, OnceLock}, time::Duration};
 
 use axum::{
     Extension, Json,
+    body::Body,
     extract::{Path as AxPath, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
+    response::Response,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -350,6 +352,9 @@ pub struct RestoreReq { pub snapshot: String, pub dataset_id: String, #[serde(de
 
 pub async fn restore_job(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<RestoreReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "backup.manage")?;
+    let _ = (&state, &body, &headers, &id);
+    // 旧同步恢复接口绕过了预检、空间预留、恢复前快照与属主映射，已停用；必须走 precheck -> restore-jobs 流程。
+    return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-PRECHECK", "恢复流程已升级", "请先调用恢复预检接口 /api/v1/backup/jobs/{id}/restore/precheck 获取 precheck_token，再提交 /restore-jobs 创建可审计的恢复作业"));
     if body.snapshot.is_empty() || body.snapshot.len() > 128 || !body.snapshot.chars().all(|c| c.is_ascii_hexdigit()) { return Err(ApiError::field(trace, "snapshot", "快照 ID 必须是十六进制字符串")); }
     let job = sqlx::query("SELECT target_id FROM backup_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份任务"))?;
     let target = sqlx::query("SELECT id, name, kind, config_json, password_enc FROM backup_targets WHERE id = ?").bind(row_str(&job, "target_id")).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份目标"))?;
@@ -803,9 +808,235 @@ pub async fn browse_snapshot(State(state): State<AppState>, Extension(req): Exte
     Ok(Json(json!({"snapshot": snap, "dataset_id": dataset_id, "mount_path": mount, "items": all, "total": total, "truncated": total > 200})))
 }
 
+
+struct RestorePrecheckEntry {
+    job_id: String, snapshot: String, dataset_id: String, target_subpath: String, include: Vec<String>,
+    conflict_policy: String, verify_checksum: bool, digest: String, required_bytes: u64, expires_at: chrono::DateTime<chrono::Utc>, expires_iso: String,
+}
+fn restore_prechecks() -> &'static Mutex<HashMap<String, RestorePrecheckEntry>> {
+    static STORE: OnceLock<Mutex<HashMap<String, RestorePrecheckEntry>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn purge_expired_prechecks() {
+    let now = chrono::Utc::now();
+    if let Ok(mut map) = restore_prechecks().lock() { map.retain(|_, v| v.expires_at > now); }
+}
+
+fn restore_protected_target(mount: &str, subpath: &str) -> Option<&'static str> {
+    let m = mount.trim_end_matches('/');
+    if m.is_empty() { return Some("不能直接恢复到根目录"); }
+    for p in ["/etc", "/usr", "/boot", "/proc", "/sys", "/dev", "/root", "/var", "/run", "/system-data/config"] {
+        if m == p || m.starts_with(&format!("{p}/")) { return Some("系统内置路径受保护，不允许作为恢复目标；系统级恢复请使用系统配置恢复"); }
+    }
+    for c in subpath.split('/') {
+        if c == ".." || c == "." { return Some("恢复子路径非法"); }
+        if c.starts_with(".linas-") { return Some("目标路径包含受保护的系统内部目录 .linas-*"); }
+    }
+    None
+}
+
+/// 恢复期间目标数据集写入保护：运行中的恢复作业占用数据集时，新的写入请求返回 503。
+pub async fn ensure_dataset_writable(state: &AppState, dataset_id: &str, trace: &str) -> ApiResult<()> {
+    let running: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM backup_restore_jobs WHERE dataset_id = ? AND status = 'running'").bind(dataset_id).fetch_one(&state.pool).await.unwrap_or(0);
+    if running > 0 {
+        return Err(ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-RESTORE-LOCKED", "数据集正在恢复，暂时只读", "恢复作业运行期间目标数据集对外保持只读，请等待恢复完成后再写入"));
+    }
+    Ok(())
+}
+
+fn restore_free_bytes(path: &std::path::Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return 0; };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 { return 0; }
+    (st.f_bavail as u64).saturating_mul(st.f_frsize as u64)
+}
+
+fn hash_dir_meta(root: &std::path::Path, dir: &std::path::Path, h: &mut Sha256, budget: &mut usize) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if *budget == 0 { return Ok(()); }
+    let mut entries: Vec<_> = match std::fs::read_dir(dir) { Ok(rd) => rd.filter_map(|e| e.ok()).collect(), Err(_) => return Ok(()) };
+    entries.sort_by_key(|e| e.file_name());
+    for ent in entries {
+        if *budget == 0 { break; }
+        *budget -= 1;
+        let path = ent.path();
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().to_string();
+        let Ok(md) = std::fs::symlink_metadata(&path) else { continue; };
+        h.update(rel.as_bytes()); h.update(b"\0");
+        h.update(&md.mtime().to_le_bytes()); h.update(&md.mtime_nsec().to_le_bytes()); h.update(&md.len().to_le_bytes()); h.update(&md.mode().to_le_bytes());
+        if md.is_dir() { hash_dir_meta(root, &path, h, budget)?; }
+    }
+    Ok(())
+}
+fn restore_target_digest(root: &std::path::Path) -> String {
+    let Ok(md) = std::fs::symlink_metadata(root) else { return "absent".into(); };
+    let mut h = Sha256::new();
+    h.update(b"v1\0");
+    use std::os::unix::fs::MetadataExt;
+    h.update(&md.mtime().to_le_bytes()); h.update(&md.mtime_nsec().to_le_bytes()); h.update(&md.len().to_le_bytes());
+    if md.is_dir() {
+        // 目录根 mtime 不能反映子目录内文件的新增，递归摘要一并覆盖；条目上限避免超大目录预检时间失控
+        let mut budget = 50_000usize;
+        let _ = hash_dir_meta(root, root, &mut h, &mut budget);
+        if budget == 0 { h.update(b"truncated"); } else { h.update(b"full"); }
+    }
+    format!("{:x}", h.finalize())
+}
+
+async fn restic_ls_files(rt: &TargetRuntime, snapshot: &str, mount_clean: &str, include: &[String]) -> Result<Vec<(String, u64)>, String> {
+    let mut args = global_repo_args(rt);
+    args.extend(["ls".to_string(), "--json".into(), "--no-lock".into(), snapshot.to_string()]);
+    let (ok, stdout, stderr) = restic_exec(&rt.env, &args, Some(&format!("{}\n", rt.password)), 300).await?;
+    if !ok { return Err(format!("读取恢复点文件清单失败：{}", stderr.trim().chars().take(400).collect::<String>())); }
+    let prefix = format!("{mount_clean}/");
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue; };
+        if v["struct_type"].as_str() != Some("node") { continue; }
+        if v["type"].as_str() != Some("file") { continue; }
+        let path = v["path"].as_str().unwrap_or("");
+        let Some(rel) = path.strip_prefix(&prefix) else { continue; };
+        if rel.is_empty() { continue; }
+        let mut safe = true;
+        for comp in rel.split('/') { if comp.is_empty() || comp == "." || comp == ".." || comp.contains('\0') { safe = false; } }
+        if !safe { return Err(format!("恢复点中包含不安全路径：{rel}")); }
+        if !include.is_empty() && !include.iter().any(|p| { let p = p.trim_matches('/'); rel == p || rel.starts_with(&format!("{p}/")) }) { continue; }
+        out.push((rel.to_string(), v["size"].as_u64().unwrap_or(0)));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn path_has_symlink_parent(root: &std::path::Path, rel: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    let comps: Vec<&str> = rel.split('/').collect();
+    for c in &comps[..comps.len().saturating_sub(1)] {
+        cur.push(c);
+        if let Ok(md) = std::fs::symlink_metadata(&cur) { if md.file_type().is_symlink() { return true; } }
+    }
+    false
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreateRestoreReq { pub snapshot: String, pub dataset_id: String, #[serde(default)] pub target_subpath: String, #[serde(default)] pub include: Vec<String>, #[serde(default = "default_conflict")] pub conflict_policy: String, #[serde(default = "default_true")] pub verify_checksum: bool }
+pub struct RestorePrecheckReq {
+    pub snapshot: String, pub dataset_id: String, #[serde(default)] pub target_subpath: String,
+    #[serde(default)] pub include: Vec<String>, #[serde(default = "default_conflict")] pub conflict_policy: String,
+    #[serde(default = "default_true")] pub verify_checksum: bool,
+}
+
+async fn compute_restore_precheck(state: &AppState, trace: &str, job_id: &str, snapshot: &str, dataset_id: &str, target_subpath: &str, include: &[String], conflict_policy: &str) -> ApiResult<(Value, Vec<(String, u64)>, String, u64)> {
+    if snapshot.is_empty() || snapshot.len() > 128 || !snapshot.chars().all(|c| c.is_ascii_hexdigit()) { return Err(ApiError::field(trace, "snapshot", "快照 ID 必须是十六进制字符串")); }
+    if !matches!(conflict_policy, "skip" | "overwrite" | "rename") { return Err(ApiError::field(trace, "conflict_policy", "conflict_policy 允许 skip、overwrite、rename")); }
+    if include.len() > 1000 { return Err(ApiError::field(trace, "include", "一次最多选择 1000 项")); }
+    let mut clean_include = Vec::new();
+    for p in include { clean_include.push(crate::nas_common::clean_relative(p).map_err(|e| ApiError::field(trace, "include", e))?); }
+    let target_subpath = if target_subpath.trim().is_empty() { String::new() } else { crate::nas_common::clean_relative(target_subpath).map_err(|e| ApiError::field(trace, "target_subpath", e))? };
+    let job = sqlx::query("SELECT target_id, dataset_ids_json FROM backup_jobs WHERE id = ?").bind(job_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份任务"))?;
+    let ds_ids: Vec<String> = serde_json::from_str(&row_str(&job, "dataset_ids_json")).unwrap_or_default();
+    if !ds_ids.contains(&dataset_id.to_string()) { return Err(ApiError::field(trace, "dataset_id", "恢复目标数据集必须属于该备份任务的来源")); }
+    let drow = sqlx::query("SELECT mount_path, readonly, locked, COALESCE(quota_bytes, 0) AS quota_bytes FROM storage_datasets WHERE id = ?").bind(dataset_id).fetch_optional(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "restore precheck dataset query failed"); internal(trace) })?.ok_or_else(|| nf(trace, "数据集"))?;
+    let mount = row_str(&drow, "mount_path");
+    if drow.try_get::<i64, _>("readonly").unwrap_or(0) != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-READONLY", "目标数据集只读", "目标数据集处于只读状态，无法恢复")); }
+    if drow.try_get::<i64, _>("locked").unwrap_or(0) != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-LOCKED", "目标数据集已加密锁定", "请先解锁目标数据集后再恢复")); }
+    if let Some(reason) = restore_protected_target(&mount, &target_subpath) { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RESTORE-PROTECTED", "恢复目标受保护", reason)); }
+    let mount_path = std::path::PathBuf::from(&mount);
+    if !mount_path.is_dir() { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-UNAVAILABLE", "数据集未挂载", "目标数据集挂载点不可用")); }
+    let dest_root = if target_subpath.is_empty() { mount_path.clone() } else { mount_path.join(&target_subpath) };
+    if dest_root != mount_path {
+        if let Ok(canon_mount) = std::fs::canonicalize(&mount_path) {
+            let mut probe = mount_path.clone();
+            for c in target_subpath.split('/') {
+                probe.push(c);
+                if let Ok(md) = std::fs::symlink_metadata(&probe) {
+                    if md.file_type().is_symlink() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RESTORE-PROTECTED", "恢复目标受保护", "目标路径包含符号链接，拒绝写入")); }
+                    if let Ok(c) = std::fs::canonicalize(&probe) { if !c.starts_with(&canon_mount) { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RESTORE-PROTECTED", "恢复目标越界", "目标路径越出数据集挂载点")); } }
+                }
+            }
+        }
+    }
+    let target = sqlx::query("SELECT id, name, kind, config_json, password_enc FROM backup_targets WHERE id = ?").bind(row_str(&job, "target_id")).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份目标"))?;
+    let mut rt = build_runtime(&state, &target, trace).await?;
+    rt.env.push(("RESTIC_REPOSITORY".into(), rt.repository.clone()));
+    let mut args = global_repo_args(&rt); args.extend(["snapshots".into(), "--json".into()]);
+    let (ok, stdout, stderr) = restic_exec(&rt.env, &args, Some(&format!("{}\n", rt.password)), 120).await.map_err(|e| ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-DEP-003", "备份工具不可用", e).retryable())?;
+    if !ok { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BACKUP-001", "读取备份仓库失败", stderr.trim().chars().take(300).collect::<String>())); }
+    let snaps: Value = serde_json::from_str(&stdout).unwrap_or(json!([]));
+    let exists = snaps.as_array().is_some_and(|arr| arr.iter().any(|s| s["id"].as_str().is_some_and(|sid| sid == snapshot || sid.starts_with(snapshot)) || s["short_id"].as_str().is_some_and(|sid| sid == snapshot)));
+    if !exists { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BACKUP-004", "恢复点不存在", "仓库中找不到指定快照，可能已被保留策略清理")); }
+    let mount_clean = mount.trim_end_matches('/').to_string();
+    let files = restic_ls_files(&rt, snapshot, &mount_clean, &clean_include).await.map_err(|e| ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BACKUP-005", "读取恢复清单失败", e))?;
+    if files.len() > 2_000_000 { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RESTORE-TOO-LARGE", "恢复文件过多", "单次恢复超过 200 万个文件，请缩小 include 范围")); }
+    let quota = drow.try_get::<i64, _>("quota_bytes").unwrap_or(0);
+    let mut new_files = 0i64; let mut conflict_files = 0i64; let mut new_bytes = 0u64; let mut overwrite_bytes = 0u64; let mut rename_bytes = 0u64; let mut total_bytes = 0u64;
+    let mut conflicts_sample: Vec<Value> = Vec::new();
+    for (rel, size) in &files {
+        total_bytes = total_bytes.saturating_add(*size);
+        if path_has_symlink_parent(&dest_root, rel) { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RESTORE-PROTECTED", "恢复目标受保护", format!("目标父路径包含符号链接：{rel}"))); }
+        let dest = dest_root.join(rel);
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            conflict_files += 1;
+            if conflicts_sample.len() < 50 { conflicts_sample.push(json!({"path": rel, "size": size})); }
+            match conflict_policy {
+                "skip" => {}
+                "overwrite" => overwrite_bytes = overwrite_bytes.saturating_add(*size),
+                "rename" => rename_bytes = rename_bytes.saturating_add(*size),
+                _ => {}
+            }
+        } else { new_files += 1; new_bytes = new_bytes.saturating_add(*size); }
+    }
+    // PRD：所需空间 = 新增字节 × 1.1 + 重命名临时开销（重命名副本额外占一份）
+    let base_write = new_bytes.saturating_add(overwrite_bytes).saturating_add(rename_bytes);
+    let required_bytes = ((base_write as f64) * 1.1).ceil() as u64 + rename_bytes;
+    let free_bytes = restore_free_bytes(&mount_path);
+    let digest = restore_target_digest(&dest_root);
+    let enough = free_bytes >= required_bytes;
+    let same_filesystem_warning = rt.local_dir.as_ref().and_then(|repo| { use std::os::unix::fs::MetadataExt; let a = std::fs::metadata(repo).ok()?.dev(); let b = std::fs::metadata(&mount_path).ok()?.dev(); Some(a == b) }).unwrap_or(false);
+    let same_filesystem_note = if same_filesystem_warning { Some("备份仓库与恢复目标位于同一文件系统：恢复期间仓库与目标共享空间，请确保预检预留空间充足") } else { None };
+    let precheck = json!({
+        "job_id": job_id, "snapshot": snapshot, "dataset_id": dataset_id, "dataset_mount": mount, "target_subpath": target_subpath,
+        "include": clean_include, "conflict_policy": conflict_policy,
+        "files_total": files.len(), "files_new": new_files, "files_conflict": conflict_files, "conflicts_sample": conflicts_sample,
+        "total_bytes": total_bytes, "new_bytes": new_bytes, "overwrite_bytes": overwrite_bytes, "rename_bytes": rename_bytes,
+        "required_bytes": required_bytes, "free_bytes": free_bytes, "enough_space": enough,
+        "quota_bytes": quota, "target_digest": digest, "target_exists": dest_root.exists(),
+        "protected": true, "readonly": false, "same_filesystem_warning": same_filesystem_warning, "same_filesystem_note": same_filesystem_note
+    });
+    Ok((precheck, files, target_subpath, required_bytes))
+}
+
+pub async fn precheck_restore_job(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<RestorePrecheckReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "backup.manage")?;
+    purge_expired_prechecks();
+    let (precheck, _files, target_subpath, required_bytes) = compute_restore_precheck(&state, trace, &id, &body.snapshot, &body.dataset_id, &body.target_subpath, &body.include, &body.conflict_policy).await?;
+    if !precheck["enough_space"].as_bool().unwrap_or(false) {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-SPACE", "目标空间不足", format!("恢复需要 {} 字节可用空间（已按 1.1 倍预留并计入重命名临时开销），目标数据集当前仅剩 {} 字节", precheck["required_bytes"], precheck["free_bytes"])));
+    }
+    let token: String = {
+        let mut bytes = [0u8; 24]; use rand::RngCore;
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let now = chrono::Utc::now();
+    let expires = now + chrono::Duration::minutes(10);
+    let expires_iso = expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let digest = precheck["target_digest"].as_str().unwrap_or("").to_string();
+    {
+        let mut map = restore_prechecks().lock().map_err(|_| internal(trace))?;
+        map.insert(token.clone(), RestorePrecheckEntry { job_id: id.clone(), snapshot: body.snapshot.clone(), dataset_id: body.dataset_id.clone(), target_subpath, include: body.include.clone(), conflict_policy: body.conflict_policy.clone(), verify_checksum: body.verify_checksum, digest, required_bytes, expires_at: expires, expires_iso: expires_iso.clone() });
+    }
+    audit_action(&state, &headers, &ctx, "backup.restore.precheck", "backup_job", Some(&id), json!({"snapshot": body.snapshot, "dataset_id": body.dataset_id, "required_bytes": required_bytes, "files_total": precheck["files_total"]})).await;
+    let mut out = precheck;
+    out["precheck_token"] = json!(token);
+    out["expires_at"] = json!(expires_iso);
+    out["token_ttl_seconds"] = json!(600);
+    Ok(Json(out))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRestoreReq { pub snapshot: String, pub dataset_id: String, #[serde(default)] pub target_subpath: String, #[serde(default)] pub include: Vec<String>, #[serde(default = "default_conflict")] pub conflict_policy: String, #[serde(default = "default_true")] pub verify_checksum: bool, #[serde(default)] pub precheck_token: String, #[serde(default)] pub current_password: String }
 fn default_conflict() -> String { "rename".into() }
 
 async fn spawn_restore_worker(state: AppState, restore_id: String) {
@@ -814,35 +1045,62 @@ async fn spawn_restore_worker(state: AppState, restore_id: String) {
 
 pub async fn create_restore_job(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<CreateRestoreReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0; require_cap(&ctx, trace, "backup.manage")?;
-    if body.snapshot.is_empty() || body.snapshot.len() > 128 || !body.snapshot.chars().all(|c| c.is_ascii_hexdigit()) { return Err(ApiError::field(trace, "snapshot", "快照 ID 必须是十六进制字符串")); }
-    if !matches!(body.conflict_policy.as_str(), "skip" | "overwrite" | "rename") { return Err(ApiError::field(trace, "conflict_policy", "conflict_policy 允许 skip、overwrite、rename")); }
-    if body.include.len() > 1000 { return Err(ApiError::field(trace, "include", "一次最多选择 1000 项")); }
-    for p in &body.include { crate::nas_common::clean_relative(p).map_err(|e| ApiError::field(trace, "include", e))?; }
-    let target_subpath = if body.target_subpath.trim().is_empty() { String::new() } else { crate::nas_common::clean_relative(&body.target_subpath).map_err(|e| ApiError::field(trace, "target_subpath", e))? };
-    let job = sqlx::query("SELECT target_id, dataset_ids_json FROM backup_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份任务"))?;
-    let ds_ids: Vec<String> = serde_json::from_str(&row_str(&job, "dataset_ids_json")).unwrap_or_default();
-    if !ds_ids.contains(&body.dataset_id) { return Err(ApiError::field(trace, "dataset_id", "恢复目标数据集必须属于该备份任务的来源")); }
-    let mount: String = sqlx::query_scalar("SELECT mount_path FROM storage_datasets WHERE id = ?").bind(&body.dataset_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "数据集"))?;
-    let mount_path = std::path::PathBuf::from(&mount);
+    purge_expired_prechecks();
+    if body.precheck_token.trim().len() != 48 || !body.precheck_token.chars().all(|c| c.is_ascii_hexdigit()) { return Err(ApiError::new(trace, StatusCode::PRECONDITION_REQUIRED, "LINAS-RESTORE-PRECHECK", "需要先完成恢复预检", "恢复前必须执行预检并提交有效的 precheck_token")); }
+    let entry = {
+        let mut map = restore_prechecks().lock().map_err(|_| internal(trace))?;
+        match map.get(&body.precheck_token) {
+            Some(e) if e.expires_at > chrono::Utc::now() => Some((e.job_id.clone(), e.snapshot.clone(), e.dataset_id.clone(), e.target_subpath.clone(), e.include.clone(), e.conflict_policy.clone(), e.verify_checksum, e.digest.clone(), e.required_bytes)),
+            Some(_) => { map.remove(&body.precheck_token); return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-RESTORE-EXPIRED", "预检已过期", "预检结果超过 10 分钟有效期，请重新预检")); }
+            None => None,
+        }
+    };
+    let Some((p_job, p_snap, p_ds, p_sub, p_inc, p_policy, p_verify, p_digest, p_need)) = entry else {
+        return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-RESTORE-EXPIRED", "预检已过期", "预检结果不存在或已使用，请重新预检"));
+    };
+    if p_job != id || p_snap != body.snapshot || p_ds != body.dataset_id || p_verify != body.verify_checksum
+        || p_inc != body.include || p_policy != body.conflict_policy
+        || { let s = body.target_subpath.trim(); let normalized = if s.is_empty() { String::new() } else { s.trim_matches('/').to_string() }; normalized != p_sub } {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-PARAM-CHANGED", "恢复参数与预检不一致", "预检后修改了恢复参数，请重新预检"));
+    }
+    if body.current_password.is_empty() || ctx.user.password_hash.as_deref().map(|h| !crate::crypto::verify_password(&body.current_password, h)).unwrap_or(true) {
+        return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-REAUTH-FAILED", "身份复核失败", "高影响恢复操作需要输入当前账户口令复核"));
+    }
+    // 目标是否在预检后被修改
+    let (mount, readonly, locked): (String, i64, i64) = sqlx::query_as("SELECT mount_path, readonly, locked FROM storage_datasets WHERE id = ?").bind(&body.dataset_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "数据集"))?;
+    if readonly != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-READONLY", "目标数据集只读", "目标数据集处于只读状态，无法恢复")); }
+    if locked != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-LOCKED", "目标数据集已加密锁定", "请先解锁目标数据集后再恢复")); }
+    if let Some(reason) = restore_protected_target(&mount, &p_sub) { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RESTORE-PROTECTED", "恢复目标受保护", reason)); }
+    let mount_path = PathBuf::from(&mount);
     if !mount_path.is_dir() { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-UNAVAILABLE", "数据集未挂载", "目标数据集挂载点不可用")); }
+    let dest_root = if p_sub.is_empty() { mount_path.clone() } else { mount_path.join(&p_sub) };
+    let current_digest = restore_target_digest(&dest_root);
+    if current_digest != p_digest {
+        if let Ok(mut map) = restore_prechecks().lock() { map.remove(&body.precheck_token); }
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-TARGET-CHANGED", "目标在预检后已变化", "恢复目标目录在预检后发生了变更（文件或目录已改动），请重新预检"));
+    }
+    let free_bytes = restore_free_bytes(&mount_path);
+    if free_bytes < p_need {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-SPACE", "目标空间不足", format!("恢复仍需预留 {p_need} 字节，当前仅剩 {free_bytes} 字节")));
+    }
     let running: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM backup_restore_jobs WHERE dataset_id = ? AND status = 'running'").bind(&body.dataset_id).fetch_one(&state.pool).await.unwrap_or(0);
     if running > 0 { return Err(ApiError::conflict(trace, "该数据集已有运行中的恢复任务")); }
-    let target = sqlx::query("SELECT id, name, kind, config_json, password_enc FROM backup_targets WHERE id = ?").bind(row_str(&job, "target_id")).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份目标"))?;
-    let mut rt = build_runtime(&state, &target, trace).await?;
-    rt.env.push(("RESTIC_REPOSITORY".into(), rt.repository.clone()));
-    let mut args = global_repo_args(&rt); args.extend(["snapshots".into(), "--json".into()]);
-    let (ok, stdout, stderr) = restic_exec(&rt.env, &args, Some(&format!("{}\n", rt.password)), 120).await.map_err(|e| ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-DEP-003", "备份工具不可用", e).retryable())?;
-    if !ok { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BACKUP-001", "读取备份仓库失败", stderr.trim().chars().take(300).collect::<String>())); }
-    let snaps: Value = serde_json::from_str(&stdout).unwrap_or(json!([]));
-    let exists = snaps.as_array().is_some_and(|arr| arr.iter().any(|s| s["id"].as_str().is_some_and(|sid| sid == body.snapshot || sid.starts_with(&body.snapshot)) || s["short_id"].as_str().is_some_and(|sid| sid == body.snapshot)));
-    if !exists { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BACKUP-004", "恢复点不存在", "仓库中找不到指定快照，可能已被保留策略清理")); }
-    let restore_id = new_id(); let now = iso_now();
-    sqlx::query("INSERT INTO backup_restore_jobs (id, job_id, target_id, snapshot_id, dataset_id, target_subpath, include_json, conflict_policy, verify_checksum, status, created_by, created_at, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)")
-        .bind(&restore_id).bind(&id).bind(row_str(&job, "target_id")).bind(&body.snapshot).bind(&body.dataset_id).bind(&target_subpath).bind(json!(body.include).to_string()).bind(&body.conflict_policy).bind(if body.verify_checksum {1} else {0}).bind(&ctx.user.id).bind(&now).bind(&now).bind(&now)
-        .execute(&state.pool).await.map_err(|_| internal(trace))?;
+    let restore_id = new_id();
+    let pre_snapshot = crate::storage::create_restore_pre_snapshot(&state, &body.dataset_id, &restore_id).await.map_err(|e| ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-SNAPSHOT", "创建恢复前快照失败", e))?;
+    let now = iso_now();
+    let precheck_json = json!({"required_bytes": p_need, "target_digest": p_digest, "conflict_policy": p_policy, "target_subpath": p_sub, "include": p_inc, "pre_restore_snapshot": pre_snapshot}).to_string();
+    let mut tx = state.pool.begin().await.map_err(|_| internal(trace))?;
+    let inserted = sqlx::query("INSERT INTO backup_restore_jobs (id, job_id, target_id, snapshot_id, dataset_id, target_subpath, include_json, conflict_policy, verify_checksum, status, created_by, created_at, started_at, updated_at, precheck_token, precheck_json, pre_restore_snapshot, target_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&restore_id).bind(&id).bind(row_str(&sqlx::query("SELECT target_id FROM backup_jobs WHERE id = ?").bind(&id).fetch_one(&state.pool).await.map_err(|_| internal(trace))?, "target_id"))
+        .bind(&body.snapshot).bind(&body.dataset_id).bind(&p_sub).bind(json!(p_inc).to_string()).bind(&p_policy).bind(if p_verify {1} else {0})
+        .bind(&ctx.user.id).bind(&now).bind(&now).bind(&now).bind(&body.precheck_token).bind(&precheck_json).bind(pre_snapshot.clone().unwrap_or_default()).bind(&p_digest)
+        .execute(&mut *tx).await.map_err(|_| internal(trace))?;
+    let _ = inserted;
+    tx.commit().await.map_err(|_| internal(trace))?;
+    if let Ok(mut map) = restore_prechecks().lock() { map.remove(&body.precheck_token); }
     spawn_restore_worker(state.clone(), restore_id.clone()).await;
-    audit_action(&state, &headers, &ctx, "backup.restore.create", "backup_restore_job", Some(&restore_id), json!({"job_id": id, "snapshot": body.snapshot, "dataset_id": body.dataset_id, "target_subpath": target_subpath, "conflict_policy": body.conflict_policy})).await;
-    Ok((StatusCode::ACCEPTED, Json(json!({"id": restore_id, "status": "running"}))))
+    audit_action(&state, &headers, &ctx, "backup.restore.create", "backup_restore_job", Some(&restore_id), json!({"job_id": id, "snapshot": body.snapshot, "dataset_id": body.dataset_id, "target_subpath": p_sub, "conflict_policy": p_policy, "pre_restore_snapshot": pre_snapshot})).await;
+    Ok((StatusCode::ACCEPTED, Json(json!({"id": restore_id, "status": "running", "pre_restore_snapshot": pre_snapshot}))))
 }
 
 fn collect_regular_files(root: &std::path::Path, base: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) -> std::io::Result<()> {
@@ -875,6 +1133,69 @@ fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
     loop { let n = f.read(&mut buf)?; if n == 0 { break; } h.update(&buf[..n]); }
     Ok(format!("{:x}", h.finalize()))
+}
+
+struct RestoreOwnerMap {
+    uids: HashMap<i64, i64>, gids: HashSet<i64>, owner_uid: u32, owner_gid: u32,
+    remapped: i64, acl_stripped: i64,
+}
+impl RestoreOwnerMap {
+    async fn load(state: &AppState) -> Self {
+        let mut uids = HashMap::new();
+        if let Ok(rows) = sqlx::query("SELECT uid, gid FROM users WHERE status != 'deleting'").fetch_all(&state.pool).await {
+            for r in rows { if let (Ok(u), Ok(g)) = (r.try_get::<i64, _>("uid"), r.try_get::<i64, _>("gid")) { uids.insert(u, g); } }
+        }
+        let mut gids = HashSet::new();
+        if let Ok(rows) = sqlx::query("SELECT gid FROM groups").fetch_all(&state.pool).await {
+            for r in rows { if let Ok(g) = r.try_get::<i64, _>("gid") { gids.insert(g); } }
+        }
+        // 不存在用户归属 Owner；Owner 账号缺失时退回当前运行用户 root(0)
+        let owner = sqlx::query("SELECT uid, gid FROM users WHERE role = 'owner' AND status = 'active' ORDER BY created_at LIMIT 1").fetch_optional(&state.pool).await.ok().flatten();
+        let (owner_uid, owner_gid) = owner.and_then(|r| Some((r.try_get::<i64, _>("uid").ok()? as u32, r.try_get::<i64, _>("gid").ok()? as u32))).unwrap_or((0, 0));
+        Self { uids, gids, owner_uid, owner_gid, remapped: 0, acl_stripped: 0 }
+    }
+    fn apply(&mut self, path: &std::path::Path, md: &std::fs::Metadata) {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let src_uid = md.uid() as i64; let src_gid = md.gid() as i64;
+        let (uid, gid, remapped) = if let Some(&fallback_gid) = self.uids.get(&src_uid) {
+            let mapped_gid = if self.gids.contains(&src_gid) { src_gid as u32 } else { fallback_gid as u32 };
+            (src_uid as u32, mapped_gid, false)
+        } else { (self.owner_uid, self.owner_gid, true) };
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return; };
+        let rc = unsafe { libc::lchown(cpath.as_ptr(), uid, gid) };
+        if rc != 0 { tracing::warn!(path = %path.display(), error = %std::io::Error::last_os_error(), "restore chown failed"); }
+        if remapped {
+            self.remapped += 1;
+            let val = format!("{src_uid}:{src_gid}");
+            let name = c"user.linas.orig_owner";
+            let _ = unsafe { libc::setxattr(cpath.as_ptr(), name.as_ptr(), val.as_ptr() as *const libc::c_void, val.len(), 0) };
+        }
+        // 清理悬空 ACL 主体：源 ACL 引用了本机不存在的 UID/GID 时移除对应条目
+        let out = std::process::Command::new("getfacl").args(["--numeric", "--omit-header", "-p"]).arg(path).output();
+        let Ok(out) = out else { return; };
+        if !out.status.success() { return; }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut removals: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            let (default, rest) = match line.strip_prefix("default:") { Some(r) => (true, r), None => (false, line) };
+            let mut it = rest.split(':');
+            let tag = it.next().unwrap_or(""); let id = it.next().unwrap_or("");
+            let Ok(num) = id.parse::<i64>() else { continue; };
+            let dangling = (tag == "user" && !self.uids.contains_key(&num)) || (tag == "group" && !self.gids.contains(&num));
+            if !dangling { continue; }
+            let flag = if tag == "user" { "u" } else { "g" };
+            let spec = if default { format!("d:{flag}:{num}") } else { format!("{flag}:{num}") };
+            if !removals.contains(&spec) { removals.push(spec); }
+        }
+        if !removals.is_empty() {
+            let mut cmd = std::process::Command::new("setfacl");
+            for spec in &removals { cmd.arg("-x").arg(spec); }
+            cmd.arg(path);
+            if cmd.output().map(|o| o.status.success()).unwrap_or(false) { self.acl_stripped += removals.len() as i64; }
+        }
+    }
 }
 
 async fn execute_restore_job(state: AppState, restore_id: &str) {
@@ -924,14 +1245,16 @@ async fn execute_restore_job(state: AppState, restore_id: &str) {
     let mut files = Vec::new();
     if let Err(e) = collect_regular_files(&source_root, &source_root, &mut files) { let _ = std::fs::remove_dir_all(&tmp); note_fail(format!("枚举恢复文件失败：{e}")).await; return; }
     files.sort_by(|a, b| a.1.cmp(&b.1));
-    let mut restored_files = 0i64; let mut restored_bytes = 0i64; let mut skipped_files = 0i64; let mut failed_files = 0i64; let mut failed_list: Vec<Value> = Vec::new();
+    let mut restored_files = 0i64; let mut restored_bytes = 0i64; let mut skipped_files = 0i64; let mut failed_files = 0i64; let mut failed_list: Vec<Value> = Vec::new(); let mut space_exhausted = false;
+    let is_enospc = |e: &std::io::Error| e.raw_os_error() == Some(28) || matches!(e.kind(), std::io::ErrorKind::StorageFull);
     let overwrite_backup_root = mount_path.join("restore_overwrites").join(restore_id);
+    let mut owner_map = RestoreOwnerMap::load(&state).await;
     for (idx, (src, rel)) in files.iter().enumerate() {
         if cancelled_flag().await {
             let _ = std::fs::remove_dir_all(&tmp);
             let now = iso_now();
             let _ = sqlx::query("UPDATE backup_restore_jobs SET status = 'canceled', error = '用户已取消恢复', restored_files = ?, restored_bytes = ?, skipped_files = ?, failed_files = ?, failed_json = ?, finished_at = ?, updated_at = ? WHERE id = ?")
-                .bind(restored_files).bind(restored_bytes).bind(skipped_files).bind(failed_files).bind(json!(failed_list).to_string()).bind(&now).bind(&now).bind(restore_id).execute(&state.pool).await;
+                .bind(restored_files).bind(restored_bytes).bind(skipped_files).bind(failed_files).bind(json!(&failed_list[..failed_list.len().min(200)]).to_string()).bind(&now).bind(&now).bind(restore_id).execute(&state.pool).await;
             return;
         }
         if idx % 20 == 0 {
@@ -947,7 +1270,7 @@ async fn execute_restore_job(state: AppState, restore_id: &str) {
                 "overwrite" => {
                     let backup_dest = overwrite_backup_root.join(rel);
                     if let Some(p) = backup_dest.parent() { let _ = std::fs::create_dir_all(p); }
-                    if let Err(e) = std::fs::copy(&dest, &backup_dest) { failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("保留被覆盖文件失败：{e}")})); continue; }
+                    if let Err(e) = std::fs::copy(&dest, &backup_dest) { failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("保留被覆盖文件失败：{e}")})); if is_enospc(&e) { space_exhausted = true; break; } continue; }
                 }
                 _ => {}
             }
@@ -955,35 +1278,47 @@ async fn execute_restore_job(state: AppState, restore_id: &str) {
         let Some(parent) = dest.parent() else { failed_files += 1; continue; };
         if let Err(e) = std::fs::create_dir_all(parent) { failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("创建目录失败：{e}")})); continue; }
         let size = std::fs::metadata(src).map(|m| m.len() as i64).unwrap_or(0);
+        let src_md = std::fs::symlink_metadata(src).ok();
+        let tmp_name = dest.file_name().and_then(|n| n.to_str()).map(|n| format!(".{n}.linas-part-{restore_id}")).unwrap_or_else(|| format!(".linas-part-{restore_id}"));
+        let tmp_dest = parent.join(tmp_name);
         if verify_checksum {
             let src_hash = match sha256_file(src) { Ok(h) => h, Err(e) => { failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("校验读取失败：{e}")})); continue; } };
-            if let Err(e) = std::fs::copy(src, &dest) { failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("写入目标失败：{e}")})); continue; }
-            match sha256_file(&dest) {
+            if let Err(e) = std::fs::copy(src, &tmp_dest) { let _ = std::fs::remove_file(&tmp_dest); failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("写入目标失败：{e}")})); if is_enospc(&e) { space_exhausted = true; break; } continue; }
+            match sha256_file(&tmp_dest) {
                 Ok(dst_hash) if dst_hash == src_hash => {}
-                Ok(_) => { failed_files += 1; failed_list.push(json!({"path": rel, "error": "恢复后哈希不一致"})); let _ = std::fs::remove_file(&dest); continue; }
-                Err(e) => { failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("校验目标失败：{e}")})); continue; }
+                Ok(_) => { failed_files += 1; failed_list.push(json!({"path": rel, "error": "恢复后哈希不一致"})); let _ = std::fs::remove_file(&tmp_dest); continue; }
+                Err(e) => { failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("校验目标失败：{e}")})); let _ = std::fs::remove_file(&tmp_dest); continue; }
             }
+            // 单文件原子替换：校验通过的临时文件同目录 rename 到目标路径
+            if let Err(e) = std::fs::rename(&tmp_dest, &dest) { let _ = std::fs::remove_file(&tmp_dest); failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("原子替换目标失败：{e}")})); continue; }
         } else {
-            let moved = if let Some(p) = dest.parent() { std::fs::create_dir_all(p).is_ok() && std::fs::rename(src, &dest).is_ok() } else { false };
-            if !moved { if let Err(e) = std::fs::copy(src, &dest) { failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("写入目标失败：{e}")})); continue; } }
+            let moved = std::fs::rename(src, &dest).is_ok();
+            if !moved {
+                if let Err(e) = std::fs::copy(src, &tmp_dest) { let _ = std::fs::remove_file(&tmp_dest); failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("写入目标失败：{e}")})); if is_enospc(&e) { space_exhausted = true; break; } continue; }
+                if let Err(e) = std::fs::rename(&tmp_dest, &dest) { let _ = std::fs::remove_file(&tmp_dest); failed_files += 1; failed_list.push(json!({"path": rel, "error": format!("原子替换目标失败：{e}")})); continue; }
+            }
         }
+        if let Some(md) = src_md.as_ref() { owner_map.apply(&dest, md); }
         restored_files += 1; restored_bytes += size;
+        if failed_list.len() >= 200 { /* 失败清单只保留前 200 条，计数仍完整 */ }
     }
     let _ = std::fs::remove_dir_all(&tmp);
     let now = iso_now();
     let status = if failed_files > 0 { "failed" } else { "success" };
-    let error = if failed_files > 0 { format!("{failed_files} 个文件恢复失败，已恢复文件保留在目标目录") } else { String::new() };
-    let _ = sqlx::query("UPDATE backup_restore_jobs SET status = ?, restored_files = ?, restored_bytes = ?, skipped_files = ?, failed_files = ?, failed_json = ?, error = ?, finished_at = ?, updated_at = ? WHERE id = ?")
-        .bind(status).bind(restored_files).bind(restored_bytes).bind(skipped_files).bind(failed_files).bind(json!(failed_list).to_string()).bind(error).bind(&now).bind(&now).bind(restore_id).execute(&state.pool).await;
+    let mut error = if space_exhausted { format!("目标空间不足，恢复已停止（已恢复 {restored_files} 个文件保留在目标目录，失败 {failed_files} 个；剩余文件未处理，请释放空间后使用重试）") } else if failed_files > 0 { format!("{failed_files} 个文件恢复失败，已恢复文件保留在目标目录") } else { String::new() };
+    if owner_map.remapped > 0 { error.push_str(&format!("；{} 个文件的原属主不存在，已归属 Owner/manage 并记录 user.linas.orig_owner", owner_map.remapped)); }
+    if owner_map.acl_stripped > 0 { error.push_str(&format!("；已移除 {} 条悬空 ACL 主体", owner_map.acl_stripped)); }
+    let _ = sqlx::query("UPDATE backup_restore_jobs SET status = ?, restored_files = ?, restored_bytes = ?, skipped_files = ?, failed_files = ?, failed_json = ?, error = ?, owner_remapped = ?, acl_stripped = ?, finished_at = ?, updated_at = ? WHERE id = ?")
+        .bind(status).bind(restored_files).bind(restored_bytes).bind(skipped_files).bind(failed_files).bind(json!(&failed_list[..failed_list.len().min(200)]).to_string()).bind(error).bind(owner_map.remapped).bind(owner_map.acl_stripped).bind(&now).bind(&now).bind(restore_id).execute(&state.pool).await;
 }
 
 pub async fn list_restore_jobs(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let job_filter = q.get("job_id").filter(|s| !s.is_empty()).cloned();
     let sql = if job_filter.is_some() {
-        "SELECT r.id, r.job_id, j.name AS job_name, r.snapshot_id, r.dataset_id, d.name AS dataset_name, r.target_subpath, r.include_json, r.conflict_policy, r.status, r.restored_files, r.restored_bytes, r.skipped_files, r.failed_files, r.failed_json, r.attempt, r.error, r.created_at, r.finished_at, r.cancel_requested FROM backup_restore_jobs r LEFT JOIN backup_jobs j ON j.id = r.job_id LEFT JOIN storage_datasets d ON d.id = r.dataset_id WHERE r.job_id = ? ORDER BY r.created_at DESC LIMIT 100"
+        "SELECT r.id, r.job_id, j.name AS job_name, r.snapshot_id, r.dataset_id, d.name AS dataset_name, r.target_subpath, r.include_json, r.conflict_policy, r.status, r.restored_files, r.restored_bytes, r.skipped_files, r.failed_files, r.failed_json, r.attempt, r.error, r.created_at, r.finished_at, r.cancel_requested, r.pre_restore_snapshot, r.owner_remapped, r.acl_stripped, r.target_digest, r.precheck_json, r.created_by, u.username AS created_by_name FROM backup_restore_jobs r LEFT JOIN backup_jobs j ON j.id = r.job_id LEFT JOIN storage_datasets d ON d.id = r.dataset_id LEFT JOIN users u ON u.id = r.created_by WHERE r.job_id = ? ORDER BY r.created_at DESC LIMIT 200"
     } else {
-        "SELECT r.id, r.job_id, j.name AS job_name, r.snapshot_id, r.dataset_id, d.name AS dataset_name, r.target_subpath, r.include_json, r.conflict_policy, r.status, r.restored_files, r.restored_bytes, r.skipped_files, r.failed_files, r.failed_json, r.attempt, r.error, r.created_at, r.finished_at, r.cancel_requested FROM backup_restore_jobs r LEFT JOIN backup_jobs j ON j.id = r.job_id LEFT JOIN storage_datasets d ON d.id = r.dataset_id ORDER BY r.created_at DESC LIMIT 100"
+        "SELECT r.id, r.job_id, j.name AS job_name, r.snapshot_id, r.dataset_id, d.name AS dataset_name, r.target_subpath, r.include_json, r.conflict_policy, r.status, r.restored_files, r.restored_bytes, r.skipped_files, r.failed_files, r.failed_json, r.attempt, r.error, r.created_at, r.finished_at, r.cancel_requested, r.pre_restore_snapshot, r.owner_remapped, r.acl_stripped, r.target_digest, r.precheck_json, r.created_by, u.username AS created_by_name FROM backup_restore_jobs r LEFT JOIN backup_jobs j ON j.id = r.job_id LEFT JOIN storage_datasets d ON d.id = r.dataset_id LEFT JOIN users u ON u.id = r.created_by ORDER BY r.created_at DESC LIMIT 200"
     };
     let mut query = sqlx::query(sql); if let Some(j) = &job_filter { query = query.bind(j); }
     let rows = query.fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
@@ -995,7 +1330,13 @@ pub async fn list_restore_jobs(State(state): State<AppState>, Extension(req): Ex
         "skipped_files": r.try_get::<i64, _>("skipped_files").unwrap_or(0), "failed_files": r.try_get::<i64, _>("failed_files").unwrap_or(0),
         "failed_items": serde_json::from_str::<Value>(&row_str(&r, "failed_json")).unwrap_or(json!([])), "attempt": r.try_get::<i64, _>("attempt").unwrap_or(1),
         "error": row_str(&r, "error"), "created_at": row_str(&r, "created_at"), "finished_at": row_opt_str(&r, "finished_at"),
-        "cancel_requested": r.try_get::<i64, _>("cancel_requested").unwrap_or(0) != 0
+        "cancel_requested": r.try_get::<i64, _>("cancel_requested").unwrap_or(0) != 0,
+        "pre_restore_snapshot": row_str(&r, "pre_restore_snapshot"),
+        "owner_remapped": r.try_get::<i64, _>("owner_remapped").unwrap_or(0),
+        "acl_stripped": r.try_get::<i64, _>("acl_stripped").unwrap_or(0),
+        "target_digest": row_str(&r, "target_digest"),
+        "created_by": row_str(&r, "created_by"), "created_by_name": row_opt_str(&r, "created_by_name"),
+        "precheck": serde_json::from_str::<Value>(&row_str(&r, "precheck_json")).unwrap_or(json!({}))
     })).collect();
     Ok(Json(json!({"items": items})))
 }
@@ -1023,18 +1364,61 @@ pub async fn retry_restore_job(State(state): State<AppState>, Extension(req): Ex
     if !matches!(row_str(&row, "status").as_str(), "failed" | "canceled") { return Err(ApiError::conflict(trace, "仅失败或已取消的恢复可以重试")); }
     let running: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM backup_restore_jobs WHERE dataset_id = ? AND status = 'running'").bind(row_str(&row, "dataset_id")).fetch_one(&state.pool).await.unwrap_or(0);
     if running > 0 { return Err(ApiError::conflict(trace, "该数据集已有运行中的恢复任务")); }
+    let (mount, readonly, locked): (String, i64, i64) = sqlx::query_as("SELECT mount_path, readonly, locked FROM storage_datasets WHERE id = ?").bind(row_str(&row, "dataset_id")).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "数据集"))?;
+    if readonly != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-READONLY", "目标数据集只读", "目标数据集处于只读状态，无法恢复")); }
+    if locked != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-LOCKED", "目标数据集已加密锁定", "请先解锁目标数据集后再恢复")); }
+    if let Some(reason) = restore_protected_target(&mount, &row_str(&row, "target_subpath")) { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RESTORE-PROTECTED", "恢复目标受保护", reason)); }
     let new_id = new_id(); let now = iso_now(); let attempt = row.try_get::<i64, _>("attempt").unwrap_or(1) + 1;
     let failed_items: Value = serde_json::from_str(&row_str(&row, "failed_json")).unwrap_or(json!([]));
     let original_include: Vec<String> = serde_json::from_str(&row_str(&row, "include_json")).unwrap_or_default();
     let retry_include: Vec<String> = if failed_items.as_array().is_some_and(|a| !a.is_empty()) && !original_include.is_empty() {
         failed_items.as_array().unwrap().iter().filter_map(|v| v["path"].as_str().map(str::to_string)).collect()
     } else { original_include };
-    sqlx::query("INSERT INTO backup_restore_jobs (id, job_id, target_id, snapshot_id, dataset_id, target_subpath, include_json, conflict_policy, verify_checksum, status, attempt, created_by, created_at, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)")
-        .bind(&new_id).bind(row_str(&row, "job_id")).bind(row_str(&row, "target_id")).bind(row_str(&row, "snapshot_id")).bind(row_str(&row, "dataset_id")).bind(row_str(&row, "target_subpath")).bind(json!(retry_include).to_string()).bind(row_str(&row, "conflict_policy")).bind(row.try_get::<i64, _>("verify_checksum").unwrap_or(1)).bind(attempt).bind(&ctx.user.id).bind(&now).bind(&now).bind(&now)
+    let pre_snapshot = crate::storage::create_restore_pre_snapshot(&state, &row_str(&row, "dataset_id"), &new_id).await.map_err(|e| ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-SNAPSHOT", "创建恢复前快照失败", e))?;
+    sqlx::query("INSERT INTO backup_restore_jobs (id, job_id, target_id, snapshot_id, dataset_id, target_subpath, include_json, conflict_policy, verify_checksum, status, attempt, created_by, created_at, started_at, updated_at, pre_restore_snapshot, precheck_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&new_id).bind(row_str(&row, "job_id")).bind(row_str(&row, "target_id")).bind(row_str(&row, "snapshot_id")).bind(row_str(&row, "dataset_id")).bind(row_str(&row, "target_subpath")).bind(json!(retry_include).to_string()).bind(row_str(&row, "conflict_policy")).bind(row.try_get::<i64, _>("verify_checksum").unwrap_or(1)).bind(attempt).bind(&ctx.user.id).bind(&now).bind(&now).bind(&now).bind(pre_snapshot.clone().unwrap_or_default()).bind(json!({"retry_of": id, "pre_restore_snapshot": pre_snapshot}).to_string())
         .execute(&state.pool).await.map_err(|_| internal(trace))?;
     spawn_restore_worker(state.clone(), new_id.clone()).await;
     audit_action(&state, &headers, &ctx, "backup.restore.retry", "backup_restore_job", Some(&new_id), json!({"previous_id": id, "attempt": attempt})).await;
     Ok((StatusCode::ACCEPTED, Json(json!({"id": new_id, "attempt": attempt, "status": "running"}))))
+}
+
+
+fn restore_boot_time() -> &'static String {
+    static BOOT: OnceLock<String> = OnceLock::new();
+    BOOT.get_or_init(|| iso_now())
+}
+
+/// 服务重启后，上次进程遗留的 running 恢复作业已无 worker 执行，统一标记为失败（interrupted），允许用户重试。
+pub async fn reconcile_interrupted_restores(state: &AppState) {
+    let boot = restore_boot_time().clone();
+    let rows = match sqlx::query("SELECT id, dataset_id FROM backup_restore_jobs WHERE status = 'running' AND started_at < ?").bind(&boot).fetch_all(&state.pool).await { Ok(r) => r, Err(e) => { tracing::warn!(error = %e, "reconcile interrupted restores query failed"); return; } };
+    let now = iso_now();
+    for r in rows {
+        let id = row_str(&r, "id");
+        if let Ok(res) = sqlx::query("UPDATE backup_restore_jobs SET status = 'failed', error = '服务重启导致恢复中断（interrupted），已恢复文件可能不完整，请检查目标后重试', finished_at = ?, updated_at = ? WHERE id = ? AND status = 'running'")
+            .bind(&now).bind(&now).bind(&id).execute(&state.pool).await {
+            if res.rows_affected() > 0 { tracing::warn!(restore_id = %id, "restore job interrupted by service restart"); }
+        }
+    }
+}
+
+pub async fn download_restore_failures(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> ApiResult<Response> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let row = sqlx::query("SELECT failed_json, failed_files, status FROM backup_restore_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "恢复作业"))?;
+    let items: Value = serde_json::from_str(&row_str(&row, "failed_json")).unwrap_or(json!([]));
+    let fmt = q.get("format").map(|s| s.as_str()).unwrap_or("json");
+    if fmt == "csv" {
+        let mut csv = String::from("path,error\n");
+        for it in items.as_array().into_iter().flatten() {
+            let path = it["path"].as_str().unwrap_or("").replace('"', "\"\"");
+            let err = it["error"].as_str().unwrap_or("").replace('"', "\"\"");
+            csv.push_str(&format!("\"{path}\",\"{err}\"\n"));
+        }
+        Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "text/csv; charset=utf-8").header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"linas-restore-failures-{id}.csv\"")).body(Body::from(csv)).map_err(|_| internal(trace))?)
+    } else {
+        Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/json; charset=utf-8").header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"linas-restore-failures-{id}.json\"")).body(Body::from(json!({"id": id, "status": row_str(&row, "status"), "failed_files": row.try_get::<i64, _>("failed_files").unwrap_or(0), "truncated": row.try_get::<i64, _>("failed_files").unwrap_or(0) > items.as_array().map(|a| a.len() as i64).unwrap_or(0), "items": items}).to_string())).map_err(|_| internal(trace))?)
+    }
 }
 
 // ---------------- 备份校验与恢复演练 ----------------
@@ -1158,9 +1542,9 @@ pub async fn list_verify_reports(State(state): State<AppState>, Extension(req): 
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let job_filter = q.get("job_id").filter(|s| !s.is_empty()).cloned();
     let sql = if job_filter.is_some() {
-        "SELECT r.id, r.job_id, j.name AS job_name, r.target_id, t.name AS target_name, r.mode, r.status, r.snapshot_id, r.checked_objects, r.data_read_pct, r.missing_blobs, r.hash_errors, r.restored_ok, r.restored_failed, r.failed_files_json, r.duration_ms, r.summary, r.operator_id, r.created_at, r.finished_at FROM backup_verify_reports r LEFT JOIN backup_jobs j ON j.id = r.job_id LEFT JOIN backup_targets t ON t.id = r.target_id WHERE r.job_id = ? ORDER BY r.created_at DESC LIMIT 100"
+        "SELECT r.id, r.job_id, j.name AS job_name, r.target_id, t.name AS target_name, r.mode, r.status, r.snapshot_id, r.checked_objects, r.data_read_pct, r.missing_blobs, r.hash_errors, r.restored_ok, r.restored_failed, r.failed_files_json, r.duration_ms, r.summary, r.operator_id, r.created_at, r.finished_at FROM backup_verify_reports r LEFT JOIN backup_jobs j ON j.id = r.job_id LEFT JOIN backup_targets t ON t.id = r.target_id WHERE r.job_id = ? ORDER BY r.created_at DESC LIMIT 200"
     } else {
-        "SELECT r.id, r.job_id, j.name AS job_name, r.target_id, t.name AS target_name, r.mode, r.status, r.snapshot_id, r.checked_objects, r.data_read_pct, r.missing_blobs, r.hash_errors, r.restored_ok, r.restored_failed, r.failed_files_json, r.duration_ms, r.summary, r.operator_id, r.created_at, r.finished_at FROM backup_verify_reports r LEFT JOIN backup_jobs j ON j.id = r.job_id LEFT JOIN backup_targets t ON t.id = r.target_id ORDER BY r.created_at DESC LIMIT 100"
+        "SELECT r.id, r.job_id, j.name AS job_name, r.target_id, t.name AS target_name, r.mode, r.status, r.snapshot_id, r.checked_objects, r.data_read_pct, r.missing_blobs, r.hash_errors, r.restored_ok, r.restored_failed, r.failed_files_json, r.duration_ms, r.summary, r.operator_id, r.created_at, r.finished_at FROM backup_verify_reports r LEFT JOIN backup_jobs j ON j.id = r.job_id LEFT JOIN backup_targets t ON t.id = r.target_id ORDER BY r.created_at DESC LIMIT 200"
     };
     let mut query = sqlx::query(sql); if let Some(j) = &job_filter { query = query.bind(j); }
     let rows = query.fetch_all(&state.pool).await.map_err(|_| internal(trace))?;

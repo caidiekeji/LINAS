@@ -131,16 +131,38 @@ pub async fn update_notification(State(state): State<AppState>, Extension(req): 
     let enabled=b.enabled.unwrap_or_else(||r.try_get::<i64,_>("enabled").unwrap_or(1)!=0); if enabled && kind=="webhook" && config["url"].as_str().unwrap_or("").trim().is_empty(){return Err(ApiError::field(t,"enabled","Webhook 未配置 URL 时不可启用"));}
     let secret_changed=b.secret.as_deref().is_some_and(|s|!s.is_empty())||b.clear_secret.unwrap_or(false); let secret_enc=if b.clear_secret==Some(true){None}else if let Some(s)=b.secret.as_deref().filter(|s|!s.is_empty()){Some(state.master_key.seal(s.as_bytes()).map_err(|_|internal(t))?)}else{row_opt_str(&r,"secret_enc")};
     sqlx::query("UPDATE notifications SET kind=?,name=?,config_json=?,secret_enc=?,min_severity=?,enabled=?,updated_at=? WHERE id=?").bind(&kind).bind(&name).bind(config.to_string()).bind(&secret_enc).bind(&sev).bind(if enabled{1}else{0}).bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_|internal(t))?;
-    audit_action(&state,&headers,&ctx,"notification.update","notification",Some(&id),json!({"kind":kind,"enabled":enabled,"secret_changed":secret_changed})).await;
-    Ok(Json(json!({"id":id,"kind":kind,"name":name,"enabled":enabled,"min_severity":sev})))
+    // 编辑渠道后自动测试；测试失败则保存为 disabled（保留配置供修正），并返回失败原因。
+    let mut test_ok: Option<bool> = None; let mut test_error: Option<String> = None; let mut test_ms: Option<i64> = None;
+    if enabled && matches!(kind.as_str(), "webhook" | "email") {
+        if let Some(res) = crate::ops_ext::probe_notification_channel(&state, &id).await {
+            match res { Ok(ms) => { test_ok = Some(true); test_ms = Some(ms); }, Err(e) => { test_ok = Some(false); test_error = Some(e); let _ = sqlx::query("UPDATE notifications SET enabled = 0, updated_at = ? WHERE id = ?").bind(iso_now()).bind(&id).execute(&state.pool).await; } }
+        }
+    }
+    let final_enabled = if test_ok == Some(false) { false } else { enabled };
+    audit_action(&state,&headers,&ctx,"notification.update","notification",Some(&id),json!({"kind":kind,"enabled":final_enabled,"secret_changed":secret_changed,"test_ok":test_ok})).await;
+    Ok(Json(json!({"id":id,"kind":kind,"name":name,"enabled":final_enabled,"min_severity":sev,"test_ok":test_ok,"test_error":test_error,"test_ms":test_ms})))
 }
 fn validate_notification_config(kind:&str,c:&Value,t:&str)->Result<(),ApiError>{
-    match kind { "webhook"=>{ let url=c["url"].as_str().unwrap_or(""); if !url.is_empty(){ if !(url.starts_with("https://")||url.starts_with("http://127.")||url.starts_with("http://localhost"))||url.len()>1024{return Err(ApiError::field(t,"config.url","Webhook URL 必须为合法 HTTPS 地址"));} } }, "email"=>{ if let Some(smtp)=c["smtp"].as_str(){ if smtp.is_empty()||smtp.len()>253||smtp.contains(char::is_whitespace){return Err(ApiError::field(t,"config.smtp","SMTP 主机不合法"));} } let port=c["port"].as_i64().unwrap_or(587); if !(1..=65535).contains(&port){return Err(ApiError::field(t,"config.port","端口允许 1–65535"));} let enc=c["encryption"].as_str().unwrap_or("starttls"); if !matches!(enc,"tlsx"|"tls"|"starttls"){return Err(ApiError::field(t,"config.encryption","加密方式允许 tls 或 starttls"));} if let Some(to)=c["to"].as_array(){ if to.len()>10{return Err(ApiError::field(t,"config.to","收件人最多 10 个"));} for x in to { let s=x.as_str().unwrap_or(""); if !s.contains('@')||s.len()>320{return Err(ApiError::field(t,"config.to","收件地址不合法"));} } } }, _=>{} } Ok(())
+    match kind {
+        "webhook"=>{ let url=c["url"].as_str().unwrap_or(""); if !url.is_empty(){ crate::ops_ext::validate_webhook_url(url, c["allow_lan_http"].as_bool().unwrap_or(false), t)?; } },
+        "email"=>{
+            let host=c["smtp_host"].as_str().or_else(|| c["smtp"].as_str()).unwrap_or("");
+            if host.is_empty() || host.len()>253 || host.contains(char::is_whitespace) || host.contains('/') { return Err(ApiError::field(t,"config.smtp_host","SMTP 主机必填且必须合法")); }
+            let port=c["smtp_port"].as_i64().or_else(|| c["port"].as_i64()).unwrap_or(587); if !(1..=65535).contains(&port){return Err(ApiError::field(t,"config.port","端口允许 1–65535"));}
+            let enc=c["encryption"].as_str().unwrap_or("starttls"); if !matches!(enc,"tlsx"|"tls"|"starttls"){return Err(ApiError::field(t,"config.encryption","邮件加密必须为 STARTTLS 或 TLS"));}
+            let from=c["from"].as_str().unwrap_or(""); if !from.contains('@')||from.len()>320 { return Err(ApiError::field(t,"config.from","发件地址不合法")); }
+            let to=c["to"].as_array().ok_or_else(|| ApiError::field(t,"config.to","收件人列表必填"))?;
+            if to.is_empty() || to.len()>10 { return Err(ApiError::field(t,"config.to","收件人数量允许 1–10 个")); }
+            for x in to { let s=x.as_str().unwrap_or(""); if !s.contains('@')||s.len()>320{return Err(ApiError::field(t,"config.to","收件地址不合法"));} }
+        }
+        _=>{}
+    } Ok(())
 }
 pub async fn notification_delivery_log(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, Query(q): Query<HashMap<String,String>>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"monitor.read")?; let limit=q.get("limit").and_then(|v|v.parse::<i64>().ok()).unwrap_or(200).clamp(1,1000); let nid=q.get("notification_id").filter(|s|!s.is_empty());
-    let rows=if let Some(id)=nid { sqlx::query("SELECT id,notification_id,severity,title,body,status,error,created_at,sent_at FROM notification_events WHERE notification_id=? ORDER BY created_at DESC LIMIT ?").bind(id).bind(limit).fetch_all(&state.pool).await.map_err(|_|internal(t))? } else { sqlx::query("SELECT id,notification_id,severity,title,body,status,error,created_at,sent_at FROM notification_events ORDER BY created_at DESC LIMIT ?").bind(limit).fetch_all(&state.pool).await.map_err(|_|internal(t))? };
-    Ok(Json(json!({"items":rows.iter().map(|r|json!({"id":row_str(r,"id"),"notification_id":row_opt_str(r,"notification_id"),"severity":row_str(r,"severity"),"title":row_str(r,"title"),"body":row_str(r,"body"),"status":row_str(r,"status"),"error":row_opt_str(r,"error"),"created_at":row_str(r,"created_at"),"sent_at":row_opt_str(r,"sent_at")})).collect::<Vec<_>>()})))
+    let rows=if let Some(id)=nid { sqlx::query("SELECT id,notification_id,severity,title,body,status,error,created_at,sent_at,retry_count FROM notification_events WHERE notification_id=? ORDER BY created_at DESC LIMIT ?").bind(id).bind(limit).fetch_all(&state.pool).await.map_err(|_|internal(t))? } else { sqlx::query("SELECT id,notification_id,severity,title,body,status,error,created_at,sent_at,retry_count FROM notification_events ORDER BY created_at DESC LIMIT ?").bind(limit).fetch_all(&state.pool).await.map_err(|_|internal(t))? };
+    let operator_view = matches!(ctx.effective_role, crate::auth::Role::Operator);
+    Ok(Json(json!({"items":rows.iter().map(|r| { let body = row_str(r,"body"); let error = row_opt_str(r,"error"); json!({"id":row_str(r,"id"),"notification_id":row_opt_str(r,"notification_id"),"severity":row_str(r,"severity"),"title":row_str(r,"title"),"body": if operator_view { crate::ops_ext::mask_emails(&body) } else { body },"status":row_str(r,"status"),"error":error.map(|e| if operator_view { crate::ops_ext::mask_emails(&e) } else { e }),"created_at":row_str(r,"created_at"),"sent_at":row_opt_str(r,"sent_at"),"retry_count":r.try_get::<i64,_>("retry_count").unwrap_or(0)}) }).collect::<Vec<_>>()})))
 }
 
 // ---------- A-94 shell tasks & task run history ----------

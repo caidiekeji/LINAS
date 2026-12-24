@@ -1156,3 +1156,7 @@ html[data-theme="dark"] .os-desktop-icon .label{color:var(--c-f2f7f4);text-shado
   .os-dock{background:var(--c-white-a84)}
   :root[data-theme="dark"] .os-dock{background:var(--c-rgb-24-35-30-a88)}
 }
+
+.os-maint-banner{position:absolute;top:calc(var(--os-bar-h) + 8px);left:50%;transform:translateX(-50%);z-index:95;display:inline-flex;align-items:center;gap:8px;max-width:min(92vw,640px);padding:8px 14px;border-radius:12px;background:#b45309;color:#fff;font-size:13px;font-weight:650;box-shadow:0 8px 24px rgba(0,0,0,.22);pointer-events:none}
+.maint-banner{display:flex;align-items:center;gap:8px;padding:9px 14px;margin:0 0 10px;border-radius:10px;background:#b45309;color:#fff;font-size:13px;font-weight:650}
+.os-maint-banner.hidden,.maint-banner.hidden{display:none}

@@ -278,51 +278,15 @@ fn normalize_pci(pci: &str) -> Option<(String, String, String, String, String)> 
 pub struct GpuAssignReq { pub pci_address: String }
 
 pub async fn assign_gpu(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(vm_id): AxPath<String>, NasJson(body): NasJson<GpuAssignReq>) -> ApiResult<Json<Value>> {
-    let trace = &req.0; require_cap(&ctx, trace, "vms.operate")?;
-    let Some((domain, bus, slot, func, pci)) = normalize_pci(&body.pci_address) else { return Err(ApiError::field(trace, "pci_address", "PCI 地址格式应为 0000:01:00.0")); };
-    let dev = format!("/sys/bus/pci/devices/{pci}");
-    if !std::path::Path::new(&dev).exists() { return Err(ApiError::field(trace, "pci_address", "PCI 设备不存在")); }
-    let class = read_hex(&std::path::Path::new(&dev).join("class"));
-    if !class.starts_with("0x03") { return Err(ApiError::field(trace, "pci_address", "该 PCI 设备不是 GPU")); }
-    if read_hex(&std::path::Path::new(&dev).join("boot_vga")) == "1" { return Err(ApiError::field(trace, "pci_address", "不能直通当前主显示 GPU，否则主机控制台将丢失输出")); }
-    let vm = sqlx::query("SELECT name FROM vms WHERE id = ?").bind(&vm_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "虚拟机"))?;
-    let vm_name = row_str(&vm, "name");
-    let taken: Option<String> = sqlx::query_scalar("SELECT id FROM gpu_assignments WHERE pci_address = ?").bind(&pci).fetch_optional(&state.pool).await.unwrap_or(None);
-    if taken.is_some() { return Err(conflict(trace, "该 GPU 已分配给其他虚拟机或应用")); }
-    let xml = format!("<hostdev mode='subsystem' type='pci' managed='yes'>\n  <source>\n    <address domain='0x{domain}' bus='0x{bus}' slot='0x{slot}' function='0x{func}'/>\n  </source>\n</hostdev>\n");
-    let xml_path = format!("/run/linas/gpu-{vm_id}-{bus}{slot}.xml");
-    priv_write_file(&state, &xml_path, &xml, 0o600, trace).await?;
-    let mut args = vec!["-c".to_string(), "qemu:///system".to_string(), "attach-device".to_string(), crate::apps::vm_name(&vm_name), xml_path.clone()];
-    if tokio::fs::metadata("/var/run/libvirt/libvirt-sock").await.is_ok() {
-        let live = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "domstate".into(), crate::apps::vm_name(&vm_name)], None, trace).await?;
-        if live.stdout.trim() == "running" { args.push("--live".into()); }
-    }
-    args.push("--config".into());
-    let out = priv_exec(&state, "virsh", &args, None, trace).await?;
-    let _ = tokio::fs::remove_file(&xml_path).await;
-    if !out.ok { return Err(bad_cmd_error(trace, "为虚拟机附加 GPU", &out)); }
-    let id = new_id(); let now = iso_now();
-    sqlx::query("INSERT INTO gpu_assignments (id, pci_address, assigned_type, assigned_id, created_at, updated_at) VALUES (?, ?, 'vm', ?, ?, ?)").bind(&id).bind(&pci).bind(&vm_id).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "gpu.assign", "gpu_assignment", Some(&id), json!({"pci_address": pci, "vm_id": vm_id})).await;
-    Ok(Json(json!({"assigned": true, "pci_address": pci, "vm_id": vm_id, "replug_required": true})))
+    // 兼容旧入口：统一走 A-56 加速器分配（独占检查、IOMMU 组检查、VFIO 绑定、旧驱动记录与回滚）。
+    require_cap(&ctx, &req.0, "vms.operate")?;
+    crate::gpu::assign_accelerator(State(state), Extension(req), headers, ctx, NasJson(crate::gpu::AssignAccelReq { pci_address: body.pci_address, target_type: "vm".into(), target_id: vm_id })).await
 }
 
 pub async fn release_gpu(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(vm_id): AxPath<String>) -> ApiResult<Json<Value>> {
-    let trace = &req.0; require_cap(&ctx, trace, "vms.operate")?;
-    let r = sqlx::query("SELECT id, pci_address FROM gpu_assignments WHERE assigned_type = 'vm' AND assigned_id = ?").bind(&vm_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "GPU 分配"))?;
-    let aid = row_str(&r, "id"); let pci = row_str(&r, "pci_address");
-    let vm = sqlx::query("SELECT name FROM vms WHERE id = ?").bind(&vm_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
-    if let Some(vm) = vm {
-        let Some((domain, bus, slot, func, _)) = normalize_pci(&pci) else { return Err(internal(trace)); };
-        let xml = format!("<hostdev mode='subsystem' type='pci' managed='yes'>\n  <source>\n    <address domain='0x{domain}' bus='0x{bus}' slot='0x{slot}' function='0x{func}'/>\n  </source>\n</hostdev>\n");
-        let xml_path = format!("/run/linas/gpu-release-{aid}.xml");
-        priv_write_file(&state, &xml_path, &xml, 0o600, trace).await?;
-        let _ = priv_exec(&state, "virsh", &["-c".into(), "qemu:///system".into(), "detach-device".into(), crate::apps::vm_name(&row_str(&vm, "name")), xml_path.clone(), "--config".into()], None, trace).await;
-        let _ = tokio::fs::remove_file(&xml_path).await;
-    }
-    sqlx::query("DELETE FROM gpu_assignments WHERE id = ?").bind(&aid).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "gpu.release", "gpu_assignment", Some(&aid), json!({"pci_address": pci, "vm_id": vm_id})).await;
-    Ok(Json(json!({"released": true, "pci_address": pci})))
+    require_cap(&ctx, &req.0, "vms.operate")?;
+    let r = sqlx::query("SELECT id FROM gpu_assignments WHERE assigned_type = 'vm' AND assigned_id = ? AND status = 'active'").bind(&vm_id).fetch_optional(&state.pool).await.map_err(|_| internal(&req.0))?.ok_or_else(|| nf(&req.0, "GPU 分配"))?;
+    crate::gpu::release_accelerator(State(state), Extension(req), headers, ctx, NasJson(crate::gpu::ReleaseAccelReq { assignment_id: row_str(&r, "id") })).await
 }
 
 // ---------------- VM console session token ----------------

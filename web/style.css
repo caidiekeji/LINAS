@@ -288,3 +288,28 @@ hr.rule{border:0;border-top:1px solid var(--line);margin:var(--space-4) 0}
 .tab > .ui-ico{margin-right:6px}
 .btn.sm > .ui-ico{width:14px;height:14px;flex-basis:14px}
 @media (prefers-reduced-motion:reduce){.ui-ico{transition:none}}
+
+/* F-26 压缩/解压任务与预览 */
+.ge-arch-summary{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0;font-size:12px;color:var(--text-muted,var(--muted))}
+.ge-arch-summary span{display:inline-flex;align-items:center;gap:4px}
+.ge-arch-summary svg{width:14px;height:14px}
+.ge-arch-summary .tag.danger{display:inline-flex;align-items:center;gap:4px}
+.ge-prog{min-width:150px;display:flex;flex-direction:column;gap:4px}
+.ge-prog-track{height:6px;border-radius:999px;background:var(--border-subtle,rgba(127,127,127,.2));overflow:hidden}
+.ge-prog-track i{display:block;height:100%;background:var(--accent,var(--primary,#3b82f6));border-radius:999px;transition:width .3s}
+.ge-prog span{font-size:11px;color:var(--text-muted,var(--muted));font-variant-numeric:tabular-nums}
+@media (max-width:720px){.ge-prog{min-width:110px}}
+
+/* A-56 GPU 与加速器 */
+.accel-summary{display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:12px;color:var(--text-muted,var(--muted))}
+.accel-grid{align-items:stretch}
+.accel-card{display:flex;flex-direction:column;gap:8px}
+.accel-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.accel-head h3{margin:2px 0 0;font-size:15px}
+.accel-badges{display:flex;flex-wrap:wrap;gap:6px}
+.accel-meta{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11.5px;color:var(--text-muted,var(--muted));font-variant-numeric:tabular-nums}
+.accel-state{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px}
+.accel-error{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--danger,#dc2626)}
+.accel-error svg{width:14px;height:14px;flex:0 0 auto}
+.accel-card .row-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:auto}
+@media (max-width:720px){.accel-card .btn{min-height:44px}}

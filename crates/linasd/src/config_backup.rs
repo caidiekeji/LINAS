@@ -1,17 +1,21 @@
 //! A-73/A-74/A-75: portable configuration backups, restore protection release, verification plans and health reports.
 use std::path::PathBuf;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use axum::{Extension, Json, extract::{Path as AxPath, Query, State}, http::{HeaderMap, StatusCode, header}, response::Response};
 use axum::body::Body;
 use axum::response::IntoResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::{Aead, Payload}};
+use aes_gcm::{Aes256Gcm, KeyInit as AesKeyInit, aead::{Aead as AesAead, Payload as AesPayload}};
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
-use crate::{AppState, error::{ApiError, ApiResult}, nas_common::{NasJson, audit_action, iso_now, new_id, require_cap, row_opt_str, row_str}, request_id::RequestId};
+use crate::{AppState, error::{ApiError, ApiResult}, nas_common::{NasJson, audit_action, iso_now, new_id, priv_exec, require_cap, row_opt_str, row_str}, request_id::RequestId};
 
 fn internal(t: &str) -> ApiError { ApiError::internal(t) }
 fn nf(t: &str, what: &str) -> ApiError { ApiError::new(t, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
@@ -43,19 +47,28 @@ fn encrypt_envelope(plain: &[u8], pass: &str) -> Result<Value, String> {
     let mut salt = [0u8; 16]; let mut nonce = [0u8; 12]; rand::thread_rng().fill_bytes(&mut salt); rand::thread_rng().fill_bytes(&mut nonce);
     let mut key = [0u8; 32];
     argon2::Argon2::default().hash_password_into(pass.as_bytes(), &salt, &mut key).map_err(|e| e.to_string())?;
-    let cipher = ChaCha20Poly1305::new((&key).into());
-    let ct = cipher.encrypt((&nonce).into(), Payload { msg: plain, aad: b"linas-config-v1" }).map_err(|_| "加密失败".to_string())?;
-    Ok(json!({"format":"linas-config-envelope","version":1,"encrypted":true,"kdf":{"alg":"argon2id","salt":STANDARD.encode(salt)},"nonce":STANDARD.encode(nonce),"ciphertext":STANDARD.encode(ct)}))
+    let cipher = <Aes256Gcm as AesKeyInit>::new((&key).into());
+    let ct = AesAead::encrypt(&cipher, (&nonce).into(), AesPayload { msg: plain, aad: b"linas-config-v2" }).map_err(|_| "加密失败".to_string())?;
+    Ok(json!({"format":"linas-config-envelope","version":2,"cipher":"aes-256-gcm","encrypted":true,"kdf":{"alg":"argon2id","salt":STANDARD.encode(salt)},"nonce":STANDARD.encode(nonce),"ciphertext":STANDARD.encode(ct)}))
 }
 fn decrypt_envelope(v: &Value, pass: &str) -> Result<Vec<u8>, String> {
     let salt = STANDARD.decode(v["kdf"]["salt"].as_str().ok_or("缺少盐值")?).map_err(|e| e.to_string())?;
     let nonce = STANDARD.decode(v["nonce"].as_str().ok_or("缺少 nonce")?).map_err(|e| e.to_string())?;
     let ct = STANDARD.decode(v["ciphertext"].as_str().ok_or("缺少密文")?).map_err(|e| e.to_string())?;
-    if nonce.len() != 12 { return Err("nonce 长度无效".into()); }
+    if salt.len() < 8 || nonce.len() != 12 { return Err("加密参数长度无效".into()); }
     let mut key = [0u8; 32];
     argon2::Argon2::default().hash_password_into(pass.as_bytes(), &salt, &mut key).map_err(|e| e.to_string())?;
-    let cipher = ChaCha20Poly1305::new((&key).into());
-    cipher.decrypt(nonce.as_slice().into(), Payload { msg: &ct, aad: b"linas-config-v1" }).map_err(|_| "口令错误或备份文件已被篡改".to_string())
+    let version = v["version"].as_u64().unwrap_or(2);
+    let legacy = version == 1 || v["cipher"].as_str() == Some("chacha20-poly1305");
+    if legacy {
+        // 兼容旧版导出的配置包（debian 升级前备份）
+        let cipher = ChaCha20Poly1305::new((&key).into());
+        cipher.decrypt(nonce.as_slice().into(), Payload { msg: &ct, aad: b"linas-config-v1" }).map_err(|_| "口令错误或备份文件已被篡改".to_string())
+    } else {
+        let cipher = <Aes256Gcm as AesKeyInit>::new((&key).into());
+        let n: [u8; 12] = nonce.as_slice().try_into().map_err(|_| "nonce 长度无效")?;
+        AesAead::decrypt(&cipher, (&n).into(), AesPayload { msg: &ct, aad: b"linas-config-v2" }).map_err(|_| "口令错误或备份文件已被篡改".to_string())
+    }
 }
 
 async fn table_columns(state: &AppState, table: &str) -> Vec<String> {
@@ -198,19 +211,80 @@ fn validate_doc(doc: &Value) -> Result<(), String> {
     for (name, _) in tables { if !TABLES.contains(&name.as_str()) { return Err(format!("备份包含不允许导入的表：{name}")); } }
     Ok(())
 }
+/// 预检阶段只在内存中保留解密后的配置文档（10 分钟过期），不把明文写入磁盘。
+#[derive(Clone)]
+struct PendingImport { expires: Instant, doc: Value, filename: String, sha256: String, include_sensitive: bool }
+fn pending_imports() -> &'static Mutex<HashMap<String, PendingImport>> {
+    static M: OnceLock<Mutex<HashMap<String, PendingImport>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn pending_get(id: &str) -> Option<PendingImport> {
+    // 读取不消费：仅在应用成功后移除，失败回滚后仍可在预检有效期内重新应用。
+    let mut m = pending_imports().lock().unwrap();
+    let now = Instant::now();
+    m.retain(|_, v| v.expires > now);
+    m.get(id).cloned()
+}
+fn pending_remove(id: &str) { pending_imports().lock().unwrap().remove(id); }
+fn pending_peek(id: &str) -> bool {
+    let mut m = pending_imports().lock().unwrap();
+    let now = Instant::now(); m.retain(|_, v| v.expires > now); m.contains_key(id)
+}
+async fn write_pre_restore_snapshot(state: &AppState, id: &str, doc: &Value) -> Result<PathBuf, String> {
+    let plain = serde_json::to_vec(doc).map_err(|e| e.to_string())?;
+    let sealed = state.master_key.seal(&plain)?;
+    let d = dir(state).join("imports"); tokio::fs::create_dir_all(&d).await.map_err(|e| e.to_string())?;
+    let path = d.join(format!("{id}-pre-restore.enc"));
+    tokio::fs::write(&path, sealed.as_bytes()).await.map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
+    Ok(path)
+}
+async fn read_pre_restore_snapshot(state: &AppState, path: &str) -> Result<Value, String> {
+    let sealed = tokio::fs::read_to_string(path).await.map_err(|e| format!("读取回滚快照失败：{e}"))?;
+    let plain = state.master_key.open(&sealed)?;
+    serde_json::from_slice(&plain).map_err(|e| format!("回滚快照格式无效：{e}"))
+}
+async fn rollback_tx(state: &AppState, doc: &Value) -> Result<(), String> {
+    let mut tx = state.pool.begin().await.map_err(|e| e.to_string())?;
+    insert_doc_tx(&mut tx, doc).await?;
+    tx.commit().await.map_err(|e| e.to_string())
+}
+async fn system_audit(state: &AppState, action: &str, resource_type: &str, resource_id: &str, metadata: Value, outcome: &str, reason: Option<&str>) {
+    let _guard = state.audit_lock.lock().await;
+    if let Ok(mut tx) = state.pool.begin().await {
+        let _ = crate::audit::append_tx(&mut tx, crate::audit::AuditEntry { actor_type: "system", actor_id: None, source_ip: None, user_agent: None, action, resource_type, resource_id: Some(resource_id), outcome, reason, metadata }).await;
+        let _ = tx.commit().await;
+    }
+}
+
+/// 导入配置属于高影响系统级操作：已启用 MFA 的 Owner 必须在最近 5 分钟内完成 MFA 重验（/auth/reverify 或登录时验证）。
+fn require_recent_mfa(ctx: &crate::auth::AuthContext, t: &str) -> ApiResult<()> {
+    if ctx.user.mfa_methods.is_empty() { return Ok(()); }
+    let at = ctx.session.mfa_verified_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+    let fresh = at.map(|v| chrono::Utc::now().signed_duration_since(v) <= chrono::Duration::minutes(5)).unwrap_or(false);
+    if !fresh { return Err(ApiError::new(t, StatusCode::FORBIDDEN, "LINAS-MFA-REQUIRED", "需要重新验证 MFA", "从文件导入系统配置前请先完成 MFA 重验（调用 /api/v1/auth/reverify 输入动态验证码）")); }
+    Ok(())
+}
+
 pub async fn import_preflight(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ImportPreflightReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let t=&req.0; require_cap(&ctx,t,"backup.manage")?; check_owner(&ctx,t)?;
+    require_recent_mfa(&ctx,t)?;
     if body.filename.trim().is_empty() { return Err(ApiError::field(t,"filename","文件名不能为空")); }
     let (doc, decrypted) = decode_backup(&body.content_base64, body.passphrase.as_deref()).map_err(|e| ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-CONFIG-INVALID", "无法导入配置备份", e))?;
     validate_doc(&doc).map_err(|e| ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-CONFIG-INVALID", "不支持的配置备份", e))?;
     let tables = doc["tables"].as_object().cloned().unwrap_or_default();
     let mut summary = Vec::new(); for (name, data) in &tables { summary.push(json!({"table":name,"rows":data["rows"].as_array().map(|a| a.len()).unwrap_or(0),"columns":data["columns"]})); }
-    let id=new_id(); let now=iso_now(); let d=dir(&state).join("imports"); tokio::fs::create_dir_all(&d).await.map_err(|_| internal(t))?;
-    let path=d.join(format!("{id}.json")); tokio::fs::write(&path, serde_json::to_vec(&doc).map_err(|_| internal(t))?).await.map_err(|_| internal(t))?;
-    let preflight=json!({"filename":body.filename,"source_system_version":doc["system_version"],"created_at":doc["created_at"],"include_sensitive":doc["include_sensitive"],"encrypted_input":decrypted,"decrypted":decrypted,"omitted_columns":doc["omitted_columns"],"tables":summary,"import_path":path.to_string_lossy(),"warnings":if doc["include_sensitive"].as_bool()==Some(true) { json!(["备份包含敏感项，导入后将替换账户凭据与密钥"]) } else { json!(["备份不含敏感项，现有敏感字段将保持不变"]) }});
+    let id=new_id(); let now=iso_now();
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let content_sha = sha_hex(&STANDARD.decode(&body.content_base64).unwrap_or_default());
+    let preflight=json!({"filename":body.filename,"source_system_version":doc["system_version"],"created_at":doc["created_at"],"include_sensitive":doc["include_sensitive"],"encrypted_input":decrypted,"decrypted":decrypted,"omitted_columns":doc["omitted_columns"],"tables":summary,"expires_at":expires_at,"precheck_token":id,"warnings":if doc["include_sensitive"].as_bool()==Some(true) { json!(["备份包含敏感项，导入后将替换账户凭据与密钥"]) } else { json!(["备份不含敏感项，现有敏感字段将保持不变"]) }});
     sqlx::query("INSERT INTO config_restore_jobs (id, backup_id, state, preflight_json, created_by, created_at) VALUES (?, ?, 'preflight', ?, ?, ?)").bind(&id).bind(&body.filename).bind(preflight.to_string()).bind(&ctx.user.id).bind(&now).execute(&state.pool).await.map_err(|_| internal(t))?;
+    pending_imports().lock().unwrap().insert(id.clone(), PendingImport { expires: Instant::now() + Duration::from_secs(600), doc, filename: body.filename.clone(), sha256: content_sha, include_sensitive: preflight["include_sensitive"].as_bool().unwrap_or(false) });
+    // 清理历史遗留的明文导入文件（旧版本行为）。
+    let d=dir(&state).join("imports"); if d.is_dir() { if let Ok(rd)=std::fs::read_dir(&d) { for e in rd.flatten() { let n=e.file_name().to_string_lossy().to_string(); if n.ends_with(".json") && e.path().file_name().map(|f| f.to_string_lossy().starts_with(&id)).unwrap_or(false) { let _=std::fs::remove_file(e.path()); } } } }
     audit_action(&state,&headers,&ctx,"backup.config.import.preflight","config_restore_job",Some(&id),json!({"filename":body.filename,"tables":summary.len()})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id":id,"state":"preflight","preflight":preflight}))))
+    Ok((StatusCode::CREATED, Json(json!({"id":id,"state":"preflight","precheck_token":id,"expires_at":expires_at,"preflight":preflight}))))
 }
 
 async fn has_blockers(state: &AppState) -> Vec<String> {
@@ -240,8 +314,9 @@ pub async fn release_restore_protection(State(state): State<AppState>, Extension
     let t=&req.0; require_cap(&ctx,t,"backup.manage")?; check_owner(&ctx,t)?;
     verify_current_password(&ctx,&body.current_password,t)?;
     if body.confirm != "RELEASE PROTECTION" { return Err(ApiError::field(t,"confirm","请输入 RELEASE PROTECTION 确认")); }
-    let r=sqlx::query("SELECT state FROM config_restore_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(t))?.ok_or_else(|| nf(t,"恢复任务"))?;
+    let r=sqlx::query("SELECT state, preflight_json FROM config_restore_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(t))?.ok_or_else(|| nf(t,"恢复任务"))?;
     if row_str(&r,"state")!="preflight" { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-CONFIG-STATE", "恢复任务状态不允许释放保护", format!("当前状态：{}", row_str(&r,"state")))); }
+    if !pending_peek(&id) { let _=sqlx::query("UPDATE config_restore_jobs SET state = 'expired' WHERE id = ? AND state = 'preflight'").bind(&id).execute(&state.pool).await; return Err(ApiError::new(t, StatusCode::GONE, "LINAS-CONFIG-EXPIRED", "预检已过期", "预检结果仅在 10 分钟内有效，请重新上传并预检")); }
     let blockers=has_blockers(&state).await; if !blockers.is_empty() { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-CONFIG-BLOCKED", "存在运行中任务，暂不能释放保护", blockers.join("；"))); }
     sqlx::query("UPDATE config_restore_jobs SET state = 'protection_pending', protection_released = 1 WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(t))?;
     audit_action(&state,&headers,&ctx,"backup.config.protection.release","config_restore_job",Some(&id),json!({"blockers":blockers})).await;
@@ -250,7 +325,7 @@ pub async fn release_restore_protection(State(state): State<AppState>, Extension
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApplyReq { pub confirm: String, #[serde(default)] pub current_password: Option<String> }
+pub struct ApplyReq { pub confirm: String, pub current_password: String }
 fn bind_doc_value<'q>(q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>, v: &'q Value) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
     match v { Value::Null => q.bind(None::<String>), Value::String(s) => q.bind(s.as_str()), Value::Number(n) => q.bind(n.to_string()), Value::Bool(b) => q.bind(if *b { "1" } else { "0" }), _ => q.bind(None::<String>) }
 }
@@ -340,47 +415,170 @@ pub async fn restore_update_snapshot(state: &AppState, snapshot_id: &str) -> Res
 
 pub async fn apply_restore(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<ApplyReq>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"backup.manage")?; check_owner(&ctx,t)?;
+    verify_current_password(&ctx,&body.current_password,t)?;
     if body.confirm != "RESTORE CONFIG" { return Err(ApiError::field(t,"confirm","请输入 RESTORE CONFIG 确认")); }
     let r=sqlx::query("SELECT state, protection_released, preflight_json FROM config_restore_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(t))?.ok_or_else(|| nf(t,"恢复任务"))?;
     if row_str(&r,"state")!="protection_pending" || r.try_get::<i64,_>("protection_released").unwrap_or(0)==0 { return Err(ApiError::new(t, StatusCode::CONFLICT,"LINAS-CONFIG-PROTECTION","尚未释放恢复前保护","请先完成保护释放")); }
-    let preflight:Value=serde_json::from_str(&row_str(&r,"preflight_json")).unwrap_or(json!({}));
-    let path=preflight["import_path"].as_str().ok_or_else(|| internal(t))?;
-    let doc:Value=serde_json::from_slice(&tokio::fs::read(path).await.map_err(|_| nf(t,"导入文件"))?).map_err(|_| internal(t))?;
+    let Some(pending) = pending_get(&id) else {
+        sqlx::query("UPDATE config_restore_jobs SET state = 'expired' WHERE id = ? AND state = 'protection_pending'").bind(&id).execute(&state.pool).await.ok();
+        return Err(ApiError::new(t, StatusCode::GONE, "LINAS-CONFIG-EXPIRED", "预检已过期", "预检结果仅在 10 分钟内有效，请重新上传并预检（未写入任何配置）"));
+    };
+    let doc = pending.doc;
     validate_doc(&doc).map_err(|e| ApiError::new(t,StatusCode::UNPROCESSABLE_ENTITY,"LINAS-CONFIG-INVALID","配置备份无效",e))?;
-    // Pre-restore snapshot for automatic rollback on failure.
+    let blockers = has_blockers(&state).await;
+    if !blockers.is_empty() { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-CONFIG-BLOCKED", "存在运行中任务，暂不能应用恢复", blockers.join("；"))); }
+    // 导入前快照：加密后落盘（0600），供应用失败或 10 分钟未确认自动回滚。
     let (snap_doc, _) = build_export(&state, true).await.map_err(|_| internal(t))?;
-    let snap_path=dir(&state).join("imports").join(format!("{id}-pre-restore.json")); tokio::fs::write(&snap_path, serde_json::to_vec(&snap_doc).map_err(|_| internal(t))?).await.map_err(|_| internal(t))?;
-    let prev_state=row_str(&r,"state");
+    let snap_path = write_pre_restore_snapshot(&state, &id, &snap_doc).await.map_err(|e| ApiError::new(t, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-CONFIG-SNAPSHOT", "创建恢复前快照失败", e))?;
     sqlx::query("UPDATE config_restore_jobs SET state = 'applying' WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(t))?;
     let mut tx=state.pool.begin().await.map_err(|_| internal(t))?;
     let applied=insert_doc_tx(&mut tx,&doc).await;
     let applied_err=applied.as_ref().err().cloned();
-    if applied.is_ok() { if let Err(e)=tx.commit().await { let _=snap_path.clone(); return Err(ApiError::new(t,StatusCode::INTERNAL_SERVER_ERROR,"LINAS-CONFIG-APPLY","配置应用失败",e.to_string())); } }
-    else {
+    if applied.is_ok() {
+        if let Err(e)=tx.commit().await {
+            let rb = rollback_tx(&state, &snap_doc).await;
+            let _ = tokio::fs::remove_file(&snap_path).await;
+            let reboot = priv_exec(&state, "systemctl", &["reboot".into(), "--no-block".into()], None, t).await;
+            let reboot_ok = matches!(&reboot, Ok(o) if o.ok);
+            sqlx::query("UPDATE config_restore_jobs SET state = ?, result_json = ? WHERE id = ?").bind(if rb.is_ok() { "rolled_back" } else { "rollback_failed" }).bind(json!({"rollback_attempted":true,"rollback_ok":rb.is_ok(),"auto_rollback":rb.is_ok(),"rolled_back_at":if rb.is_ok(){Some(iso_now())}else{None},"rollback_reboot_requested":reboot_ok,"error":e.to_string()}).to_string()).bind(&id).execute(&state.pool).await.ok();
+            return Err(ApiError::new(t,StatusCode::INTERNAL_SERVER_ERROR,"LINAS-CONFIG-APPLY","配置应用失败，已回滚并请求重启",e.to_string()));
+        }
+    } else {
         let _=tx.rollback().await;
-        let mut rtx=state.pool.begin().await.map_err(|_| internal(t))?;
-        let rollback=insert_doc_tx(&mut rtx,&snap_doc).await;
-        let _=rtx.commit().await;
-        sqlx::query("UPDATE config_restore_jobs SET state = ?, result_json = ? WHERE id = ?").bind(prev_state).bind(json!({"rollback_attempted":true,"rollback_ok":rollback.is_ok(),"error":applied_err.clone()}).to_string()).bind(&id).execute(&state.pool).await.ok();
-        return Err(ApiError::new(t,StatusCode::UNPROCESSABLE_ENTITY,"LINAS-CONFIG-APPLY","配置恢复失败，已回滚",applied_err.unwrap_or_default()));
+        let rollback=rollback_tx(&state,&snap_doc).await;
+        let _ = tokio::fs::remove_file(&snap_path).await;
+        let reboot = priv_exec(&state, "systemctl", &["reboot".into(), "--no-block".into()], None, t).await;
+        let reboot_ok = matches!(&reboot, Ok(o) if o.ok);
+        sqlx::query("UPDATE config_restore_jobs SET state = ?, result_json = ? WHERE id = ?").bind(if rollback.is_ok() { "rolled_back" } else { "rollback_failed" }).bind(json!({"rollback_attempted":true,"rollback_ok":rollback.is_ok(),"auto_rollback":rollback.is_ok(),"rolled_back_at":if rollback.is_ok(){Some(iso_now())}else{None},"rollback_reboot_requested":reboot_ok,"error":applied_err.clone()}).to_string()).bind(&id).execute(&state.pool).await.ok();
+        return Err(ApiError::new(t,StatusCode::UNPROCESSABLE_ENTITY,"LINAS-CONFIG-APPLY","配置恢复失败，已回滚并请求重启",applied_err.unwrap_or_default()));
     }
     let now=iso_now();
-    sqlx::query("UPDATE config_restore_jobs SET state = 'completed', applied_at = ?, result_json = ? WHERE id = ?").bind(&now).bind(json!({"tables":doc["tables"].as_object().map(|m| m.len()).unwrap_or(0),"pre_restore_snapshot":snap_path.to_string_lossy(),"requires_reboot":true}).to_string()).bind(&id).execute(&state.pool).await.map_err(|_| internal(t))?;
-    let _=tokio::fs::remove_file(path).await;
-    audit_action(&state,&headers,&ctx,"backup.config.restore.apply","config_restore_job",Some(&id),json!({"requires_reboot":true})).await;
-    let _ = state.event_tx.send(json!({"type":"config.restore.completed","job_id":id,"message":"系统配置已恢复，请重启系统以应用网络与凭据配置"}));
-    Ok(Json(json!({"id":id,"state":"completed","applied_at":now,"requires_reboot":true,"pre_restore_snapshot":snap_path.to_string_lossy()})))
+    let deadline = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let reboot = priv_exec(&state, "systemctl", &["reboot".into(), "--no-block".into()], None, t).await;
+    let (reboot_requested, reboot_error) = match reboot { Ok(o) if o.ok => (true, None), Ok(o) => (false, Some(format!("重启请求失败（退出码 {:?}）", o.status))), Err(e) => (false, Some(e.detail)) };
+    if !reboot_requested {
+        // PRD：应用期间任何失败立即回滚并重启；重启请求失败同样视为应用失败，不能让未重启的新配置停留在待确认状态。
+        let rollback = rollback_tx(&state, &snap_doc).await;
+        let rb2 = priv_exec(&state, "systemctl", &["reboot".into(), "--no-block".into()], None, t).await;
+        let rb2_ok = matches!(&rb2, Ok(o) if o.ok);
+        let mut failure_result = json!({"tables":doc["tables"].as_object().map(|m| m.len()).unwrap_or(0),"pre_restore_snapshot":snap_path.to_string_lossy(),"requires_reboot":true,"reboot_requested":false,"reboot_error":reboot_error,"rollback_attempted":true,"rollback_ok":rollback.is_ok(),"rollback_reboot_requested":rb2_ok,"error":reboot_error});
+        match rollback {
+            Ok(()) => { let _ = tokio::fs::remove_file(&snap_path).await; failure_result["auto_rollback"] = json!(true); failure_result["rolled_back_at"] = json!(iso_now());
+                sqlx::query("UPDATE config_restore_jobs SET state = 'rolled_back', result_json = ? WHERE id = ?").bind(failure_result.to_string()).bind(&id).execute(&state.pool).await.map_err(|_| internal(t))?;
+                system_audit(&state, "backup.config.restore.apply", "config_restore_job", &id, json!({"error":failure_result["error"],"auto_rollback":true}), "failed", Some("重启请求失败，已回滚")).await;
+                return Err(ApiError::new(t, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-CONFIG-REBOOT", "重启请求失败，已回滚到导入前配置", "新配置已撤销并请求重启；请检查主机重启能力后重试")); }
+            Err(e) => { failure_result["auto_rollback_error"] = json!(e);
+                sqlx::query("UPDATE config_restore_jobs SET state = 'rollback_failed', result_json = ? WHERE id = ?").bind(failure_result.to_string()).bind(&id).execute(&state.pool).await.map_err(|_| internal(t))?;
+                return Err(ApiError::new(t, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-CONFIG-ROLLBACK", "重启请求失败且回滚失败", e)); }
+        }
+    }
+    let result = json!({"tables":doc["tables"].as_object().map(|m| m.len()).unwrap_or(0),"pre_restore_snapshot":snap_path.to_string_lossy(),"requires_reboot":true,"reboot_requested":reboot_requested,"reboot_error":reboot_error,"confirm_deadline":deadline,"auto_rollback_minutes":10});
+    sqlx::query("UPDATE config_restore_jobs SET state = 'awaiting_confirmation', applied_at = ?, result_json = ?, preflight_json = ? WHERE id = ?")
+        .bind(&now).bind(result.to_string()).bind(json!({"filename":pending.filename,"sha256":pending.sha256,"include_sensitive":pending.include_sensitive,"tables":doc["tables"].as_object().map(|m| m.len()).unwrap_or(0),"source_system_version":doc["system_version"]}).to_string()).bind(&id)
+        .execute(&state.pool).await.map_err(|_| internal(t))?;
+    pending_remove(&id);
+    audit_action(&state,&headers,&ctx,"backup.config.restore.apply","config_restore_job",Some(&id),json!({"requires_reboot":true,"confirm_deadline":deadline,"reboot_requested":reboot_requested})).await;
+    let _ = state.event_tx.send(json!({"type":"config.restore.awaiting_confirmation","job_id":id,"confirm_deadline":deadline,"message":"系统配置已恢复，请在 10 分钟内确认保留；超时将自动回滚到导入前配置"}));
+    Ok(Json(json!({"id":id,"state":"awaiting_confirmation","applied_at":now,"confirm_deadline":deadline,"auto_rollback_minutes":10,"requires_reboot":true,"reboot_requested":reboot_requested,"reboot_error":reboot_error,"pre_restore_snapshot":snap_path.to_string_lossy()})))
 }
+
+async fn prev_preflight_state(_state: &AppState, _id: &str) -> &'static str { "protection_pending" }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmConfigReq { pub confirm: String, pub current_password: String }
+/// 保留新配置：停止 10 分钟自动回滚计时，删除加密回滚快照。
+pub async fn confirm_restore(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<ConfirmConfigReq>) -> ApiResult<Json<Value>> {
+    let t=&req.0; require_cap(&ctx,t,"backup.manage")?; check_owner(&ctx,t)?;
+    verify_current_password(&ctx,&body.current_password,t)?;
+    if body.confirm != "KEEP NEW CONFIG" && body.confirm != "保留新配置" { return Err(ApiError::field(t,"confirm","请输入 KEEP NEW CONFIG 确认保留新配置")); }
+    let r=sqlx::query("SELECT state, result_json FROM config_restore_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(t))?.ok_or_else(|| nf(t,"恢复任务"))?;
+    if row_str(&r,"state")!="awaiting_confirmation" { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-CONFIG-STATE", "恢复任务状态不允许确认", format!("当前状态：{}", row_str(&r,"state")))); }
+    let mut result: Value = serde_json::from_str(&row_str(&r,"result_json")).unwrap_or_else(|_| json!({}));
+    let snap = result["pre_restore_snapshot"].as_str().unwrap_or("").to_string();
+    if !snap.is_empty() { let _ = tokio::fs::remove_file(&snap).await; }
+    result["confirmed_at"] = json!(iso_now()); result["auto_rollback"] = json!(false); result["pre_restore_snapshot"] = json!(null);
+    sqlx::query("UPDATE config_restore_jobs SET state = 'completed', result_json = ? WHERE id = ?").bind(result.to_string()).bind(&id).execute(&state.pool).await.map_err(|_| internal(t))?;
+    audit_action(&state,&headers,&ctx,"backup.config.restore.confirm","config_restore_job",Some(&id),json!({"confirmed":true})).await;
+    let _ = state.event_tx.send(json!({"type":"config.restore.confirmed","job_id":id,"message":"已确认保留新配置，自动回滚已取消"}));
+    Ok(Json(json!({"id":id,"state":"completed","confirmed":true})))
+}
+
+/// 每 30 秒巡检：清理过期预检内存、处理 10 分钟未确认自动回滚、清理临时文件。
+pub async fn restore_guard_tick(state: &AppState) {
+    let now_i = Instant::now();
+    pending_imports().lock().unwrap().retain(|_, v| v.expires > now_i);
+    let now = chrono::Utc::now();
+    // 预检超时未应用：标记 expired。
+    let pre_rows = sqlx::query("SELECT id, preflight_json FROM config_restore_jobs WHERE state IN ('preflight','protection_pending')").fetch_all(&state.pool).await.unwrap_or_default();
+    for r in pre_rows {
+        let id = row_str(&r, "id");
+        let pf: Value = serde_json::from_str(&row_str(&r, "preflight_json")).unwrap_or_else(|_| json!({}));
+        let exp = pf["expires_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+        if let Some(d) = exp { if now > d { let _ = sqlx::query("UPDATE config_restore_jobs SET state = 'expired' WHERE id = ? AND state IN ('preflight','protection_pending')").bind(&id).execute(&state.pool).await; } } else if matches!(now_str_valid(&row_str(&r, "created_at")), true) {
+            // 兼容旧记录：以创建时间+10 分钟计算。
+            if created_expired(&row_str(&r, "created_at"), now) { let _ = sqlx::query("UPDATE config_restore_jobs SET state = 'expired' WHERE id = ? AND state IN ('preflight','protection_pending')").bind(&id).execute(&state.pool).await; }
+        }
+    }
+    // 10 分钟未确认：自动回滚到导入前配置并请求重启。
+    let awaiting = sqlx::query("SELECT id, result_json FROM config_restore_jobs WHERE state = 'awaiting_confirmation'").fetch_all(&state.pool).await.unwrap_or_default();
+    for r in awaiting {
+        let id = row_str(&r, "id");
+        let mut result: Value = serde_json::from_str(&row_str(&r, "result_json")).unwrap_or_else(|_| json!({}));
+        let deadline = result["confirm_deadline"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+        let expired = deadline.map(|d| now > d).unwrap_or_else(|| result["auto_rollback_minutes"].as_i64().unwrap_or(10) > 0 && created_expired(result.get("applied_at").and_then(|v| v.as_str()).unwrap_or(""), now));
+        if !expired { continue; }
+        let snap = result["pre_restore_snapshot"].as_str().unwrap_or("").to_string();
+        let rollback = async {
+            if snap.is_empty() { return Err("缺少导入前快照路径".to_string()); }
+            let snap_doc = read_pre_restore_snapshot(state, &snap).await?;
+            validate_doc(&snap_doc)?;
+            rollback_tx(state, &snap_doc).await
+        }.await;
+        match rollback {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(&snap).await;
+                result["auto_rollback"] = json!(true); result["rolled_back_at"] = json!(iso_now());
+                let reboot = priv_exec(state, "systemctl", &["reboot".into(), "--no-block".into()], None, "config-restore-rollback").await;
+                let requested = matches!(&reboot, Ok(o) if o.ok);
+                result["rollback_reboot_requested"] = json!(requested);
+                let _ = sqlx::query("UPDATE config_restore_jobs SET state = 'rolled_back', result_json = ? WHERE id = ? AND state = 'awaiting_confirmation'").bind(result.to_string()).bind(&id).execute(&state.pool).await;
+                system_audit(state, "backup.config.restore.auto_rollback", "config_restore_job", &id, json!({"reason":"10 分钟未确认保留新配置","reboot_requested":requested}), "success", Some("自动回滚")).await;
+                crate::ops_ext::notify_event_categorized(state, "critical", "system", Some(&format!("config-rollback:{id}")), Some("config_restore_job"), Some(&id), "系统配置恢复未确认，已自动回滚", "10 分钟内未确认保留新配置，已恢复导入前配置并请求重启").await;
+            }
+            Err(e) => {
+                result["auto_rollback_error"] = json!(e);
+                let _ = sqlx::query("UPDATE config_restore_jobs SET state = 'rollback_failed', result_json = ? WHERE id = ? AND state = 'awaiting_confirmation'").bind(result.to_string()).bind(&id).execute(&state.pool).await;
+                system_audit(state, "backup.config.restore.auto_rollback", "config_restore_job", &id, json!({"error":e}), "failed", Some("自动回滚失败")).await;
+                crate::ops_ext::notify_event_categorized(state, "critical", "system", Some(&format!("config-rollback-failed:{id}")), Some("config_restore_job"), Some(&id), "系统配置自动回滚失败", &e).await;
+            }
+        }
+    }
+    // 清理超过 10 分钟的遗留明文/临时导入文件。
+    let d = dir(state).join("imports");
+    if let Ok(rd) = std::fs::read_dir(&d) {
+        for e in rd.flatten() {
+            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|el| el > Duration::from_secs(600)).unwrap_or(false);
+            let name = e.file_name().to_string_lossy().to_string();
+            if old && (name.ends_with(".json") || name.ends_with(".tmp")) { let _ = std::fs::remove_file(e.path()); }
+        }
+    }
+}
+fn now_str_valid(_s: &str) -> bool { true }
+fn created_expired(s: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| now > d.with_timezone(&chrono::Utc) + chrono::Duration::minutes(10)).unwrap_or(false)
+}
+
 pub async fn list_restore_jobs(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"backup.manage")?;
     let rows=sqlx::query("SELECT id, backup_id, state, preflight_json, result_json, protection_released, created_by, created_at, applied_at FROM config_restore_jobs ORDER BY created_at DESC LIMIT 100").fetch_all(&state.pool).await.map_err(|_| internal(t))?;
-    Ok(Json(json!({"items":rows.iter().map(|r| json!({"id":row_str(r,"id"),"backup_id":row_str(r,"backup_id"),"state":row_str(r,"state"),"preflight":serde_json::from_str::<Value>(&row_str(r,"preflight_json")).unwrap_or(json!({})),"result":serde_json::from_str::<Value>(&row_str(r,"result_json")).unwrap_or(json!({})),"protection_released":r.try_get::<i64,_>("protection_released").unwrap_or(0)!=0,"created_by":row_str(r,"created_by"),"created_at":row_str(r,"created_at"),"applied_at":row_opt_str(r,"applied_at")})).collect::<Vec<_>>()})))
+    Ok(Json(json!({"items":rows.iter().map(|r| json!({"id":row_str(r,"id"),"backup_id":row_str(r,"backup_id"),"state":row_str(r,"state"),"preflight":serde_json::from_str::<Value>(&row_str(r,"preflight_json")).unwrap_or(json!({})),"result":serde_json::from_str::<Value>(&row_str(r,"result_json")).unwrap_or(json!({})),"protection_released":r.try_get::<i64,_>("protection_released").unwrap_or(0)!=0,"created_by":row_str(r,"created_by"),"created_at":row_str(r,"created_at"),"applied_at":row_opt_str(r,"applied_at"),"confirm_deadline":serde_json::from_str::<Value>(&row_str(r,"result_json")).ok().and_then(|v| v["confirm_deadline"].as_str().map(|s| s.to_string()))})).collect::<Vec<_>>()})))
 }
 pub async fn get_restore_job(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"backup.manage")?;
     let r=sqlx::query("SELECT id, backup_id, state, preflight_json, result_json, protection_released, created_by, created_at, applied_at FROM config_restore_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(t))?.ok_or_else(|| nf(t,"恢复任务"))?;
     let blockers=has_blockers(&state).await;
-    Ok(Json(json!({"id":row_str(&r,"id"),"backup_id":row_str(&r,"backup_id"),"state":row_str(&r,"state"),"preflight":serde_json::from_str::<Value>(&row_str(&r,"preflight_json")).unwrap_or(json!({})),"result":serde_json::from_str::<Value>(&row_str(&r,"result_json")).unwrap_or(json!({})),"protection_released":r.try_get::<i64,_>("protection_released").unwrap_or(0)!=0,"blockers":blockers,"created_at":row_str(&r,"created_at"),"applied_at":row_opt_str(&r,"applied_at")})))
+    Ok(Json(json!({"id":row_str(&r,"id"),"backup_id":row_str(&r,"backup_id"),"state":row_str(&r,"state"),"preflight":serde_json::from_str::<Value>(&row_str(&r,"preflight_json")).unwrap_or(json!({})),"result":serde_json::from_str::<Value>(&row_str(&r,"result_json")).unwrap_or(json!({})),"protection_released":r.try_get::<i64,_>("protection_released").unwrap_or(0)!=0,"blockers":blockers,"created_at":row_str(&r,"created_at"),"applied_at":row_opt_str(&r,"applied_at"),"confirm_deadline":serde_json::from_str::<Value>(&row_str(&r,"result_json")).ok().and_then(|v| v["confirm_deadline"].as_str().map(|s| s.to_string())),"expires_at":serde_json::from_str::<Value>(&row_str(&r,"preflight_json")).ok().and_then(|v| v["expires_at"].as_str().map(|s| s.to_string()))})))
 }
 
 #[derive(Debug, Deserialize)]

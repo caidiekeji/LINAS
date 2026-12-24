@@ -41,19 +41,19 @@
   }
 
   /* ---------- 沉浸式媒体查看器：照片灯箱 + 视频影院 ---------- */
-  const V = {ids:[], idx:0, opts:{}, timer:null, key:null, info:true, speed:1, lastSave:0, saving:false, hls:null, hlsBase:0, useHls:false, hlsReady:false, mediaInfo:null, duration:0, quality:'auto', audioTrack:null, playlist:null, remoteSyncAt:0};
+  const V = {ids:[], idx:0, opts:{}, timer:null, key:null, info:true, speed:1, lastSave:0, saving:false, hls:null, hlsBase:0, useHls:false, hlsReady:false, mediaInfo:null, duration:0, quality:'auto', audioTrack:null, playlist:null, remoteSyncAt:0, subtitles:null, subRef:'', subCues:[], subDelay:0, subSize:22, subBottom:8, subOutline:true, burnSub:null, bitrate:0, reconnect:0, subTick:null};
   const deviceId = () => { try{ let d=localStorage.getItem('linas-device-id'); if(!d){ d='dev-'+Math.random().toString(36).slice(2,10)+Date.now().toString(36); localStorage.setItem('linas-device-id',d); } return d; }catch(_){ return 'web'; } };
   window.viewerIsOpen = () => !!document.getElementById('linas-viewer');
   function destroyHls(){
     if(V.hls){ try{ V.hls.destroy(); }catch(_){} V.hls=null; }
-    V.useHls=false; V.hlsReady=false;
+    V.useHls=false; V.hlsReady=false; V.bitrate=0;
     const bar=document.getElementById('viewer-hls-bar'); if(bar) bar.classList.add('hidden');
   }
   function closeViewer(){
     if(V.timer){ clearInterval(V.timer); V.timer=null; }
     if(V.key){ document.removeEventListener('keydown',V.key); V.key=null; }
     saveViewerProgress(true);
-    destroyHls();
+    stopSubTick(); destroyHls();
     const el=document.getElementById('linas-viewer'); if(el) el.remove();
     V.ids=[]; V.opts={}; V.mediaInfo=null; V.duration=0;
     document.body.classList.remove('viewer-open');
@@ -164,15 +164,57 @@
     status.textContent=text||'';
     status.classList.toggle('hidden',!!hidden);
   }
+  function parseVttCues(text){
+    const cues=[]; const blocks=String(text||'').replace(/\r/g,'').split(/\n\n+/);
+    const ts = v => { const m=String(v).trim().match(/(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})/); if(!m) return NaN; return (Number(m[1]||0)*3600)+(Number(m[2])*60)+Number(m[3])+Number((m[4]+'00').slice(0,3))/1000; };
+    for(const b of blocks){
+      const lines=b.split('\n').filter(x=>x.trim()!==''); if(!lines.length) continue;
+      const idx=lines.findIndex(l=>l.includes('-->')); if(idx<0) continue;
+      const [a,bb]=lines[idx].split('-->'); const st=ts(a), en=ts(bb);
+      if(!isFinite(st)||!isFinite(en)) continue;
+      const raw=lines.slice(idx+1).join('\n').replace(/<[^>]+>/g,'');
+      cues.push({start:st,end:en,text:esc(raw).replace(/\n/g,'<br>')});
+    }
+    cues.sort((a,b)=>a.start-b.start); return cues;
+  }
+  function subOverlay(){ const wrap=document.querySelector('.viewer-video-wrap'); if(!wrap) return null; let el=wrap.querySelector('.viewer-subtitle'); if(!el){ el=document.createElement('div'); el.className='viewer-subtitle'; el.setAttribute('aria-live','off'); wrap.appendChild(el); } return el; }
+  function applySubtitleStyle(){ const el=subOverlay(); if(!el) return; el.style.fontSize=(V.subSize||22)+'px'; el.style.bottom=(V.subBottom||8)+'%'; el.style.textShadow=V.subOutline?'0 1px 3px #000,0 0 2px #000':'none'; }
+  function updateSubtitle(){
+    const el=subOverlay(); if(!el) return;
+    const v=document.getElementById('viewer-video'); if(!v || !V.subCues.length || V.burnSub){ el.innerHTML=''; return; }
+    const t=playbackPos(v)-Number(V.subDelay||0);
+    const cue=V.subCues.find(c=>t>=c.start && t<=c.end);
+    el.innerHTML=cue?cue.text:''; applySubtitleStyle();
+  }
+  function stopSubTick(){ if(V.subTick){ clearInterval(V.subTick); V.subTick=null; } }
+  function startSubTick(){ stopSubTick(); V.subTick=setInterval(updateSubtitle,120); updateSubtitle(); }
+  async function loadSubtitle(ref){
+    V.subRef=ref||''; V.subCues=[];
+    if(!ref){ updateSubtitle(); return; }
+    try{
+      const id=V.ids[V.idx];
+      const res=await fetch(`/api/v1/media/photos/${encodeURIComponent(id)}/subtitles/${encodeURIComponent(ref)}/vtt`,{credentials:'same-origin'});
+      if(!res.ok) throw new Error('字幕加载失败');
+      V.subCues=parseVttCues(await res.text());
+      updateSubtitle();
+    }catch(e){ toast(e.message||'字幕加载失败','err'); V.subRef=''; V.subCues=[]; }
+  }
   function updateHlsBar(){
     const bar=document.getElementById('viewer-hls-bar'); if(!bar) return;
     bar.classList.toggle('hidden',!V.useHls);
     if(!V.useHls) return;
     const info=V.mediaInfo||{};
+    updateSubtitle();
     const qs=document.getElementById('hls-quality');
     if(qs){
       const list=[...new Set([...(info.qualities||[]).map(String),'auto'])];
       qs.innerHTML=list.map(q=>`<option value="${esc(q)}" ${String(V.quality)===q?'selected':''}>${q==='auto'?'自动':'最高 '+q+'P'}</option>`).join('');
+    }
+    const sub=document.getElementById('hls-sub');
+    if(sub){
+      const list=V.subtitles||[];
+      const groups=[]; for(const x of list) groups.push(x);
+      sub.innerHTML=`<option value="">字幕：关闭</option>`+groups.map(x=>`<option value="${esc(x.id)}" ${V.burnSub===x.id||V.subRef===x.id?'selected':''}>${esc((x.label||x.language||'字幕')+(x.bitmap||x.burn?'（烧录）':''))}</option>`).join('');
     }
     const as=document.getElementById('hls-audio');
     const tracks=info.audio_tracks||[];
@@ -191,6 +233,30 @@
     }
     const play=document.getElementById('hls-play');
     if(play){ const v=document.getElementById('viewer-video'); play.innerHTML=ico(v&&!v.paused?'i-pause':'i-play'); }
+    const vol=document.getElementById('hls-mute'), v=document.getElementById('viewer-video');
+    if(vol && v){ vol.innerHTML=ico(v.muted||v.volume===0?'i-volume-x':(v.volume<0.5?'i-volume-1':'i-volume')); }
+    const vr=document.getElementById('hls-vol'); if(vr && v) vr.value=v.muted?0:v.volume;
+    const rate=document.getElementById('hls-bitrate');
+    if(rate){ rate.textContent=V.bitrate>0 ? (V.bitrate>=1000000?(V.bitrate/1000000).toFixed(1)+' Mbps':Math.round(V.bitrate/1000)+' kbps') : ''; rate.classList.toggle('net-weak',!!(V.bitrate>0 && V.bitrate<1500000)); }
+    const lower=document.getElementById('hls-lower');
+    if(lower){ const canLower=(info.qualities||[]).some(q=>Number(q)<Number(V.quality==='auto'?1080:V.quality)); lower.classList.toggle('hidden',!canLower); }
+    const next=document.getElementById('hls-next'); if(next) next.classList.toggle('hidden',!hasNextVideo());
+    const subSet=document.getElementById('hls-sub-settings'); if(subSet) subSet.classList.toggle('hidden',!(V.subRef||V.burnSub));
+  }
+  function hasNextVideo(){
+    for(let i=V.idx+1;i<V.ids.length;i++){ if((get(V.ids[i])||{}).media_type==='video') return true; }
+    return false;
+  }
+  async function loadSubtitlesFor(it){
+    V.subtitles=[]; V.subRef=''; V.subCues=[]; V.burnSub=null; V.subDelay=0;
+    try{
+      const r=await api(`/media/photos/${encodeURIComponent(it.id)}/subtitles`);
+      const items=[...(r.embedded||[]),...(r.sidecar||[]),...(r.uploaded||[])];
+      V.subtitles=items;
+      const def=items.find(x=>x.default && !x.bitmap && !x.burn) || null;
+      if(def) await loadSubtitle(def.id);
+    }catch(_){ V.subtitles=[]; }
+    startSubTick();
   }
   async function startHls(it, startPos, opts={}){
     const v=document.getElementById('viewer-video'); if(!v) return;
@@ -203,21 +269,34 @@
     if(V.quality && V.quality!=='auto') params.set('q',String(V.quality));
     if(V.audioTrack!==null && V.audioTrack!==undefined) params.set('audio',String(V.audioTrack));
     if(V.playlist!==null && V.playlist!==undefined) params.set('pl',String(V.playlist));
+    if(V.burnSub) params.set('sub',String(V.burnSub));
     const url=`/api/v1/media/photos/${encodeURIComponent(it.id)}/hls/playlist.m3u8?${params.toString()}`;
     setVideoStatus(V.hlsBase>1?`正在从 ${fmt(V.hlsBase)} 实时转码播放…`:'正在准备实时转码播放…');
     updateHlsBar();
     const onReady=()=>{
-      V.hlsReady=true; setVideoStatus('',true);
+      V.hlsReady=true; V.reconnect=0; setVideoStatus('',true);
       if(opts.autoplay!==false){ v.play().catch(()=>{}); }
-      updateHlsBar(); viewerProgressBar();
+      updateHlsBar(); viewerProgressBar(); updateSubtitle();
     };
     if(window.Hls && window.Hls.isSupported()){
       const hls=new window.Hls({maxBufferLength:30, backBufferLength:30, lowLatencyMode:false});
       V.hls=hls;
       hls.on(window.Hls.Events.MANIFEST_PARSED, onReady);
+      hls.on(window.Hls.Events.LEVEL_SWITCHED, ()=>{
+        const lv=hls.levels && hls.levels[hls.currentLevel]; V.bitrate=Number(lv?.bitrate)||0; updateHlsBar();
+      });
       hls.on(window.Hls.Events.ERROR, (_ev,data)=>{
         if(!data || !data.fatal) return;
-        if(data.type===window.Hls.ErrorTypes.NETWORK_ERROR){ try{ hls.startLoad(); }catch(_){} return; }
+        if(data.type===window.Hls.ErrorTypes.NETWORK_ERROR){
+          const pos=playbackPos(v); V.reconnect=(V.reconnect||0)+1;
+          if(V.reconnect<=3){
+            const delay=Math.min(8000,1000*Math.pow(2,V.reconnect-1));
+            setVideoStatus(`网络中断，${Math.round(delay/1000)} 秒后重连（第 ${V.reconnect}/3 次）…`);
+            destroyHls(); setTimeout(()=>{ if(V.ids[V.idx]===it.id) startHls(it,pos,{autoplay:true}); },delay); return;
+          }
+          setVideoStatus('网络中断，重连失败。已保留本地续播进度，请检查网络后重试或下载原文件');
+          return;
+        }
         setVideoStatus('实时转码播放失败：'+(data.details||'未知错误'));
         destroyHls();
       });
@@ -244,6 +323,66 @@
   window.viewerSetQuality = q => { V.quality=q||'auto'; const it=get(V.ids[V.idx]); const v=document.getElementById('viewer-video'); if(V.useHls && v) startHls(it,playbackPos(v),{autoplay:!v.paused}); };
   window.viewerSetAudio = idx => { V.audioTrack=idx===''?null:Number(idx); const it=get(V.ids[V.idx]); const v=document.getElementById('viewer-video'); if(V.useHls && v) startHls(it,playbackPos(v),{autoplay:!v.paused}); };
   window.viewerSetPlaylist = id => { V.playlist=id; const it=get(V.ids[V.idx]); if(V.useHls) startHls(it,0,{autoplay:true}); };
+  window.viewerSeekRelative = delta => { const v=document.getElementById('viewer-video'); if(!v) return; seekTo(playbackPos(v)+Number(delta||0)); };
+  window.viewerToggleMute = () => { const v=document.getElementById('viewer-video'); if(!v) return; v.muted=!v.muted; updateHlsBar(); };
+  window.viewerVolume = val => { const v=document.getElementById('viewer-video'); if(!v) return; v.volume=clamp(Number(val)||0,0,1); if(v.volume>0) v.muted=false; updateHlsBar(); };
+  window.viewerLowerQuality = () => {
+    const info=V.mediaInfo||{}; const list=(info.qualities||[]).map(Number).sort((a,b)=>b-a);
+    const cur=Number(V.quality==='auto'?list[0]:V.quality); const next=list.find(q=>q<cur);
+    if(next){ V.quality=String(next); const v=document.getElementById('viewer-video'); const it=get(V.ids[V.idx]); if(V.useHls && v) startHls(it,playbackPos(v),{autoplay:!v.paused}); toast('已切换到 '+next+'P','info'); }
+  };
+  window.viewerNextVideo = () => {
+    for(let i=V.idx+1;i<V.ids.length;i++){ if((get(V.ids[i])||{}).media_type==='video'){ V.idx=i; renderViewer(); return; } }
+  };
+  window.viewerSetSubtitle = val => {
+    const it=get(V.ids[V.idx]); const v=document.getElementById('viewer-video'); if(!it || !v) return;
+    const item=(V.subtitles||[]).find(x=>x.id===val);
+    const pos=playbackPos(v), wasBurn=!!V.burnSub, playing=!v.paused;
+    if(!item){ V.burnSub=null; V.subRef=''; V.subCues=[]; updateSubtitle(); if(V.useHls && wasBurn) startHls(it,pos,{autoplay:playing}); updateHlsBar(); return; }
+    if(item.bitmap){ V.burnSub=val; V.subRef=''; V.subCues=[]; updateSubtitle(); if(V.useHls) startHls(it,pos,{autoplay:playing}); updateHlsBar(); return; }
+    V.burnSub=null; loadSubtitle(val).then(()=>{ if(V.useHls && wasBurn) startHls(it,pos,{autoplay:playing}); updateHlsBar(); });
+  };
+  window.viewerSubSetting = (key,val) => {
+    if(key==='delay') V.subDelay=clamp(Number(val)||0,-10,10);
+    else if(key==='size') V.subSize=clamp(Number(val)||22,14,48);
+    else if(key==='bottom') V.subBottom=clamp(Number(val)||8,0,40);
+    else if(key==='outline') V.subOutline=!!val;
+    applySubtitleStyle(); updateSubtitle();
+    const d=document.getElementById('sub-delay-val'); if(d && key==='delay') d.textContent=(V.subDelay>0?'+':'')+Number(V.subDelay).toFixed(1)+' 秒';
+  };
+  window.viewerSubSettings = () => {
+    modal('字幕设置与本地字幕',`<div class="sub-settings-grid">
+      <label>字号 <input type="range" min="14" max="48" value="${V.subSize}" oninput="viewerSubSetting('size',this.value)"></label>
+      <label>底部偏移 <input type="range" min="0" max="40" value="${V.subBottom}" oninput="viewerSubSetting('bottom',this.value)"></label>
+      <label>延迟 <input type="range" min="-10" max="10" step="0.1" value="${V.subDelay}" oninput="viewerSubSetting('delay',this.value)"> <span id="sub-delay-val">${V.subDelay>0?'+':''}${Number(V.subDelay).toFixed(1)} 秒</span></label>
+      <label class="st-check-line"><input type="checkbox" ${V.subOutline?'checked':''} onchange="viewerSubSetting('outline',this.checked)"> 字幕描边</label>
+    </div><h3 style="margin-top:16px">上传本地字幕</h3><p class="sub">支持 SRT、ASS、SSA、VTT，大小不超过 5 MiB；上传后仅你可见。</p>
+    <div class="form-row"><div><label>字幕文件</label><input type="file" id="sub-upload-file" accept=".srt,.ass,.ssa,.vtt"></div><div><label>语言</label><input id="sub-upload-lang" value="zh"></div><div><label>名称</label><input id="sub-upload-label" placeholder="例如 中文字幕"></div></div>
+    <div class="form-actions"><button class="btn primary" onclick="viewerUploadSubtitle()">${ico('i-upload')} 上传并应用</button><button class="btn" onclick="closeModal()">关闭</button></div>`);
+  };
+  window.viewerUploadSubtitle = async () => {
+    try{
+      const f=document.getElementById('sub-upload-file')?.files?.[0]; if(!f) return toast('请选择字幕文件','err');
+      if(f.size>5*1024*1024) return toast('字幕文件超过 5 MiB','err');
+      const ext=(f.name.split('.').pop()||'').toLowerCase(); if(!['srt','ass','ssa','vtt'].includes(ext)) return toast('字幕格式不支持','err');
+      const content=await f.text();
+      const it=get(V.ids[V.idx]);
+      const r=await api(`/media/photos/${encodeURIComponent(it.id)}/subtitles`,{method:'POST',body:{language:document.getElementById('sub-upload-lang').value.trim()||'zh',label:document.getElementById('sub-upload-label').value.trim()||f.name,format:ext,content}});
+      await loadSubtitlesFor(it); await loadSubtitle(r.id); closeModal(); updateHlsBar(); toast('字幕已上传并应用','ok');
+    }catch(e){ showErr(e); }
+  };
+  function bindVideoGestures(){
+    const wrap=document.querySelector('.viewer-video-wrap'); const v=document.getElementById('viewer-video'); if(!wrap||!v) return;
+    let touch=null;
+    wrap.addEventListener('touchstart', e=>{ if(e.touches.length!==1) return; const t=e.touches[0]; touch={x:t.clientX,y:t.clientY,at:Date.now(),vol:v.volume}; }, {passive:true});
+    wrap.addEventListener('touchend', e=>{
+      if(!touch) return; const t=e.changedTouches[0]; const dx=t.clientX-touch.x, dy=t.clientY-touch.y, dt=Date.now()-touch.at;
+      if(Math.abs(dx)>45 && Math.abs(dx)>Math.abs(dy)*1.3){ viewerSeekRelative(dx>0?10:-10); toast(dx>0?'快进 10 秒':'后退 10 秒','info'); }
+      else if(Math.abs(dy)>50 && Math.abs(dy)>Math.abs(dx)*1.3){ const nv=clamp(touch.vol+(dy<0?0.12:-0.12),0,1); viewerVolume(nv); toast('音量 '+Math.round(nv*100)+'%','info'); }
+      else if(dt<260 && Math.abs(dx)<12 && Math.abs(dy)<12 && !(e.target.closest && e.target.closest('input,select,button,a'))){ v.paused?v.play().catch(()=>{}):v.pause(); }
+      touch=null;
+    }, {passive:true});
+  }
   window.viewerFullscreen = () => { const el=document.querySelector('.viewer-video-wrap'); if(!el) return; if(document.fullscreenElement) document.exitFullscreen?.(); else el.requestFullscreen?.().catch(()=>{}); };
   async function prepareViewerVideo(it){
     const id=it.id; const status=document.getElementById('viewer-video-status'); const v=document.getElementById('viewer-video');
@@ -254,6 +393,8 @@
     try{ const [ti,pg]=await Promise.all([api(`/media/photos/${encodeURIComponent(id)}/transcode-info`),api('/media/progress').catch(()=>({items:[]}))]); info=ti; setProg(pg.items||[]); }catch(_){}
     if(V.ids[V.idx]!==id || !document.getElementById('viewer-video')) return;
     V.mediaInfo=info || {};
+    await loadSubtitlesFor(it);
+    if(V.ids[V.idx]!==id || !document.getElementById('viewer-video')) return;
     const prog=progOf(id);
     V.duration=Number(info?.duration_seconds)||Number(it.duration_seconds)||Number(prog?.duration_seconds)||0;
     const tracks=info?.audio_tracks||[];
@@ -292,6 +433,7 @@
       v.addEventListener('play',()=>updateHlsBar());
       v.addEventListener('pause',()=>updateHlsBar());
       await startHls(it, saved, {autoplay:true});
+      bindVideoGestures();
     } else {
       if(status){ status.classList.remove('hidden'); status.innerHTML=`<div class="vstatus-box"><b>浏览器无法直接播放 ${esc(it.mime||'该格式')}</b><span>当前未安装或无法调用 ffmpeg 转码。原文件完好，可下载后使用本地播放器观看。</span><a class="btn primary" href="${streamOf(id)}" download>${ico('i-download')} 下载原文件</a></div>`; }
     }
@@ -334,7 +476,7 @@
     if(stage){
       const nav = V.ids.length>1 ? `<button class="viewer-nav prev" aria-label="上一项" onclick="viewerGo(-1)">${ico('i-chevron-left')}</button><button class="viewer-nav next" aria-label="下一项" onclick="viewerGo(1)">${ico('i-chevron-right')}</button>` : '';
       if(isVid){
-        stage.innerHTML=`<div class="viewer-video-wrap"><div class="viewer-video-status" id="viewer-video-status">正在准备播放…</div><video id="viewer-video" class="viewer-video" controls playsinline preload="metadata"></video><div class="viewer-hls-bar hidden" id="viewer-hls-bar"><button class="vbtn icon" id="hls-play" aria-label="播放/暂停" onclick="viewerTogglePlay()">${ico('i-play')}</button><input type="range" id="hls-seek" min="0" max="1000" value="0" aria-label="播放进度" oninput="viewerSeekPreview(this.value)" onchange="viewerSeekCommit(this.value)"><span class="viewer-time" id="viewer-hls-time"></span><select id="hls-quality" aria-label="转码清晰度" onchange="viewerSetQuality(this.value)"></select><select id="hls-audio" aria-label="音轨" onchange="viewerSetAudio(this.value)"></select><select id="hls-playlist" class="hidden" aria-label="蓝光播放列表" onchange="viewerSetPlaylist(this.value)"></select><button class="vbtn icon" aria-label="全屏" onclick="viewerFullscreen()">${ico('i-maximize')}</button></div></div>${nav}`;
+        stage.innerHTML=`<div class="viewer-video-wrap"><div class="viewer-video-status" id="viewer-video-status">正在准备播放…</div><video id="viewer-video" class="viewer-video" controls playsinline preload="metadata"></video><div class="viewer-hls-bar hidden" id="viewer-hls-bar"><input type="range" id="hls-seek" min="0" max="1000" value="0" aria-label="播放进度" oninput="viewerSeekPreview(this.value)" onchange="viewerSeekCommit(this.value)"><span class="viewer-time" id="viewer-hls-time"></span><span class="viewer-bitrate" id="hls-bitrate"></span><div class="hls-btns"><button class="vbtn icon" id="hls-back10" aria-label="后退 10 秒" onclick="viewerSeekRelative(-10)">${ico('i-skip-back')}<span class="vbtn-tag">10</span></button><button class="vbtn icon" id="hls-play" aria-label="播放/暂停" onclick="viewerTogglePlay()">${ico('i-play')}</button><button class="vbtn icon" id="hls-fwd10" aria-label="前进 10 秒" onclick="viewerSeekRelative(10)">${ico('i-skip-forward')}<span class="vbtn-tag">10</span></button><button class="vbtn icon" id="hls-mute" aria-label="静音" onclick="viewerToggleMute()">${ico('i-volume')}</button><input type="range" id="hls-vol" class="hls-vol" min="0" max="1" step="0.05" value="1" aria-label="音量" oninput="viewerVolume(this.value)"><select id="hls-sub" aria-label="字幕" onchange="viewerSetSubtitle(this.value)"><option value="">字幕：关闭</option></select><button class="vbtn icon" id="hls-sub-settings" aria-label="字幕设置与上传" onclick="viewerSubSettings()">${ico('i-message-square')}</button><select id="hls-quality" aria-label="清晰度" onchange="viewerSetQuality(this.value)"></select><button class="vbtn" id="hls-lower" onclick="viewerLowerQuality()">降码率</button><select id="hls-audio" aria-label="音轨" onchange="viewerSetAudio(this.value)"></select><select id="hls-playlist" class="hidden" aria-label="蓝光播放列表" onchange="viewerSetPlaylist(this.value)"></select><button class="vbtn icon hidden" id="hls-next" aria-label="下一集" onclick="viewerNextVideo()">${ico('i-skip-forward')}</button><button class="vbtn icon" aria-label="全屏" onclick="viewerFullscreen()">${ico('i-maximize')}</button></div></div></div>${nav}`;
         prepareViewerVideo(it);
       } else {
         stage.innerHTML=`<img class="viewer-img" id="viewer-img" src="${streamOf(it.id)}" alt="${esc(titleOf(it))}" onclick="this.classList.toggle('zoomed')">${nav}`;

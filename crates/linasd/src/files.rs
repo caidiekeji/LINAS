@@ -195,6 +195,7 @@ pub async fn mkdir(State(state): State<AppState>, Extension(req): Extension<Requ
     if !valid_name(&body.name, 255) { return Err(ApiError::field(trace, "name", "目录名不合法")); }
     let (_, root, readonly) = dataset_info(&state, &body.dataset_id, trace).await?;
     require_write_rights(&ctx, trace, readonly)?;
+    crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let parent = safe_join(&root, &body.path)?;
     let target_rel = if body.path.trim_matches('/').is_empty() { body.name.clone() } else { format!("{}/{}", body.path.trim_matches('/'), body.name) };
     let target = safe_join(&root, &target_rel)?;
@@ -216,6 +217,7 @@ pub async fn upload_file(
     let overwrite = matches!(q.get("overwrite").map(String::as_str), Some("1" | "true"));
     let (_, root, readonly) = dataset_info(&state, ds, trace).await?;
     require_write_rights(&ctx, trace, readonly)?;
+    crate::backup::ensure_dataset_writable(&state, ds, trace).await?;
     let target = safe_join(&root, &rel)?;
     let worm = worm_protected(&state, ds, &rel, trace).await?;
     if worm {
@@ -339,6 +341,7 @@ pub async fn delete_path(State(state): State<AppState>, Extension(req): Extensio
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 文件不可删除", "WORM 共享内的文件在保留策略外禁止删除或移入回收站"));
     }
     require_write_rights(&ctx, trace, readonly)?;
+    crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let target = safe_join(&root, &rel)?;
     let meta = std::fs::symlink_metadata(&target).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "路径不存在"))?;
     let trash = root.join(TRASH_DIR);
@@ -367,6 +370,7 @@ pub async fn move_path(State(state): State<AppState>, Extension(req): Extension<
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 文件不可移动", "WORM 共享内文件禁止移动/重命名，且不能向 WORM 目录移动内容"));
     }
     require_write_rights(&ctx, trace, readonly)?;
+    crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let source = safe_join(&root, &from_rel)?; let target = safe_join(&root, &to_rel)?;
     if !source.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "源路径不存在")); }
     if target.exists() && !body.overwrite { return Err(ApiError::conflict(trace, "目标已存在")); }
@@ -406,6 +410,7 @@ pub async fn copy_path(State(state): State<AppState>, Extension(req): Extension<
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 文件不可复制覆盖", "WORM 共享内文件禁止复制/修改，且不能向 WORM 目录复制内容；请使用一次性上传"));
     }
     require_write_rights(&ctx, trace, readonly)?;
+    crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let source = safe_join(&root, &from_rel)?; let target = safe_join(&root, &to_rel)?;
     if !source.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "源路径不存在")); }
     if target.exists() && !body.overwrite { return Err(ApiError::conflict(trace, "目标已存在")); }
@@ -454,6 +459,7 @@ pub async fn restore_trash(State(state): State<AppState>, Extension(req): Extens
     if body.trash_id.contains('/') || body.trash_id.contains("..") { return Err(bad_request(trace, "trash_id 非法")); }
     let (_, root, readonly) = dataset_info(&state, &body.dataset_id, trace).await?;
     require_write_rights(&ctx, trace, readonly)?;
+    crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let trash = root.join(TRASH_DIR);
     let meta_path = trash.join(format!("{}.json", body.trash_id));
     let meta: Value = serde_json::from_str(&std::fs::read_to_string(&meta_path).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "回收站条目不存在"))?).map_err(|_| internal(trace))?;
@@ -477,6 +483,7 @@ pub async fn purge_trash(State(state): State<AppState>, Extension(req): Extensio
     if body.trash_id.contains('/') || body.trash_id.contains("..") { return Err(bad_request(trace, "trash_id 非法")); }
     let (_, root, readonly) = dataset_info(&state, &body.dataset_id, trace).await?;
     require_write_rights(&ctx, trace, readonly)?;
+    crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let trash = root.join(TRASH_DIR);
     if body.trash_id == "*" {
         // 清空回收站前逐项检查原始路径，WORM 保护范围内条目不得被批量清除。
@@ -733,7 +740,9 @@ pub async fn public_link_upload(State(state): State<AppState>, Extension(req): E
     if !link.allow_upload { return Err(ApiError::forbidden(trace, "LINAS-LINK-UPLOAD", "该分享不允许上传")); }
     let name = q.get("name").or_else(|| q.get("filename")).map(String::as_str).unwrap_or("");
     if !valid_name(name, 255) { return Err(ApiError::field(trace, "name", "文件名不合法")); }
-    let (_, root, _) = dataset_info(&state, &link.dataset_id, trace).await?;
+    let (_, root, readonly) = dataset_info(&state, &link.dataset_id, trace).await?;
+    if readonly { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-READONLY", "数据集只读", "该分享所在数据集当前为只读")); }
+    crate::backup::ensure_dataset_writable(&state, &link.dataset_id, trace).await?;
     let base = safe_join(&root, &link.subpath)?;
     if !base.is_dir() { return Err(ApiError::conflict(trace, "分享目标不是目录，无法接收上传")); }
     let target = safe_join(&root, &format!("{}/{}", link.subpath.trim_matches('/'), name))?;
@@ -791,6 +800,8 @@ pub async fn extract_archive(State(state): State<AppState>, Extension(req): Exte
     let trace = &req.0;
     require_cap(&ctx, trace, "files.use")?;
     let (_, root, readonly) = dataset_info(&state, &body.dataset_id, trace).await?;
+    require_write_rights(&ctx, trace, readonly)?;
+    crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     if readonly { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-READONLY", "数据集只读", "只读数据集不能解压文件")); }
     let rel = clean_rel(&body.path)?;
     if rel.is_empty() { return Err(bad_request("path", "不能解压整个数据集根目录")); }

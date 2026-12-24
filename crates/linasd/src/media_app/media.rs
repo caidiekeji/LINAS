@@ -265,7 +265,9 @@ fn probe_media(path: &Path, kind: &str, bluray_candidate: bool) -> (Option<f64>,
                 }));
                 audio_ordinal += 1;
             } else if codec_type == "subtitle" {
-                subtitle_tracks.push(json!({"index": st["index"].as_i64().unwrap_or(0), "codec": codec, "language": language, "title": track_title, "default": is_default}));
+                let sub_index = subtitle_tracks.len() as i64;
+                let bitmap = matches!(codec.as_str(), "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub" | "dvb_teletext");
+                subtitle_tracks.push(json!({"index": st["index"].as_i64().unwrap_or(0), "sub_index": sub_index, "codec": codec, "bitmap": bitmap, "language": language, "title": track_title, "default": is_default}));
             }
         }
     }
@@ -283,6 +285,27 @@ fn probe_media(path: &Path, kind: &str, bluray_candidate: bool) -> (Option<f64>,
     extra["dolby_audio"] = json!(dolby_audio);
     extra["audio_tracks"] = json!(audio_tracks);
     extra["subtitle_tracks"] = json!(subtitle_tracks);
+    let mut sidecars: Vec<Value> = Vec::new();
+    if path.is_file() {
+        if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) {
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                let stem_lower = stem.to_lowercase();
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    let ext = ent.path().extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+                    if !matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt") { continue; }
+                    let fstem = ent.path().file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                    let fl = fstem.to_lowercase();
+                    if fl != stem_lower && !fl.starts_with(&format!("{stem_lower}.")) { continue; }
+                    let lang = fstem.strip_prefix(stem).map(|r| r.trim_start_matches('.').to_string()).unwrap_or_default();
+                    let lang = lang.split('.').next().unwrap_or("").to_string();
+                    sidecars.push(json!({"name": name, "file": name, "format": ext, "language": if lang.is_empty() { "und".to_string() } else { lang }, "label": fstem}));
+                }
+            }
+            sidecars.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+        }
+    }
+    extra["sidecar_subtitles"] = json!(sidecars);
     extra["bluray"] = json!(bluray);
     (duration, if title.is_empty() { None } else { Some(title) }, year, artist, album, extra)
 }
@@ -1081,6 +1104,7 @@ struct HlsSession {
     created: Instant,
     last_access: Instant,
     child: tokio::process::Child,
+    lease: crate::gpu::TranscodeLease,
 }
 
 fn hls_sessions() -> &'static tokio::sync::Mutex<HashMap<String, HlsSession>> {
@@ -1088,18 +1112,24 @@ fn hls_sessions() -> &'static tokio::sync::Mutex<HashMap<String, HlsSession>> {
     SESSIONS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
-async fn cleanup_hls_sessions(keep: Option<&str>) {
-    let mut map = hls_sessions().lock().await;
-    let now = Instant::now();
-    let expired: Vec<String> = map.iter()
-        .filter(|(id, s)| Some(id.as_str()) != keep && (now.duration_since(s.last_access) > Duration::from_secs(100) || now.duration_since(s.created) > Duration::from_secs(6 * 3600)))
-        .map(|(id, _)| id.clone()).collect();
-    for id in expired {
-        if let Some(mut session) = map.remove(&id) {
-            let _ = session.child.start_kill();
-            let dir = session.dir.clone();
-            tokio::spawn(async move { let _ = tokio::fs::remove_dir_all(dir).await; });
+async fn cleanup_hls_sessions(state: &AppState, keep: Option<&str>) {
+    let mut removed = Vec::new();
+    {
+        let mut map = hls_sessions().lock().await;
+        let now = Instant::now();
+        let expired: Vec<String> = map.iter()
+            .filter(|(id, s)| Some(id.as_str()) != keep && (now.duration_since(s.last_access) > Duration::from_secs(600) || now.duration_since(s.created) > Duration::from_secs(24 * 3600)))
+            .map(|(id, _)| id.clone()).collect();
+        for id in expired {
+            if let Some(mut session) = map.remove(&id) {
+                let _ = session.child.start_kill();
+                removed.push((session.dir, session.lease));
+            }
         }
+    }
+    for (dir, lease) in removed {
+        crate::gpu::release_transcode_lease(&state.host_pool.clone().unwrap_or_else(|| state.pool.clone()), &lease).await;
+        tokio::spawn(async move { let _ = tokio::fs::remove_dir_all(dir).await; });
     }
 }
 
@@ -1127,6 +1157,128 @@ fn choose_height(probe: &Value, requested: &str) -> i64 {
         "1080" => 1080.min(source_h),
         _ => source_h.min(1080),
     }
+}
+
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppSubtitleUploadReq { pub language: String, #[serde(default)] pub label: String, pub format: String, pub content: String }
+
+fn srt_text_to_vtt(input: &str) -> String {
+    let text = input.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    if text.trim_start().starts_with("WEBVTT") { return text; }
+    let mut out = String::from("WEBVTT\n\n");
+    for line in text.lines() { if line.contains("-->") { out.push_str(&line.replace(',', ".")); } else { out.push_str(line); } out.push('\n'); }
+    out
+}
+
+async fn text_subtitle_to_vtt(content: &str, format: &str, trace: &str) -> ApiResult<String> {
+    match format {
+        "vtt" => Ok(srt_text_to_vtt(content)),
+        "srt" => Ok(srt_text_to_vtt(content)),
+        "ass" | "ssa" => {
+            if !ffmpeg_available().await { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "转码器不可用", "ASS/SSA 转 VTT 需要 ffmpeg")); }
+            let tmp = std::env::temp_dir().join(format!("linas-sub-{}.{}", random_token(12), format));
+            tokio::fs::write(&tmp, content.as_bytes()).await.map_err(|_| internal(trace))?;
+            let out = tokio::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&tmp).args(["-f", "webvtt", "-"]).output().await;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            let out = out.map_err(|_| internal(trace))?;
+            if !out.status.success() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SUBTITLE-FORMAT", "字幕解析失败", String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>())); }
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        }
+        _ => Err(ApiError::field(trace, "format", "字幕格式仅支持 srt、vtt、ass、ssa")),
+    }
+}
+
+pub async fn list_media_subtitles(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
+    let (_path, _mime, _filename) = photo_file(&state, &id, trace).await?;
+    let probe = sqlx::query_scalar::<_, String>("SELECT probe_json FROM media_photos WHERE id = ? AND media_type = ?").bind(&id).bind(state.config.kind.media_type()).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_else(|| json!({}));
+    let mut embedded: Vec<Value> = Vec::new();
+    for (i, t) in probe["subtitle_tracks"].as_array().cloned().unwrap_or_default().iter().enumerate() {
+        let sub_index = t["sub_index"].as_i64().unwrap_or(i as i64);
+        let bitmap = t["bitmap"].as_bool().unwrap_or(false);
+        embedded.push(json!({"id": format!("e:{sub_index}"), "source": "embedded", "format": t["codec"], "codec": t["codec"], "bitmap": bitmap, "language": t["language"], "label": t["title"], "default": t["default"], "text_vtt": !bitmap, "burn": bitmap}));
+    }
+    let mut sidecar: Vec<Value> = Vec::new();
+    for (i, sc) in probe["sidecar_subtitles"].as_array().cloned().unwrap_or_default().iter().enumerate() {
+        let format = sc["format"].as_str().unwrap_or("");
+        sidecar.push(json!({"id": format!("s:{i}"), "source": "sidecar", "format": format, "codec": format, "bitmap": false, "language": sc["language"], "label": sc["label"], "default": false, "text_vtt": true, "burn": format == "ass" || format == "ssa"}));
+    }
+    let rows = sqlx::query("SELECT id, language, label, format, created_at FROM media_app_subtitles WHERE media_id = ? AND uploader_id = ? ORDER BY created_at ASC").bind(&id).bind(&ctx.user.id).fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let uploaded: Vec<Value> = rows.iter().map(|r| { let fmt = row_str(r, "format"); json!({"id": format!("u:{}", row_str(r, "id")), "row_id": row_str(r, "id"), "source": "uploaded", "format": fmt, "codec": fmt, "bitmap": false, "language": row_str(r, "language"), "label": row_str(r, "label"), "default": false, "text_vtt": true, "burn": fmt == "ass" || fmt == "ssa", "created_at": row_str(r, "created_at")}) }).collect();
+    Ok(Json(json!({"embedded": embedded, "sidecar": sidecar, "uploaded": uploaded})))
+}
+
+pub async fn upload_media_subtitle(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<AppSubtitleUploadReq>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
+    let (_path, _mime, _filename) = photo_file(&state, &id, trace).await?;
+    if body.content.len() > 5 * 1024 * 1024 { return Err(ApiError::field(trace, "content", "字幕文件超过 5 MiB")); }
+    if body.content.contains('\0') { return Err(ApiError::field(trace, "content", "字幕包含非法控制字符")); }
+    let format = body.format.trim().to_ascii_lowercase();
+    if !matches!(format.as_str(), "srt" | "vtt" | "ass" | "ssa") { return Err(ApiError::field(trace, "format", "本地字幕仅支持 SRT、ASS、SSA、VTT")); }
+    if body.language.is_empty() || body.language.len() > 16 || !body.language.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return Err(ApiError::field(trace, "language", "语言代码不合法")); }
+    let label: String = body.label.chars().filter(|c| !c.is_control()).take(64).collect();
+    let label = if label.trim().is_empty() { format!("上传字幕 ({format})") } else { label.trim().to_string() };
+    // 至少验证文本格式可解析，避免写入后无法显示。
+    let _ = text_subtitle_to_vtt(&body.content, &format, trace).await?;
+    let sid = new_id(); let now = iso_now();
+    sqlx::query("INSERT INTO media_app_subtitles (id, media_id, uploader_id, language, label, format, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&sid).bind(&id).bind(&ctx.user.id).bind(&body.language).bind(&label).bind(&format).bind(&body.content).bind(&now).bind(&now)
+        .execute(&state.pool).await.map_err(|_| internal(trace))?;
+    Ok((StatusCode::CREATED, Json(json!({"id": format!("u:{sid}"), "row_id": sid, "media_id": id, "language": body.language, "label": label, "format": format, "created_at": now}))))
+}
+
+pub async fn delete_media_subtitle(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath((id, sub_id)): AxPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
+    let row = sqlx::query("SELECT uploader_id FROM media_app_subtitles WHERE id = ? AND media_id = ?").bind(&sub_id).bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "字幕"))?;
+    if row_str(&row, "uploader_id") != ctx.user.id { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "只能删除自己上传的字幕")); }
+    sqlx::query("DELETE FROM media_app_subtitles WHERE id = ? AND media_id = ?").bind(&sub_id).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    Ok(Json(json!({"deleted": true, "id": sub_id})))
+}
+
+pub async fn media_subtitle_vtt(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath((id, sub_ref)): AxPath<(String, String)>) -> ApiResult<Response> {
+    let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
+    let (path, mime, _) = photo_file(&state, &id, trace).await?;
+    let probe = sqlx::query_scalar::<_, String>("SELECT probe_json FROM media_photos WHERE id = ? AND media_type = ?").bind(&id).bind(state.config.kind.media_type()).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_else(|| json!({}));
+    let (kind, val) = sub_ref.split_once(':').ok_or_else(|| ApiError::field(trace, "sub_ref", "字幕标识不合法"))?;
+    let vtt = match kind {
+        "e" => {
+            let idx: i64 = val.parse().map_err(|_| ApiError::field(trace, "sub_ref", "内嵌字幕序号不合法"))?;
+            let tracks = probe["subtitle_tracks"].as_array().cloned().unwrap_or_default();
+            let track = tracks.iter().find(|t| t["sub_index"].as_i64() == Some(idx) || t["index"].as_i64() == Some(idx)).ok_or_else(|| nf(trace, "字幕轨道"))?;
+            let bitmap = track["bitmap"].as_bool().unwrap_or(false) || matches!(track["codec"].as_str().unwrap_or(""), "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub");
+            if bitmap { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SUBTITLE-BITMAP", "图形字幕需要烧录", "请选择烧录转码播放该图形字幕")); }
+            if !ffmpeg_available().await { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "转码器不可用", "提取内嵌字幕需要 ffmpeg")); }
+            let bluray = mime == "video/x-bluray" || probe["bluray"].as_bool().unwrap_or(false);
+            let mut cmd = tokio::process::Command::new("ffmpeg"); cmd.args(["-v", "error"]); if bluray { cmd.args(["-playlist", "0"]); } cmd.arg("-i").arg(if bluray { format!("bluray:{}", path.display()) } else { path.to_string_lossy().to_string() });
+            let rel = track["sub_index"].as_i64().unwrap_or(idx);
+            cmd.args(["-map", &format!("0:s:{rel}"), "-f", "webvtt", "-"]).stdin(std::process::Stdio::null());
+            let out = cmd.output().await.map_err(|_| internal(trace))?;
+            if !out.status.success() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SUBTITLE-FORMAT", "内嵌字幕提取失败", "该字幕无法转换为 WebVTT")); }
+            String::from_utf8_lossy(&out.stdout).to_string()
+        }
+        "s" => {
+            let idx: usize = val.parse().map_err(|_| ApiError::field(trace, "sub_ref", "外挂字幕序号不合法"))?;
+            let sc = probe["sidecar_subtitles"].as_array().and_then(|a| a.get(idx)).ok_or_else(|| nf(trace, "外挂字幕"))?;
+            let name = sc["file"].as_str().unwrap_or("");
+            if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." { return Err(nf(trace, "外挂字幕")); }
+            let dir = path.parent().ok_or_else(|| nf(trace, "外挂字幕"))?;
+            let file = dir.join(name);
+            if !file.is_file() { return Err(nf(trace, "外挂字幕")); }
+            let content = tokio::fs::read_to_string(&file).await.map_err(|_| nf(trace, "外挂字幕"))?;
+            if content.len() > 5 * 1024 * 1024 { return Err(ApiError::field(trace, "sub_ref", "外挂字幕超过 5 MiB")); }
+            text_subtitle_to_vtt(&content, sc["format"].as_str().unwrap_or("srt"), trace).await?
+        }
+        "u" => {
+            let row = sqlx::query("SELECT uploader_id, format, content FROM media_app_subtitles WHERE id = ? AND media_id = ?").bind(val).bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "字幕"))?;
+            if row_str(&row, "uploader_id") != ctx.user.id { return Err(ApiError::not_found(trace)); }
+            text_subtitle_to_vtt(&row_str(&row, "content"), &row_str(&row, "format"), trace).await?
+        }
+        _ => return Err(ApiError::field(trace, "sub_ref", "字幕标识不合法")),
+    };
+    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "text/vtt; charset=utf-8").header(header::CACHE_CONTROL, "private, no-store")
+        .body(Body::from(vtt)).map_err(|_| internal(trace))
 }
 
 pub async fn transcode_info(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
@@ -1190,8 +1342,77 @@ pub async fn transcode_photo(State(state): State<AppState>, Extension(req): Exte
     Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "video/mp4").header(header::CACHE_CONTROL, "private, max-age=300").body(Body::from_stream(tokio_util::io::ReaderStream::new(file))).map_err(|_| internal(trace))
 }
 
+#[derive(Clone)]
+enum HlsSubtitle { TextAss(PathBuf), Bitmap(i64) }
+
+fn ass_filter_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "\\\\").replace(':', "\\:").replace('\'', "\\\'")
+}
+
+async fn convert_subtitle_to_ass(input: &Path, output: &Path) -> Result<(), String> {
+    let out = tokio::process::Command::new("ffmpeg").args(["-v", "error", "-y", "-i"]).arg(input).args(["-f", "ass"]).arg(output).output().await.map_err(|e| e.to_string())?;
+    if !out.status.success() || !output.is_file() { return Err(String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>()); }
+    Ok(())
+}
+
 fn rewrite_hls_playlist(content: &str, sid: &str) -> String {
     content.lines().map(|line| if line.is_empty() || line.starts_with('#') { line.to_string() } else { format!("{sid}/{line}") }).collect::<Vec<_>>().join("\n") + "\n"
+}
+
+struct HlsCmdSpec<'a> {
+    path: &'a Path, start: f64, is_bluray: bool, playlist_id: Option<&'a str>, guide_path: Option<&'a Path>,
+    base_vf: &'a str, sub_mode: Option<&'a HlsSubtitle>, audio_index: Option<i64>, audio_channels: i64,
+    seg_pattern: &'a Path, playlist: &'a Path,
+}
+
+fn build_hls_cmd(spec: &HlsCmdSpec<'_>, hw: Option<&crate::gpu::HwKind>, log_path: &Path) -> std::io::Result<tokio::process::Command> {
+    let log_file = std::fs::File::create(log_path)?;
+    let log_err = log_file.try_clone()?;
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "warning", "-y"]);
+    let (is_vaapi, render_node, is_nvenc) = match hw {
+        Some(crate::gpu::HwKind::Vaapi { node }) => (true, Some(node.as_str()), false),
+        Some(crate::gpu::HwKind::Nvenc) => (false, None, true),
+        None => (false, None, false),
+    };
+    if let Some(node) = render_node { cmd.arg("-vaapi_device").arg(node); }
+    if spec.start >= 0.5 { cmd.args(["-ss", &format!("{:.3}", spec.start)]); }
+    if spec.is_bluray {
+        if let Some(pid) = spec.playlist_id { cmd.args(["-playlist", pid]); }
+        cmd.arg("-i").arg(format!("bluray:{}", spec.path.display()));
+    } else { cmd.arg("-i").arg(spec.path); }
+    let hw_vf = |vf: &str| if is_vaapi { format!("{vf},format=nv12,hwupload") } else { vf.to_string() };
+    match spec.sub_mode {
+        Some(HlsSubtitle::Bitmap(rel)) => {
+            let fc = if is_vaapi {
+                format!("[0:v:0]{base}[vbase];[vbase][0:s:{rel}]overlay=shortest=1,format=nv12,hwupload[vout]", base=spec.base_vf)
+            } else {
+                format!("[0:v:0]{base}[vbase];[vbase][0:s:{rel}]overlay=shortest=1[vout]", base=spec.base_vf)
+            };
+            cmd.args(["-filter_complex", &fc, "-map", "[vout]"]);
+        }
+        Some(HlsSubtitle::TextAss(ass)) => {
+            let vf = format!("{},ass='{}'", spec.base_vf, ass_filter_path(ass));
+            cmd.args(["-map", "0:v:0", "-vf", &hw_vf(&vf)]);
+        }
+        None => { cmd.args(["-map", "0:v:0", "-vf", &hw_vf(spec.base_vf)]); }
+    }
+    if let Some(idx) = spec.audio_index { cmd.args(["-map", &format!("0:{idx}")]); } else { cmd.args(["-map", "0:a:0?"]); }
+    if is_vaapi {
+        cmd.args(["-c:v", "h264_vaapi", "-qp", "23", "-force_key_frames", "expr:gte(t,n_forced*4)"]);
+    } else if is_nvenc {
+        cmd.args(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*4)"]);
+    } else {
+        cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-crf", "23", "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*4)", "-sc_threshold", "0"]);
+    }
+    if spec.audio_index.is_some() {
+        cmd.args(["-c:a", "aac", "-b:a", if spec.audio_channels >= 6 { "384k" } else { "192k" }, "-ac", if spec.audio_channels >= 6 { "6" } else { "2" }]);
+    } else { cmd.arg("-an"); }
+    cmd.args(["-max_muxing_queue_size", "2048", "-f", "hls", "-hls_time", "4", "-hls_list_size", "8", "-hls_flags", "independent_segments+delete_segments", "-hls_segment_filename"])
+        .arg(spec.seg_pattern).arg(spec.playlist)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::from(log_file)).stderr(std::process::Stdio::from(log_err))
+        .kill_on_drop(true);
+    Ok(cmd)
 }
 
 pub async fn hls_playlist(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, AxPath(id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult<Response> {
@@ -1232,50 +1453,103 @@ pub async fn hls_playlist(State(state): State<AppState>, Extension(req): Extensi
         let exists = probe["bluray_playlists"].as_array().map(|arr| arr.iter().any(|p| p["id"].as_str() == Some(pid.as_str()))).unwrap_or(false);
         if !exists { return Err(ApiError::field(trace, "pl", "蓝光播放列表不存在")); }
     }
-    cleanup_hls_sessions(None).await;
+    cleanup_hls_sessions(&state, None).await;
+    let active_sessions = hls_sessions().lock().await.values().filter(|s| s.user_id == ctx.user.id).count();
+    if active_sessions >= 2 {
+        return Err(ApiError::new(trace, StatusCode::TOO_MANY_REQUESTS, "LINAS-MEDIA-001", "并发转码会话已达上限", "同一账户最多同时进行 2 路转码播放，请关闭其他播放窗口后重试"));
+    }
     let sid = random_token(24).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>();
     let dir = std::env::temp_dir().join(format!("linas-{}-hls-{}", state.config.kind.key(), sid));
     tokio::fs::create_dir_all(&dir).await.map_err(|e| { tracing::error!(error = %e, "create hls dir failed"); internal(trace) })?;
+    let sub_mode: Option<HlsSubtitle> = if let Some(sref) = q.get("sub").filter(|v| !v.is_empty()) {
+        let (kind, val) = sref.split_once(':').ok_or_else(|| ApiError::field(trace, "sub", "字幕参数不合法"))?;
+        let source_bluray = if is_bluray { Some(format!("bluray:{}", path.display())) } else { None };
+        match kind {
+            "e" => {
+                let idx: i64 = val.parse().map_err(|_| ApiError::field(trace, "sub", "内嵌字幕序号不合法"))?;
+                let tracks = probe["subtitle_tracks"].as_array().cloned().unwrap_or_default();
+                let track = tracks.iter().find(|t| t["sub_index"].as_i64() == Some(idx) || t["index"].as_i64() == Some(idx)).ok_or_else(|| ApiError::field(trace, "sub", "内嵌字幕轨道不存在"))?;
+                let rel = track["sub_index"].as_i64().unwrap_or(idx);
+                let bitmap = track["bitmap"].as_bool().unwrap_or(false) || matches!(track["codec"].as_str().unwrap_or(""), "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub" | "dvb_teletext");
+                if bitmap { Some(HlsSubtitle::Bitmap(rel)) } else {
+                    if !ffmpeg_available().await { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "转码器不可用", "字幕烧录需要 ffmpeg")); }
+                    let ass = dir.join("sub.ass");
+                    let mut cmd = tokio::process::Command::new("ffmpeg"); cmd.args(["-v", "error", "-y"]); if let Some(b) = &source_bluray { cmd.args(["-playlist", "0", "-i", b]); } else { cmd.arg("-i").arg(&path); }
+                    let out = cmd.args(["-map", &format!("0:s:{rel}"), "-f", "ass"]).arg(&ass).output().await.map_err(|_| internal(trace))?;
+                    if !out.status.success() || !ass.is_file() { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SUBTITLE-FORMAT", "字幕烧录准备失败", "无法提取该文本字幕")); }
+                    Some(HlsSubtitle::TextAss(ass))
+                }
+            }
+            "s" => {
+                let idx: usize = val.parse().map_err(|_| ApiError::field(trace, "sub", "外挂字幕序号不合法"))?;
+                let sc = probe["sidecar_subtitles"].as_array().and_then(|a| a.get(idx)).ok_or_else(|| ApiError::field(trace, "sub", "外挂字幕不存在"))?;
+                let name = sc["file"].as_str().unwrap_or("");
+                if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::field(trace, "sub", "外挂字幕不存在")); }
+                let src = path.parent().ok_or_else(|| ApiError::field(trace, "sub", "外挂字幕不存在"))?.join(name);
+                if !src.is_file() { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::field(trace, "sub", "外挂字幕不存在")); }
+                let ass = dir.join("sub.ass");
+                if let Err(e) = convert_subtitle_to_ass(&src, &ass).await { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SUBTITLE-FORMAT", "字幕烧录准备失败", e)); }
+                Some(HlsSubtitle::TextAss(ass))
+            }
+            "u" => {
+                let row = sqlx::query("SELECT uploader_id, format, content FROM media_app_subtitles WHERE id = ? AND media_id = ?").bind(val).bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::field(trace, "sub", "字幕不存在"))?;
+                if row_str(&row, "uploader_id") != ctx.user.id { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::not_found(trace)); }
+                let raw = dir.join(format!("upload.{}", row_str(&row, "format")));
+                tokio::fs::write(&raw, row_str(&row, "content").as_bytes()).await.map_err(|_| internal(trace))?;
+                let ass = dir.join("sub.ass");
+                if let Err(e) = convert_subtitle_to_ass(&raw, &ass).await { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SUBTITLE-FORMAT", "字幕烧录准备失败", e)); }
+                let _ = tokio::fs::remove_file(&raw).await;
+                Some(HlsSubtitle::TextAss(ass))
+            }
+            _ => { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::field(trace, "sub", "字幕参数不合法")); }
+        }
+    } else { None };
     let playlist = dir.join("index.m3u8");
     let seg_pattern = dir.join("seg_%05d.ts");
     let log_path = dir.join("ffmpeg.log");
-    let log_file = std::fs::File::create(&log_path).map_err(|_| internal(trace))?;
-    let log_err = log_file.try_clone().map_err(|_| internal(trace))?;
-    let mut cmd = tokio::process::Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "warning", "-y"]);
-    if start >= 0.5 { cmd.args(["-ss", &format!("{start:.3}")]); }
-    if is_bluray {
-        if let Some(pid) = &playlist_id { cmd.args(["-playlist", pid]); }
-        cmd.arg("-i").arg(format!("bluray:{}", path.display()));
-    } else { cmd.arg("-i").arg(&path); }
-    cmd.args(["-map", "0:v:0"]);
-    if let Some(idx) = audio_index { cmd.args(["-map", &format!("0:{idx}")]); } else { cmd.args(["-map", "0:a:0?"]); }
-    cmd.arg("-vf").arg(transcode_filter(&probe, max_height))
-        .args(["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-crf", "23", "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*4)", "-sc_threshold", "0"]);
-    if audio_index.is_some() {
-        cmd.args(["-c:a", "aac", "-b:a", if audio_channels >= 6 { "384k" } else { "192k" }, "-ac", if audio_channels >= 6 { "6" } else { "2" }]);
-    } else { cmd.arg("-an"); }
-    cmd.args(["-max_muxing_queue_size", "2048", "-f", "hls", "-hls_time", "4", "-hls_list_size", "8", "-hls_flags", "independent_segments+delete_segments", "-hls_segment_filename"])
-        .arg(&seg_pattern).arg(&playlist)
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::from(log_file)).stderr(std::process::Stdio::from(log_err))
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| { tracing::error!(error = %e, "spawn ffmpeg hls failed"); ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "无法启动实时转码", "ffmpeg 启动失败") })?;
-    let mut ready = false;
-    let mut exited = false;
-    for _ in 0..160 {
-        if playlist_ready(&playlist) { ready = true; break; }
-        if let Ok(Some(_)) = child.try_wait() { exited = true; break; }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    if !ready {
-        let _ = child.start_kill();
+    let base_vf = transcode_filter(&probe, max_height);
+    let spec = HlsCmdSpec { path: &path, start, is_bluray, playlist_id: playlist_id.as_deref(), guide_path: None, base_vf: &base_vf, sub_mode: sub_mode.as_ref(), audio_index, audio_channels, seg_pattern: &seg_pattern, playlist: &playlist };
+    let gpu_pool = state.host_pool.clone().unwrap_or_else(|| state.pool.clone());
+    let mut lease = match crate::gpu::acquire_transcode_lease(&gpu_pool, &id).await {
+        Ok(l) => l,
+        Err((status, code, title, detail)) => { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::new(trace, status, code, title, detail)); }
+    };
+    let mut child; let mut started_hw = lease.hw.is_some();
+    loop {
+        let mut cmd = build_hls_cmd(&spec, lease.hw.as_ref(), &log_path).map_err(|_| { internal(trace) })?;
+        child = match cmd.spawn() { Ok(c) => c, Err(e) => {
+            tracing::error!(error = %e, "spawn ffmpeg hls failed");
+            crate::gpu::release_transcode_lease(&gpu_pool, &lease).await; let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "无法启动实时转码", "ffmpeg 启动失败"));
+        }};
+        let mut ready = false; let mut exited = false;
+        for _ in 0..160 {
+            if playlist_ready(&playlist) { ready = true; break; }
+            if let Ok(Some(_)) = child.try_wait() { exited = true; break; }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if ready { break; }
+        let _ = child.start_kill(); let _ = child.wait().await;
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        if lease.hw.is_some() {
+            // 硬件编码启动失败：释放硬件租约并回退 CPU（策略默认开启时）。
+            tracing::warn!(log = %log.chars().take(400).collect::<String>(), media = %id, "hardware hls transcode failed, falling back to cpu");
+            crate::gpu::release_transcode_lease(&gpu_pool, &lease).await;
+            let _ = tokio::fs::remove_file(&playlist).await;
+            if let Ok(rd) = std::fs::read_dir(&dir) { for e in rd.flatten() { let n = e.file_name().to_string_lossy().to_string(); if n.starts_with("seg_") { let _ = std::fs::remove_file(e.path()); } } }
+            match crate::gpu::acquire_cpu_lease(&gpu_pool, &id).await {
+                Ok(l) => { lease = l; continue; }
+                Err((status, code, title, detail)) => { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-MEDIA-002", title, format!("{detail}（硬件转码失败后无法回退：{}）", detail))); }
+            }
+        }
         tracing::error!(exited, log = %log.chars().take(500).collect::<String>(), media = %id, "hls transcode failed to produce playlist");
+        crate::gpu::release_transcode_lease(&gpu_pool, &lease).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
         return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "实时转码启动失败", if exited { "ffmpeg 提前退出，请确认媒体编码或安装 libx264 编码器" } else { "等待首个转码分片超时" }));
     }
+    let _ = started_hw;
     let now = Instant::now();
-    hls_sessions().lock().await.insert(sid.clone(), HlsSession { dir: dir.clone(), media_id: id.clone(), user_id: ctx.user.id.clone(), playlist: playlist.clone(), created: now, last_access: now, child });
+    hls_sessions().lock().await.insert(sid.clone(), HlsSession { dir: dir.clone(), media_id: id.clone(), user_id: ctx.user.id.clone(), playlist: playlist.clone(), created: now, last_access: now, child, lease });
     // 302 到带会话查询参数的稳定播放列表地址：列表刷新始终命中同一 ffmpeg 会话，
     // 响应中再把分片相对地址重写为 {sid}/seg_xxxxx.ts，兼容 hls.js 与 Safari 原生 HLS。
     let location = format!("/api/v1/media/photos/{}/hls/playlist.m3u8?sid={}", id, sid);

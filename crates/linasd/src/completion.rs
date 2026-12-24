@@ -73,6 +73,9 @@ pub async fn create_snapshot_policy(State(state): State<AppState>, Extension(req
     let trace = &req.0; require_cap(&ctx, trace, "storage.operate")?;
     validate_policy(&body, trace)?;
     let _ = dataset_zfs(&state, &body.dataset_id, trace).await?;
+    if crate::storage::dataset_fs_type(&state, &body.dataset_id).await == "ext4" {
+        return Err(ApiError::new(trace, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SNAP-UNSUPPORTED", "ext4 不支持快照策略", "ext4 数据集不支持原生快照，无法创建快照计划；请使用 ZFS 或 Btrfs 数据集"));
+    }
     let id = new_id(); let now = iso_now();
     let res = sqlx::query("INSERT INTO snapshot_policies (id, dataset_id, name_prefix, schedule, keep, immutable_days, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&id).bind(&body.dataset_id).bind(&body.name_prefix).bind(&body.schedule).bind(body.keep).bind(body.immutable_days).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await;
@@ -112,41 +115,18 @@ pub async fn delete_snapshot_policy(State(state): State<AppState>, Extension(req
 }
 
 async fn run_policy_once(state: &AppState, id: &str, dataset_id: &str, prefix: &str, keep: i64, immutable_days: i64, trace: &str) -> ApiResult<String> {
-    let zfs = dataset_zfs(state, dataset_id, trace).await?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
     let snap = format!("{prefix}-{stamp}");
-    let full = format!("{zfs}@{snap}");
-    let out = priv_exec(state, "zfs", &["snapshot".into(), full.clone()], None, trace).await?;
-    if !out.ok { return Err(bad_cmd_error(trace, "创建计划快照", &out)); }
-    let sid = new_id(); let now = iso_now();
-    let _ = sqlx::query("INSERT INTO storage_snapshots (id, dataset_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(dataset_id, name) DO UPDATE SET created_at = excluded.created_at, updated_at = excluded.updated_at")
-        .bind(&sid).bind(dataset_id).bind(&snap).bind(&now).bind(&now).execute(&state.pool).await;
-    // 策略要求不可变保留时，创建后立即 ZFS hold，避免窗口期被勒索软件删除。
-    if immutable_days > 0 {
-        let hold = priv_exec(state, "zfs", &["hold".into(), "linas-worm".into(), full.clone()], None, trace).await?;
-        if !hold.ok {
-            let _ = priv_exec(state, "zfs", &["destroy".into(), full.clone()], None, trace).await;
-            let _ = sqlx::query("DELETE FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(dataset_id).bind(&snap).execute(&state.pool).await;
-            return Err(bad_cmd_error(trace, "设置策略快照不可变保留", &hold));
-        }
-        let set_at = chrono::Utc::now();
-        let until = (set_at + chrono::Duration::days(immutable_days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let set_at_s = set_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let _ = sqlx::query("UPDATE storage_snapshots SET immutable = 1, immutable_until = ?, immutable_set_at = ?, updated_at = ? WHERE dataset_id = ? AND name = ?")
-            .bind(&until).bind(&set_at_s).bind(&set_at_s).bind(dataset_id).bind(&snap).execute(&state.pool).await;
-    }
-    // Prune only snapshots created by this policy prefix, keeping newest `keep`; held snapshots are skipped by ZFS and remain in DB.
-    let live = priv_exec(state, "zfs", &["list".into(), "-H".into(), "-t".into(), "snapshot".into(), "-o".into(), "name,creation".into(), "-s".into(), "creation".into(), format!("{zfs}@{prefix}-*")], None, trace).await.ok().filter(|o| o.ok);
-    if let Some(out) = live {
-        let names: Vec<&str> = out.stdout.lines().filter_map(|l| l.split('\t').next()).filter(|n| n.contains(&format!("@{prefix}-"))).collect();
-        let remove_count = names.len().saturating_sub(keep.max(0) as usize);
-        for old_full in names.into_iter().take(remove_count) {
-            let destroy = priv_exec(state, "zfs", &["destroy".into(), old_full.to_string()], None, trace).await;
-            if destroy.as_ref().map(|o| o.ok).unwrap_or(false) {
-                if let Some((_, sname)) = old_full.split_once('@') {
-                    let _ = sqlx::query("DELETE FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(dataset_id).bind(sname).execute(&state.pool).await;
-                }
-            }
+    let (full, _sid, _until) = crate::storage::make_dataset_snapshot(state, dataset_id, &snap, immutable_days, trace).await?;
+    // 仅清理该策略前缀产生的旧快照，保留最新 keep 个；不可变快照由 delete_fs_snapshot 的 WORM 校验阻止删除。
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM storage_snapshots WHERE dataset_id = ? AND name LIKE ? ORDER BY created_at ASC")
+        .bind(dataset_id).bind(format!("{prefix}-%")).fetch_all(&state.pool).await.unwrap_or_default();
+    let remove_count = names.len().saturating_sub(keep.max(0) as usize);
+    for old in names.into_iter().take(remove_count) {
+        let immutable: i64 = sqlx::query_scalar("SELECT immutable FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(dataset_id).bind(&old).fetch_one(&state.pool).await.unwrap_or(0);
+        if immutable != 0 { continue; }
+        if crate::storage::delete_fs_snapshot(state, dataset_id, &old, trace).await.is_ok() {
+            let _ = sqlx::query("DELETE FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(dataset_id).bind(&old).execute(&state.pool).await;
         }
     }
     let now = iso_now();

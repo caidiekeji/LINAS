@@ -22,10 +22,12 @@
       "ntfs-3g",
       "kmod",
       "tar",
+      "7zip",
       "rsync",
       "acl",
       "targetcli-fb",
-      "nut-server"
+      "nut-server",
+      "duperemove"
     ],
     "features": {
       "docker": false,

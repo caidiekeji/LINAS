@@ -59,6 +59,127 @@ async fn pool_fs_info(state: &AppState, name: &str) -> (String, String) {
     row.unwrap_or_else(|| ("zfs".into(), "".into()))
 }
 
+
+pub async fn dataset_fs_type(state: &AppState, dataset_id: &str) -> String {
+    sqlx::query_scalar::<_, String>("SELECT COALESCE(p.fs_type, 'zfs') FROM storage_datasets d LEFT JOIN storage_pools p ON p.name = d.pool_id WHERE d.id = ?")
+        .bind(dataset_id).fetch_optional(&state.pool).await.ok().flatten().unwrap_or_else(|| "zfs".into())
+}
+
+fn btrfs_snap_dir(pool: &str, dataset: &str) -> String { format!("/mnt/{pool}/.snapshots/{dataset}") }
+fn btrfs_snap_path(pool: &str, dataset: &str, name: &str) -> String { format!("{}/{name}", btrfs_snap_dir(pool, dataset)) }
+
+pub async fn list_fs_snapshot_names(state: &AppState, dataset_id: &str) -> Vec<String> {
+    let row = sqlx::query("SELECT d.pool_id, d.name, d.mount_path, COALESCE(p.fs_type, 'zfs') AS fs_type FROM storage_datasets d LEFT JOIN storage_pools p ON p.name = d.pool_id WHERE d.id = ?")
+        .bind(dataset_id).fetch_optional(&state.pool).await.ok().flatten();
+    let Some(row) = row else { return vec![]; };
+    let pool = row_str(&row, "pool_id"); let ds = row_str(&row, "name"); let fs_type = row_str(&row, "fs_type");
+    match fs_type.as_str() {
+        "zfs" => {
+            let out = priv_exec(state, "zfs", &["list".into(), "-Hp".into(), "-t".into(), "snapshot".into(), "-o".into(), "name".into(), format!("{pool}/{ds}@*")], None, "snapshot-list").await.ok().filter(|o| o.ok);
+            out.map(|o| o.stdout.lines().filter_map(|l| l.trim().strip_prefix(&format!("{pool}/{ds}@")).map(str::to_string)).collect()).unwrap_or_default()
+        }
+        "btrfs" => {
+            let dir = btrfs_snap_dir(&pool, &ds);
+            std::fs::read_dir(&dir).map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).collect()).unwrap_or_default()
+        }
+        _ => vec![],
+    }
+}
+
+pub async fn delete_fs_snapshot(state: &AppState, dataset_id: &str, snap: &str, trace: &str) -> ApiResult<()> {
+    let row = sqlx::query("SELECT d.pool_id, d.name, d.mount_path, COALESCE(p.fs_type, 'zfs') AS fs_type FROM storage_datasets d LEFT JOIN storage_pools p ON p.name = d.pool_id WHERE d.id = ?")
+        .bind(dataset_id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace))?.ok_or_else(|| not_found(trace, "数据集"))?;
+    let pool = row_str(&row, "pool_id"); let ds = row_str(&row, "name"); let fs_type = row_str(&row, "fs_type");
+    match fs_type.as_str() {
+        "zfs" => {
+            let out = priv_exec(state, "zfs", &["destroy".into(), format!("{pool}/{ds}@{snap}")], None, trace).await?;
+            if !out.ok { return Err(bad_cmd_error(trace, "删除快照", &out)); }
+        }
+        "btrfs" => {
+            let path = btrfs_snap_path(&pool, &ds, snap);
+            if Path::new(&path).exists() {
+                let _ = priv_exec(state, "btrfs", &["property".into(), "set".into(), "-ts".into(), path.clone(), "ro".into(), "false".into()], None, trace).await;
+                let out = priv_exec(state, "btrfs", &["subvolume".into(), "delete".into(), path], None, trace).await?;
+                if !out.ok { return Err(bad_cmd_error(trace, "删除 Btrfs 快照", &out)); }
+            }
+        }
+        _ => return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SNAP-UNSUPPORTED", "ext4 不支持快照", "ext4 数据集不支持原生快照，请使用 ZFS 或 Btrfs 数据集")),
+    }
+    Ok(())
+}
+
+/// 在数据集上创建快照（ZFS 原生快照 / Btrfs 只读子卷快照），并写入 storage_snapshots。
+pub async fn make_dataset_snapshot(state: &AppState, dataset_id: &str, snap: &str, immutable_days: i64, trace: &str) -> ApiResult<(String, String, Option<String>)> {
+    let row = sqlx::query("SELECT d.pool_id, d.name, d.mount_path, d.compression, COALESCE(p.fs_type, 'zfs') AS fs_type FROM storage_datasets d LEFT JOIN storage_pools p ON p.name = d.pool_id WHERE d.id = ?")
+        .bind(dataset_id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace))?.ok_or_else(|| not_found(trace, "数据集"))?;
+    let pool = row_str(&row, "pool_id"); let ds = row_str(&row, "name"); let mount_path = row_str(&row, "mount_path"); let fs_type = row_str(&row, "fs_type");
+    let full = format!("{pool}/{ds}@{snap}");
+    if !valid_name(snap, 80) || snap.contains('@') || snap.contains('/') { return Err(ApiError::field(trace, "name", "快照名称不合法")); }
+    match fs_type.as_str() {
+        "zfs" => {
+            let out = priv_exec(state, "zfs", &["snapshot".into(), full.clone()], None, trace).await?;
+            if !out.ok { return Err(bad_cmd_error(trace, "创建快照", &out)); }
+            if immutable_days > 0 {
+                let hold = priv_exec(state, "zfs", &["hold".into(), "linas-worm".into(), full.clone()], None, trace).await?;
+                if !hold.ok {
+                    let _ = priv_exec(state, "zfs", &["destroy".into(), full.clone()], None, trace).await;
+                    return Err(bad_cmd_error(trace, "设置快照不可变保留", &hold));
+                }
+            }
+        }
+        "btrfs" => {
+            let dir = btrfs_snap_dir(&pool, &ds);
+            let dest = btrfs_snap_path(&pool, &ds, snap);
+            if Path::new(&dest).exists() { return Err(conflict(trace, format!("快照 {snap} 已存在"))); }
+            let mk = priv_exec(state, "mkdir", &["-p".into(), dir.clone()], None, trace).await?;
+            if !mk.ok { return Err(bad_cmd_error(trace, "创建快照目录", &mk)); }
+            let out = priv_exec(state, "btrfs", &["subvolume".into(), "snapshot".into(), "-r".into(), mount_path, dest], None, trace).await?;
+            if !out.ok { return Err(bad_cmd_error(trace, "创建 Btrfs 只读快照", &out)); }
+        }
+        _ => return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SNAP-UNSUPPORTED", "ext4 不支持快照", "ext4 数据集不支持原生快照/快照策略/回滚，请使用 ZFS 或 Btrfs 数据集")),
+    }
+    let now = iso_now(); let sid = new_id();
+    sqlx::query("INSERT INTO storage_snapshots (id, dataset_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(dataset_id, name) DO UPDATE SET created_at = excluded.created_at, updated_at = excluded.updated_at")
+        .bind(&sid).bind(dataset_id).bind(snap).bind(&now).bind(&now).execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "insert snapshot failed"); ApiError::internal(trace) })?;
+    let mut immutable_until: Option<String> = None;
+    if immutable_days > 0 {
+        let set_at = Utc::now();
+        let until = (set_at + ChronoDuration::days(immutable_days)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let set_at_s = set_at.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let _ = sqlx::query("UPDATE storage_snapshots SET immutable = 1, immutable_until = ?, immutable_set_at = ?, updated_at = ? WHERE dataset_id = ? AND name = ?")
+            .bind(&until).bind(&set_at_s).bind(&set_at_s).bind(dataset_id).bind(snap).execute(&state.pool).await;
+        immutable_until = Some(until);
+    }
+    Ok((full, sid, immutable_until))
+}
+
+/// 恢复前快照：保留 7 天（ZFS hold / Btrfs 只读快照 + 过期清理任务处理）。
+pub async fn create_restore_pre_snapshot(state: &AppState, dataset_id: &str, restore_id: &str) -> Result<Option<String>, String> {
+    let fs_type = dataset_fs_type(state, dataset_id).await;
+    if fs_type == "ext4" { return Err("ext4 数据集不支持原生快照，无法创建恢复前安全快照；请改用 ZFS/Btrfs 数据集，或先自行备份目标目录".into()); }
+    let short: String = restore_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    let snap = format!("linas-pre-restore-{}", Utc::now().format("%Y%m%d-%H%M%S"));
+    let name = if short.is_empty() { snap } else { format!("{snap}-{short}") };
+    let (full, _id, _until) = make_dataset_snapshot(state, dataset_id, &name, 7, "restore-pre-snapshot").await.map_err(|e| e.detail)?;
+    Ok(Some(full))
+}
+
+/// 清理过期的恢复前快照（保留 7 天后释放持锁并销毁）。
+pub async fn cleanup_expired_restore_snapshots(state: &AppState) {
+    let now = iso_now();
+    let rows = sqlx::query("SELECT s.id, s.dataset_id, s.name, d.pool_id, d.name AS ds_name, COALESCE(p.fs_type, 'zfs') AS fs_type FROM storage_snapshots s JOIN storage_datasets d ON d.id = s.dataset_id LEFT JOIN storage_pools p ON p.name = d.pool_id WHERE s.name LIKE 'linas-pre-restore-%' AND s.immutable = 1 AND s.immutable_until IS NOT NULL AND s.immutable_until <= ?")
+        .bind(&now).fetch_all(&state.pool).await.unwrap_or_default();
+    for r in rows {
+        let dataset_id = row_str(&r, "dataset_id"); let name = row_str(&r, "name"); let pool = row_str(&r, "pool_id"); let fs_type = row_str(&r, "fs_type"); let sid = row_str(&r, "id");
+        let full = format!("{pool}/{}@{name}", row_str(&r, "ds_name"));
+        if fs_type == "zfs" { let _ = priv_exec(state, "zfs", &["release".into(), "linas-worm".into(), full.clone()], None, "snapshot-gc").await; }
+        if delete_fs_snapshot(state, &dataset_id, &name, "snapshot-gc").await.is_ok() {
+            let _ = sqlx::query("DELETE FROM storage_snapshots WHERE id = ?").bind(&sid).execute(&state.pool).await;
+            tracing::info!(snapshot = %full, "expired pre-restore snapshot cleaned");
+        }
+    }
+}
+
 async fn ensure_fs_pool_mounted(state: &AppState, name: &str, fs_type: &str, fs_device: &str, devices: &[String], trace: &str) -> Result<bool, ApiError> {
     let mountpoint = format!("/mnt/{name}");
     if fs_mount_active(&mountpoint) { return Ok(true); }
@@ -571,13 +692,19 @@ pub async fn pool_status(State(state): State<AppState>, Extension(req): Extensio
     if fs_type != "zfs" {
         let (status, info) = pool_fs_status(&mountpoint);
         let mut status_text = format!("{fs_type} 存储池 {name}：{status}");
+        let mut replace_status = String::new();
+        if fs_type == "btrfs" && status == "online" {
+            if let Ok(out) = priv_exec(&state, "btrfs", &["replace".into(), "status".into(), mountpoint.clone()], None, trace).await {
+                replace_status = format!("{}{}", out.stdout, out.stderr).trim().to_string();
+            }
+        }
         if fs_type == "btrfs" && status == "online" {
             if let Ok(usage) = priv_exec(&state, "btrfs", &["filesystem".into(), "usage".into(), "-b".into(), mountpoint.clone()], None, trace).await {
                 if usage.ok { status_text = usage.stdout; }
             }
         }
         let self_healing = fs_type == "btrfs" && (topology.contains("mirror") || topology.contains("raid1") || topology.contains("raid10"));
-        return Ok(Json(json!({"name": name, "fs_type": fs_type, "ok": status == "online", "mounted": status == "online", "status_text": status_text, "stderr": "", "self_healing": self_healing, "live": info.map(|v| json!({"name": name, "size": v["size"], "alloc": v["alloc"], "free": v["free"], "health": "ONLINE"}))})));
+        return Ok(Json(json!({"name": name, "fs_type": fs_type, "ok": status == "online", "mounted": status == "online", "status_text": status_text, "replace_status": replace_status, "stderr": "", "self_healing": self_healing, "live": info.map(|v| json!({"name": name, "size": v["size"], "alloc": v["alloc"], "free": v["free"], "health": "ONLINE"}))})));
     }
     let out = priv_exec(&state, "zpool", &["status".into(), "-p".into(), name.clone()], None, trace).await?;
     let list = zpool_list(&state, trace).await?;
@@ -662,49 +789,111 @@ pub async fn expand_pool(
 ) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.manage")?;
-    let row = sqlx::query("SELECT id, name, topology, devices_json FROM storage_pools WHERE id = ? OR name = ?")
+    let row = sqlx::query("SELECT id, name, topology, devices_json, mountpoint, COALESCE(fs_type,'zfs') AS fs_type, fs_device FROM storage_pools WHERE id = ? OR name = ?")
         .bind(&id).bind(&id).fetch_optional(&state.pool).await
         .map_err(|e| { tracing::error!(error = %e, "load pool for expand failed"); ApiError::internal(trace) })?
         .ok_or_else(|| not_found(trace, "存储池"))?;
     let pool_id = row_str(&row, "id");
     let name = row_str(&row, "name");
     let current_topology = row_str(&row, "topology");
+    let mountpoint = row_str(&row, "mountpoint");
+    let fs_type = row_str(&row, "fs_type");
+    let fs_device = row_str(&row, "fs_device");
     let mut devices = pool_devices(&row);
     if body.confirm != name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于存储池名称")); }
-    let min = topology_minimum(&body.topology).ok_or_else(|| ApiError::field(trace, "topology", "扩容支持 stripe、mirror、raidz1、raidz2"))?;
-    if body.devices.len() < min { return Err(ApiError::field(trace, "devices", format!("{} 至少需要 {} 块磁盘", body.topology, min))); }
+    let allowed = match fs_type.as_str() {
+        "zfs" => ["stripe", "mirror", "raidz1", "raidz2"].contains(&body.topology.as_str()),
+        "btrfs" => ["single", "stripe", "raid0", "mirror", "raid1", "raid10", "raid5", "raid6"].contains(&body.topology.as_str()),
+        "ext4" => ["mirror", "raid1", "raid5", "raid10"].contains(&body.topology.as_str()),
+        _ => false,
+    };
+    if !allowed { return Err(ApiError::field(trace, "topology", format!("{fs_type} 存储池不支持该扩容策略"))); }
+    if body.devices.is_empty() || body.devices.len() > 32 { return Err(ApiError::field(trace, "devices", "一次扩容允许 1–32 块磁盘")); }
     let new_devices = body.devices.iter().map(|d| validate_device(&state, d, trace)).collect::<ApiResult<Vec<_>>>()?;
     let unique: std::collections::HashSet<_> = new_devices.iter().collect();
     if unique.len() != new_devices.len() { return Err(ApiError::field(trace, "devices", "设备不能重复")); }
-    let live = zpool_list(&state, trace).await?;
-    let live_pool = live.iter().find(|p| p["name"].as_str() == Some(name.as_str())).ok_or_else(|| conflict(trace, "存储池当前未导入或未在线"))?;
-    let health = live_pool["health"].as_str().unwrap_or("unknown").to_ascii_lowercase();
-    if health != "online" { return Err(conflict(trace, format!("存储池健康状态为 {health}，请先修复后再扩容"))); }
     let used_rows = sqlx::query("SELECT devices_json FROM storage_pools").fetch_all(&state.pool).await
         .map_err(|e| { tracing::error!(error = %e, "load pool devices failed"); ApiError::internal(trace) })?;
     for used in used_rows.iter().flat_map(pool_devices) {
         if new_devices.contains(&used) { return Err(conflict(trace, format!("设备 {used} 已被其他存储池使用"))); }
     }
     for dev in &new_devices { if device_mounted_or_swap(dev) { return Err(conflict(trace, format!("设备 {dev} 已挂载或用于 swap，请先卸载后再扩容"))); } }
-    let mut args = vec!["add".to_string(), name.clone()];
-    match body.topology.as_str() {
-        "mirror" => args.push("mirror".into()),
-        "raidz1" => args.push("raidz1".into()),
-        "raidz2" => args.push("raidz2".into()),
-        "stripe" => {}
-        _ => unreachable!(),
-    }
-    args.extend(new_devices.clone());
-    let out = priv_exec(&state, "zpool", &args, None, trace).await?;
-    if !out.ok { return Err(bad_cmd_error(trace, "扩容存储池", &out)); }
-    devices.extend(new_devices.clone());
-    let combined = if current_topology.is_empty() { body.topology.clone() } else { format!("{current_topology}+{}", body.topology) };
     let now = iso_now();
-    sqlx::query("UPDATE storage_pools SET devices_json = ?, topology = ?, updated_at = ? WHERE id = ?")
-        .bind(json!(devices).to_string()).bind(&combined).bind(&now).bind(&pool_id)
-        .execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "update expanded pool failed"); ApiError::internal(trace) })?;
-    audit_action(&state, &headers, &ctx, "storage.pool.expand", "storage_pool", Some(&name), json!({"topology": body.topology, "devices": new_devices})).await;
-    Ok(Json(json!({"expanded": true, "pool": name, "topology": body.topology, "devices": new_devices})))
+    match fs_type.as_str() {
+        "zfs" => {
+            let live = zpool_list(&state, trace).await?;
+            let live_pool = live.iter().find(|p| p["name"].as_str() == Some(name.as_str())).ok_or_else(|| conflict(trace, "存储池当前未导入或未在线"))?;
+            let health = live_pool["health"].as_str().unwrap_or("unknown").to_ascii_lowercase();
+            if health != "online" { return Err(conflict(trace, format!("存储池健康状态为 {health}，请先修复后再扩容"))); }
+            let mut args = vec!["add".to_string(), name.clone()];
+            match body.topology.as_str() {
+                "mirror" => args.push("mirror".into()),
+                "raidz1" => args.push("raidz1".into()),
+                "raidz2" => args.push("raidz2".into()),
+                "stripe" => {}
+                _ => unreachable!(),
+            }
+            args.extend(new_devices.clone());
+            let out = priv_exec(&state, "zpool", &args, None, trace).await?;
+            if !out.ok { return Err(bad_cmd_error(trace, "扩容存储池", &out)); }
+            devices.extend(new_devices.clone());
+            let combined = if current_topology.is_empty() { body.topology.clone() } else { format!("{current_topology}+{}", body.topology) };
+            sqlx::query("UPDATE storage_pools SET devices_json = ?, topology = ?, updated_at = ? WHERE id = ?")
+                .bind(json!(devices).to_string()).bind(&combined).bind(&now).bind(&pool_id)
+                .execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "update expanded pool failed"); ApiError::internal(trace) })?;
+            audit_action(&state, &headers, &ctx, "storage.pool.expand", "storage_pool", Some(&name), json!({"fs_type": "zfs", "topology": body.topology, "devices": new_devices})).await;
+            Ok(Json(json!({"expanded": true, "pool": name, "fs_type": "zfs", "topology": body.topology, "devices": new_devices})))
+        }
+        "btrfs" => {
+            if !fs_mount_active(&mountpoint) { return Err(conflict(trace, "Btrfs 存储池当前未挂载，无法在线扩容")); }
+            for dev in &new_devices {
+                let add = priv_exec(&state, "btrfs", &["device".into(), "add".into(), "-f".into(), dev.clone(), mountpoint.clone()], None, trace).await?;
+                if !add.ok {
+                    if devices.contains(dev) { devices.retain(|d| d != dev); }
+                    return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-BTRFS-EXPAND", "Btrfs 添加设备失败", format!("设备 {dev} 添加失败：{}", add.stderr.trim().chars().take(300).collect::<String>())));
+                }
+                devices.push(dev.clone());
+            }
+            let profile = match body.topology.as_str() { "stripe" => "raid0", "mirror" => "raid1", other => other };
+            let data_profile = match body.topology.as_str() { "raid5" | "raid6" => body.topology.as_str(), other => profile };
+            let combined = if current_topology.is_empty() { body.topology.clone() } else { format!("{current_topology}+{}", body.topology) };
+            sqlx::query("UPDATE storage_pools SET devices_json = ?, topology = ?, updated_at = ? WHERE id = ?")
+                .bind(json!(devices).to_string()).bind(&combined).bind(&now).bind(&pool_id)
+                .execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "update expanded pool failed"); ApiError::internal(trace) })?;
+            let bal = priv_exec(&state, "btrfs", &["balance".into(), "start".into(), "-dconvert".into(), data_profile.into(), "-mconvert".into(), profile.into(), mountpoint.clone()], None, trace).await;
+            let balance_ok = bal.as_ref().map(|o| o.ok).unwrap_or(false);
+            let balance_msg = bal.as_ref().map(|o| o.stderr.trim().chars().take(300).collect::<String>()).unwrap_or_default();
+            audit_action(&state, &headers, &ctx, "storage.pool.expand", "storage_pool", Some(&name), json!({"fs_type": "btrfs", "topology": body.topology, "devices": new_devices, "balance_ok": balance_ok})).await;
+            if !balance_ok {
+                return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-BTRFS-BALANCE", "设备已加入但 RAID 配置转换未完成", format!("新磁盘已加入存储池并可继续写入，但 RAID 配置转换失败（可能超出在线超时或空间不足）：{balance_msg}。可稍后在命令行执行 btrfs balance 完成转换")));
+            }
+            Ok(Json(json!({"expanded": true, "pool": name, "fs_type": "btrfs", "topology": body.topology, "devices": new_devices, "balance": true})))
+        }
+        _ => {
+            // ext4 仅 mdadm 软 RAID 支持在线扩容；单盘 ext4 不能扩容文件系统设备。
+            if !fs_device.starts_with("/dev/md/") { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-EXPAND-UNSUPPORTED", "ext4 单盘池不支持在线扩容", "ext4 单盘池无法在线扩容，请新建存储池并迁移数据")); }
+            let old_count = devices.len();
+            let mut add_args = vec!["--add".to_string(), fs_device.clone()];
+            add_args.extend(new_devices.clone());
+            let add = priv_exec(&state, "mdadm", &add_args, None, trace).await?;
+            if !add.ok { return Err(bad_cmd_error(trace, "向 mdadm 阵列添加磁盘", &add)); }
+            devices.extend(new_devices.clone());
+            let combined = if current_topology.is_empty() { body.topology.clone() } else { format!("{current_topology}+{}", body.topology) };
+            sqlx::query("UPDATE storage_pools SET devices_json = ?, topology = ?, updated_at = ? WHERE id = ?")
+                .bind(json!(devices).to_string()).bind(&combined).bind(&now).bind(&pool_id)
+                .execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "update expanded pool failed"); ApiError::internal(trace) })?;
+            let grow = priv_exec(&state, "mdadm", &["--grow".into(), fs_device.clone(), "--raid-devices".into(), (old_count + new_devices.len()).to_string()], None, trace).await?;
+            if !grow.ok {
+                return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-MDADM-GROW", "磁盘已加入但阵列扩容失败", format!("磁盘已加入阵列，但 mdadm --grow 失败：{}；阵列仍在重建/同步，完成后可手工 resize2fs", grow.stderr.trim().chars().take(300).collect::<String>())));
+            }
+            let resize = priv_exec(&state, "resize2fs", &[fs_device.clone()], None, trace).await;
+            let resized = resize.as_ref().map(|o| o.ok).unwrap_or(false);
+            let resize_msg = resize.as_ref().map(|o| o.stderr.trim().chars().take(300).collect::<String>()).unwrap_or_default();
+            audit_action(&state, &headers, &ctx, "storage.pool.expand", "storage_pool", Some(&name), json!({"fs_type": "ext4", "topology": body.topology, "devices": new_devices, "resized": resized})).await;
+            if !resized { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-EXT4-RESIZE", "阵列已扩容但 ext4 文件系统尚未扩容", format!("阵列已扩容，但 resize2fs 失败（可能仍在 reshape）：{resize_msg}。reshape 完成后执行 resize2fs {fs_device} 即可生效"))); }
+            Ok(Json(json!({"expanded": true, "pool": name, "fs_type": "ext4", "topology": body.topology, "devices": new_devices, "resized": true})))
+        }
+    }
 }
 
 pub async fn replace_pool_device(
@@ -713,12 +902,15 @@ pub async fn replace_pool_device(
 ) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.manage")?;
-    let row = sqlx::query("SELECT id, name, devices_json FROM storage_pools WHERE id = ? OR name = ?")
+    let row = sqlx::query("SELECT id, name, devices_json, mountpoint, COALESCE(fs_type,'zfs') AS fs_type, fs_device FROM storage_pools WHERE id = ? OR name = ?")
         .bind(&id).bind(&id).fetch_optional(&state.pool).await
         .map_err(|e| { tracing::error!(error = %e, "load pool for replace failed"); ApiError::internal(trace) })?
         .ok_or_else(|| not_found(trace, "存储池"))?;
     let pool_id = row_str(&row, "id");
     let name = row_str(&row, "name");
+    let mountpoint = row_str(&row, "mountpoint");
+    let fs_type = row_str(&row, "fs_type");
+    let fs_device = row_str(&row, "fs_device");
     let mut devices = pool_devices(&row);
     if body.confirm != name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于存储池名称")); }
     let requested_old = if body.old_device.starts_with('/') { body.old_device.clone() } else { format!("/dev/{}", body.old_device) };
@@ -732,15 +924,32 @@ pub async fn replace_pool_device(
         if used == new_device { return Err(conflict(trace, format!("设备 {new_device} 已被其他存储池使用"))); }
     }
     if device_mounted_or_swap(&new_device) { return Err(conflict(trace, format!("设备 {new_device} 已挂载或用于 swap，请先卸载后再替换"))); }
-    let out = priv_exec(&state, "zpool", &["replace".into(), name.clone(), old_device.clone(), new_device.clone()], None, trace).await?;
-    if !out.ok { return Err(bad_cmd_error(trace, "替换存储池磁盘", &out)); }
+    let state_label = match fs_type.as_str() {
+        "zfs" => {
+            let out = priv_exec(&state, "zpool", &["replace".into(), name.clone(), old_device.clone(), new_device.clone()], None, trace).await?;
+            if !out.ok { return Err(bad_cmd_error(trace, "替换存储池磁盘", &out)); }
+            "resilvering"
+        }
+        "btrfs" => {
+            if !fs_mount_active(&mountpoint) { return Err(conflict(trace, "Btrfs 存储池当前未挂载，无法替换磁盘")); }
+            let out = priv_exec(&state, "btrfs", &["replace".into(), "start".into(), old_device.clone(), new_device.clone(), mountpoint.clone()], None, trace).await?;
+            if !out.ok { return Err(bad_cmd_error(trace, "启动 Btrfs 磁盘替换", &out)); }
+            "replacing"
+        }
+        _ => {
+            if !fs_device.starts_with("/dev/md/") { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-REPLACE-UNSUPPORTED", "ext4 单盘池不支持在线替换磁盘", "ext4 单盘池无法在线替换磁盘，请先备份数据后重建存储池")); }
+            let out = priv_exec(&state, "mdadm", &["--manage".into(), fs_device.clone(), "--replace".into(), old_device.clone(), "--with".into(), new_device.clone()], None, trace).await?;
+            if !out.ok { return Err(bad_cmd_error(trace, "替换 mdadm 阵列磁盘", &out)); }
+            "recovering"
+        }
+    };
     devices = devices.into_iter().map(|d| if d == old_device { new_device.clone() } else { d }).collect();
     let now = iso_now();
     sqlx::query("UPDATE storage_pools SET devices_json = ?, updated_at = ? WHERE id = ?")
         .bind(json!(devices).to_string()).bind(&now).bind(&pool_id)
         .execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "update replaced pool failed"); ApiError::internal(trace) })?;
-    audit_action(&state, &headers, &ctx, "storage.pool.replace", "storage_pool", Some(&name), json!({"old_device": old_device, "new_device": new_device})).await;
-    Ok(Json(json!({"replaced": true, "pool": name, "old_device": old_device, "new_device": new_device, "state": "resilvering"})))
+    audit_action(&state, &headers, &ctx, "storage.pool.replace", "storage_pool", Some(&name), json!({"fs_type": fs_type, "old_device": old_device, "new_device": new_device})).await;
+    Ok(Json(json!({"replaced": true, "pool": name, "fs_type": fs_type, "old_device": old_device, "new_device": new_device, "state": state_label})))
 }
 
 pub async fn evaluate_pool_health(state: &AppState) {
@@ -797,6 +1006,18 @@ pub async fn evaluate_pool_health(state: &AppState) {
     evaluate_dataset_quota(state).await;
 }
 
+async fn btrfs_subvolume_used(state: &AppState, pool: &str, ds: &str) -> Option<u64> {
+    let mount = format!("/mnt/{pool}/{ds}");
+    let out = priv_exec(state, "btrfs", &["inspect-internal".into(), "rootid".into(), mount], None, "btrfs-quota").await.ok().filter(|o| o.ok)?;
+    let rootid: u64 = out.stdout.trim().parse().ok()?;
+    let q = priv_exec(state, "btrfs", &["qgroup".into(), "show".into(), "--raw".into(), format!("/mnt/{pool}")], None, "btrfs-quota").await.ok().filter(|o| o.ok)?;
+    for line in q.stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 && cols[0] == format!("0/{rootid}") { return cols[1].parse().ok(); }
+    }
+    None
+}
+
 /// 数据集配额使用率告警：配额是空间治理的硬上限，超过 85% 预警、95% 严重告警。
 pub async fn evaluate_dataset_quota(state: &AppState) {
     let out = match priv_exec(state, "zfs", &["list".into(), "-Hp".into(), "-t".into(), "filesystem".into(), "-o".into(), "name,used".into()], None, "monitor-dataset-quota").await {
@@ -815,7 +1036,11 @@ pub async fn evaluate_dataset_quota(state: &AppState) {
     };
     for row in rows {
         let zfs_name = format!("{}/{}", row_str(&row, "pool_id"), row_str(&row, "name"));
-        let Some(used) = used_map.get(&zfs_name).copied() else { continue; };
+        let fs_type = dataset_fs_type(state, &row_str(&row, "id")).await;
+        let used_opt = if fs_type == "zfs" { used_map.get(&zfs_name).copied() } else if fs_type == "btrfs" {
+            btrfs_subvolume_used(state, &row_str(&row, "pool_id"), &row_str(&row, "name")).await
+        } else { None };
+        let Some(used) = used_opt else { continue; };
         let quota = row.try_get::<i64, _>("quota_bytes").unwrap_or(0).max(1) as f64;
         let pct = used as f64 / quota * 100.0;
         let resource_id = row_str(&row, "id");
@@ -911,22 +1136,48 @@ pub async fn stop_scrub(State(state): State<AppState>, Extension(req): Extension
 pub async fn export_pool(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.manage")?;
-    let (_, name, _, _) = pool_row(&state, &id, trace).await?;
-    let out = priv_exec(&state, "zpool", &["export".into(), name.clone()], None, trace).await?;
-    if !out.ok { return Err(bad_cmd_error(trace, "导出存储池", &out)); }
-    audit_action(&state, &headers, &ctx, "storage.pool.export", "storage_pool", Some(&name), json!({})).await;
-    Ok(Json(json!({"exported": true, "name": name})))
+    let (pool_id, name, _, mountpoint) = pool_row(&state, &id, trace).await?;
+    let (fs_type, fs_device) = pool_fs_info(&state, &name).await;
+    if fs_type == "zfs" {
+        let out = priv_exec(&state, "zpool", &["export".into(), name.clone()], None, trace).await?;
+        if !out.ok { return Err(bad_cmd_error(trace, "导出存储池", &out)); }
+    } else {
+        if fs_mount_active(&mountpoint) {
+            let out = priv_exec(&state, "umount", &[mountpoint.clone()], None, trace).await?;
+            if !out.ok { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-POOL-BUSY", "存储池仍在使用中", format!("卸载 {mountpoint} 失败：{}", out.stderr.trim().chars().take(300).collect::<String>()))); }
+        }
+        if fs_type == "btrfs" { let _ = priv_exec(&state, "btrfs", &["device".into(), "scan".into()], None, trace).await; }
+        if fs_type == "ext4" && fs_device.starts_with("/dev/md/") { let _ = priv_exec(&state, "mdadm", &["--stop".into(), fs_device.clone()], None, trace).await; }
+        let now = iso_now();
+        let _ = sqlx::query("UPDATE storage_pools SET status = 'offline', updated_at = ? WHERE id = ?").bind(&now).bind(&pool_id).execute(&state.pool).await;
+    }
+    audit_action(&state, &headers, &ctx, "storage.pool.export", "storage_pool", Some(&name), json!({"fs_type": fs_type})).await;
+    Ok(Json(json!({"exported": true, "name": name, "fs_type": fs_type})))
 }
 
 pub async fn import_pool(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.manage")?;
-    let (_, name, _, _) = pool_row(&state, &id, trace).await?;
-    let out = priv_exec(&state, "zpool", &["import".into(), name.clone()], None, trace).await?;
-    if !out.ok { return Err(bad_cmd_error(trace, "导入存储池", &out)); }
-    audit_action(&state, &headers, &ctx, "storage.pool.import", "storage_pool", Some(&name), json!({})).await;
-    Ok(Json(json!({"imported": true, "name": name})))
+    let (pool_id, name, _, mountpoint) = pool_row(&state, &id, trace).await?;
+    let (fs_type, fs_device) = pool_fs_info(&state, &name).await;
+    if fs_type == "zfs" {
+        let out = priv_exec(&state, "zpool", &["import".into(), name.clone()], None, trace).await?;
+        if !out.ok { return Err(bad_cmd_error(trace, "导入存储池", &out)); }
+    } else {
+        let row = sqlx::query("SELECT devices_json FROM storage_pools WHERE id = ?").bind(&pool_id).fetch_optional(&state.pool).await.map_err(|_| internal_err(trace))?.ok_or_else(|| not_found(trace, "存储池"))?;
+        let devices = pool_devices(&row);
+        if fs_type == "btrfs" { let _ = priv_exec(&state, "btrfs", &["device".into(), "scan".into()], None, trace).await; }
+        if fs_type == "ext4" && fs_device.starts_with("/dev/md/") { let _ = priv_exec(&state, "mdadm", &["--assemble".into(), "--scan".into()], None, trace).await; }
+        let mounted = ensure_fs_pool_mounted(&state, &name, &fs_type, &fs_device, &devices, trace).await?;
+        if !mounted { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-POOL-IMPORT", "导入存储池失败", "无法挂载存储池设备，请检查磁盘是否在线")); }
+        if fs_type == "ext4" && fs_device.starts_with("/dev/md/") { let _ = priv_exec(&state, "resize2fs", &[fs_device.clone()], None, trace).await; }
+        let now = iso_now();
+        let _ = sqlx::query("UPDATE storage_pools SET status = 'online', updated_at = ? WHERE id = ?").bind(&now).bind(&pool_id).execute(&state.pool).await;
+    }
+    audit_action(&state, &headers, &ctx, "storage.pool.import", "storage_pool", Some(&name), json!({"fs_type": fs_type})).await;
+    Ok(Json(json!({"imported": true, "name": name, "fs_type": fs_type})))
 }
+fn internal_err(trace: &str) -> ApiError { ApiError::internal(trace) }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1237,6 +1488,9 @@ pub async fn delete_dataset(
     let (fs_type, _) = pool_fs_info(&state, &pool).await;
     if fs_type == "btrfs" {
         let mount_path = format!("/mnt/{pool}/{name}");
+        for snap in list_fs_snapshot_names(&state, &id).await {
+            let _ = delete_fs_snapshot(&state, &id, &snap, trace).await;
+        }
         let _ = priv_exec(&state, "btrfs", &["property".into(), "set".into(), "-ts".into(), mount_path.clone(), "ro".into(), "false".into()], None, trace).await;
         let out = priv_exec(&state, "btrfs", &["subvolume".into(), "delete".into(), mount_path], None, trace).await?;
         if !out.ok { return Err(bad_cmd_error(trace, "删除 Btrfs 子卷", &out)); }
@@ -1262,17 +1516,19 @@ pub async fn list_snapshots(State(state): State<AppState>, Extension(req): Exten
     let (id, pool, name, _) = dataset_row(&state, &id, trace).await?;
     let rows = sqlx::query("SELECT id, name, created_at, immutable, immutable_until, immutable_set_at FROM storage_snapshots WHERE dataset_id = ? ORDER BY created_at DESC").bind(&id)
         .fetch_all(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "list snapshots failed"); ApiError::internal(trace) })?;
-    let live_out = priv_exec(&state, "zfs", &["list".into(), "-Hp".into(), "-t".into(), "snapshot".into(), "-o".into(), "name,used,creation".into(), format!("{pool}/{name}@*")], None, trace).await.ok().filter(|o| o.ok);
-    let live_set: std::collections::HashSet<String> = live_out.map(|o| o.stdout.lines().filter_map(|l| l.split('\t').next().map(str::to_string)).collect()).unwrap_or_default();
+    let fs_type = dataset_fs_type(&state, &id).await;
+    let live_set: std::collections::HashSet<String> = list_fs_snapshot_names(&state, &id).await.into_iter().collect();
+    let _ = (&pool, &name);
     let items: Vec<Value> = rows.into_iter().map(|row| {
         let sname = row_str(&row, "name");
+        let live = if fs_type == "btrfs" { live_set.contains(&sname) } else { live_set.contains(&format!("{pool}/{name}@{sname}")) };
         json!({"id": row_str(&row, "id"), "name": sname, "full_name": format!("{pool}/{name}@{sname}"),
-            "created_at": row_str(&row, "created_at"), "available": live_set.contains(&format!("{pool}/{name}@{sname}")),
+            "created_at": row_str(&row, "created_at"), "available": live,
             "immutable": row.try_get::<i64, _>("immutable").unwrap_or(0) != 0,
             "immutable_until": row_opt_str(&row, "immutable_until"),
             "immutable_set_at": row_opt_str(&row, "immutable_set_at")})
     }).collect();
-    Ok(Json(json!({"dataset_id": id, "items": items})))
+    Ok(Json(json!({"dataset_id": id, "fs_type": fs_type, "supports_snapshots": fs_type != "ext4", "items": items})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1282,52 +1538,33 @@ pub struct CreateSnapshotReq { pub name: String, #[serde(default)] pub immutable
 pub async fn create_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<CreateSnapshotReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.operate")?;
-    let (id, pool, name, _) = dataset_row(&state, &id, trace).await?;
+    let (id, _pool, _name, _) = dataset_row(&state, &id, trace).await?;
     if !valid_name(&body.name, 80) || body.name.contains('@') { return Err(ApiError::field(trace, "name", "快照名称不合法")); }
     if !(0..=3650).contains(&body.immutable_days) { return Err(ApiError::field(trace, "immutable_days", "不可变保留天数允许 0–3650")); }
-    let full = format!("{pool}/{name}@{}", body.name);
-    let out = priv_exec(&state, "zfs", &["snapshot".into(), full.clone()], None, trace).await?;
-    if !out.ok { return Err(bad_cmd_error(trace, "创建快照", &out)); }
-    let now = iso_now(); let sid = new_id();
-    sqlx::query("INSERT INTO storage_snapshots (id, dataset_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(dataset_id, name) DO UPDATE SET created_at = excluded.created_at, updated_at = excluded.updated_at")
-        .bind(&sid).bind(&id).bind(&body.name).bind(&now).bind(&now).execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "insert snapshot failed"); ApiError::internal(trace) })?;
-    let mut immutable_until: Option<String> = None;
-    if body.immutable_days > 0 {
-        let hold = priv_exec(&state, "zfs", &["hold".into(), "linas-worm".into(), full.clone()], None, trace).await?;
-        if !hold.ok {
-            let _ = priv_exec(&state, "zfs", &["destroy".into(), full.clone()], None, trace).await;
-            let _ = sqlx::query("DELETE FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(&id).bind(&body.name).execute(&state.pool).await;
-            return Err(bad_cmd_error(trace, "设置快照不可变保留", &hold));
-        }
-        let set_at = Utc::now();
-        let until = (set_at + ChronoDuration::days(body.immutable_days)).to_rfc3339_opts(SecondsFormat::Millis, true);
-        let set_at_s = set_at.to_rfc3339_opts(SecondsFormat::Millis, true);
-        let _ = sqlx::query("UPDATE storage_snapshots SET immutable = 1, immutable_until = ?, immutable_set_at = ?, updated_at = ? WHERE dataset_id = ? AND name = ?")
-            .bind(&until).bind(&set_at_s).bind(&set_at_s).bind(&id).bind(&body.name).execute(&state.pool).await;
-        immutable_until = Some(until);
-    }
-    audit_action(&state, &headers, &ctx, "storage.snapshot.create", "storage_snapshot", Some(&full), json!({"immutable_days": body.immutable_days})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id": sid, "name": body.name, "full_name": full, "created_at": now, "immutable": body.immutable_days > 0, "immutable_until": immutable_until}))))
+    let (full, sid, immutable_until) = make_dataset_snapshot(&state, &id, &body.name, body.immutable_days, trace).await?;
+    let fs_type = dataset_fs_type(&state, &id).await;
+    audit_action(&state, &headers, &ctx, "storage.snapshot.create", "storage_snapshot", Some(&full), json!({"immutable_days": body.immutable_days, "fs_type": fs_type})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": sid, "name": body.name, "full_name": full, "fs_type": fs_type, "created_at": iso_now(), "immutable": body.immutable_days > 0, "immutable_until": immutable_until}))))
 }
 
-async fn snapshot_row(state: &AppState, id: &str, trace: &str) -> ApiResult<(String, String, String)> {
-    let row = sqlx::query("SELECT s.id, s.name, d.pool_id || '/' || d.name AS zfs FROM storage_snapshots s JOIN storage_datasets d ON d.id = s.dataset_id WHERE s.id = ?")
+struct SnapshotCtx { id: String, name: String, zfs: String, dataset_id: String, pool: String, ds_name: String, fs_type: String }
+async fn snapshot_row(state: &AppState, id: &str, trace: &str) -> ApiResult<SnapshotCtx> {
+    let row = sqlx::query("SELECT s.id, s.dataset_id, s.name, d.pool_id || '/' || d.name AS zfs, d.pool_id, d.name AS ds_name, COALESCE(p.fs_type, 'zfs') AS fs_type FROM storage_snapshots s JOIN storage_datasets d ON d.id = s.dataset_id LEFT JOIN storage_pools p ON p.name = d.pool_id WHERE s.id = ?")
         .bind(id).fetch_optional(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "load snapshot failed"); ApiError::internal(trace) })?
         .ok_or_else(|| not_found(trace, "快照"))?;
-    Ok((row_str(&row, "id"), row_str(&row, "name"), row_str(&row, "zfs")))
+    Ok(SnapshotCtx { id: row_str(&row, "id"), name: row_str(&row, "name"), zfs: row_str(&row, "zfs"), dataset_id: row_str(&row, "dataset_id"), pool: row_str(&row, "pool_id"), ds_name: row_str(&row, "ds_name"), fs_type: row_str(&row, "fs_type") })
 }
 
 pub async fn delete_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.operate")?;
-    let (id, name, zfs) = snapshot_row(&state, &id, trace).await?;
-    let immutable: i64 = sqlx::query_scalar("SELECT immutable FROM storage_snapshots WHERE id = ?").bind(&id).fetch_one(&state.pool).await.unwrap_or(0);
+    let sc = snapshot_row(&state, &id, trace).await?;
+    let immutable: i64 = sqlx::query_scalar("SELECT immutable FROM storage_snapshots WHERE id = ?").bind(&sc.id).fetch_one(&state.pool).await.unwrap_or(0);
     if immutable != 0 { return Err(conflict(trace, "该快照受 WORM 不可变保护，需保留期到期并释放锁后才能删除")); }
-    let full = format!("{zfs}@{name}");
-    let out = priv_exec(&state, "zfs", &["destroy".into(), full.clone()], None, trace).await?;
-    if !out.ok { return Err(bad_cmd_error(trace, "删除快照", &out)); }
-    sqlx::query("DELETE FROM storage_snapshots WHERE id = ?").bind(&id).execute(&state.pool).await.ok();
-    audit_action(&state, &headers, &ctx, "storage.snapshot.delete", "storage_snapshot", Some(&full), json!({})).await;
+    delete_fs_snapshot(&state, &sc.dataset_id, &sc.name, trace).await?;
+    sqlx::query("DELETE FROM storage_snapshots WHERE id = ?").bind(&sc.id).execute(&state.pool).await.ok();
+    let full = format!("{}@{}", sc.zfs, sc.name);
+    audit_action(&state, &headers, &ctx, "storage.snapshot.delete", "storage_snapshot", Some(&full), json!({"fs_type": sc.fs_type})).await;
     Ok(Json(json!({"deleted": true, "full_name": full})))
 }
 
@@ -1342,22 +1579,25 @@ pub struct HoldSnapshotReq {
 pub async fn hold_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<HoldSnapshotReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.manage")?;
-    let (id, name, zfs) = snapshot_row(&state, &id, trace).await?;
-    if body.confirm != name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
+    let sc = snapshot_row(&state, &id, trace).await?;
+    if body.confirm != sc.name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
     if body.days == 0 || body.days > 3650 { return Err(ApiError::field(trace, "days", "保留天数必须在 1–3650 天之间")); }
-    let immutable: i64 = sqlx::query_scalar("SELECT immutable FROM storage_snapshots WHERE id = ?").bind(&id).fetch_one(&state.pool).await.unwrap_or(0);
+    let immutable: i64 = sqlx::query_scalar("SELECT immutable FROM storage_snapshots WHERE id = ?").bind(&sc.id).fetch_one(&state.pool).await.unwrap_or(0);
     if immutable != 0 { return Err(conflict(trace, "该快照已处于 WORM 不可变保留状态")); }
-    let full = format!("{zfs}@{name}");
-    let out = priv_exec(&state, "zfs", &["hold".into(), "linas-worm".into(), full.clone()], None, trace).await?;
-    if !out.ok { return Err(bad_cmd_error(trace, "设置不可变快照", &out)); }
+    if sc.fs_type == "ext4" { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SNAP-UNSUPPORTED", "ext4 不支持快照", "ext4 数据集不支持快照与不可变保留")); }
+    let full = format!("{}@{}", sc.zfs, sc.name);
+    if sc.fs_type == "zfs" {
+        let out = priv_exec(&state, "zfs", &["hold".into(), "linas-worm".into(), full.clone()], None, trace).await?;
+        if !out.ok { return Err(bad_cmd_error(trace, "设置不可变快照", &out)); }
+    }
     let now = Utc::now();
     let set_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
     let until = (now + ChronoDuration::days(body.days as i64)).to_rfc3339_opts(SecondsFormat::Millis, true);
     sqlx::query("UPDATE storage_snapshots SET immutable = 1, immutable_until = ?, immutable_set_at = ?, updated_at = ? WHERE id = ?")
-        .bind(&until).bind(&set_at).bind(&set_at).bind(&id).execute(&state.pool).await
+        .bind(&until).bind(&set_at).bind(&set_at).bind(&sc.id).execute(&state.pool).await
         .map_err(|e| { tracing::error!(error = %e, "update snapshot hold failed"); ApiError::internal(trace) })?;
-    audit_action(&state, &headers, &ctx, "storage.snapshot.hold", "storage_snapshot", Some(&full), json!({"days": body.days, "immutable_until": until})).await;
-    Ok(Json(json!({"held": true, "full_name": full, "days": body.days, "immutable_until": until})))
+    audit_action(&state, &headers, &ctx, "storage.snapshot.hold", "storage_snapshot", Some(&full), json!({"days": body.days, "immutable_until": until, "fs_type": sc.fs_type})).await;
+    Ok(Json(json!({"held": true, "full_name": full, "days": body.days, "immutable_until": until, "fs_type": sc.fs_type})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1370,9 +1610,9 @@ pub struct ReleaseSnapshotReq {
 pub async fn release_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<ReleaseSnapshotReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.manage")?;
-    let (id, name, zfs) = snapshot_row(&state, &id, trace).await?;
-    if body.confirm != name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
-    let row = sqlx::query("SELECT immutable, immutable_until FROM storage_snapshots WHERE id = ?").bind(&id)
+    let sc = snapshot_row(&state, &id, trace).await?;
+    if body.confirm != sc.name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
+    let row = sqlx::query("SELECT immutable, immutable_until FROM storage_snapshots WHERE id = ?").bind(&sc.id)
         .fetch_optional(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "load snapshot hold failed"); ApiError::internal(trace) })?
         .ok_or_else(|| not_found(trace, "快照"))?;
     if row.try_get::<i64, _>("immutable").unwrap_or(0) == 0 { return Err(conflict(trace, "该快照未设置 WORM 不可变保留")); }
@@ -1381,15 +1621,17 @@ pub async fn release_snapshot(State(state): State<AppState>, Extension(req): Ext
     if Utc::now() < until {
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-LOCKED", "不可变快照仍在保留期内", format!("保留期至 {until_raw}，到期后才能释放 WORM 锁")));
     }
-    let full = format!("{zfs}@{name}");
-    let out = priv_exec(&state, "zfs", &["release".into(), "linas-worm".into(), full.clone()], None, trace).await?;
-    if !out.ok { return Err(bad_cmd_error(trace, "释放不可变快照", &out)); }
+    let full = format!("{}@{}", sc.zfs, sc.name);
+    if sc.fs_type == "zfs" {
+        let out = priv_exec(&state, "zfs", &["release".into(), "linas-worm".into(), full.clone()], None, trace).await?;
+        if !out.ok { return Err(bad_cmd_error(trace, "释放不可变快照", &out)); }
+    }
     let now = iso_now();
     sqlx::query("UPDATE storage_snapshots SET immutable = 0, immutable_until = NULL, immutable_set_at = NULL, updated_at = ? WHERE id = ?")
-        .bind(&now).bind(&id).execute(&state.pool).await
+        .bind(&now).bind(&sc.id).execute(&state.pool).await
         .map_err(|e| { tracing::error!(error = %e, "update snapshot release failed"); ApiError::internal(trace) })?;
-    audit_action(&state, &headers, &ctx, "storage.snapshot.release", "storage_snapshot", Some(&full), json!({"released_at": now})).await;
-    Ok(Json(json!({"released": true, "full_name": full})))
+    audit_action(&state, &headers, &ctx, "storage.snapshot.release", "storage_snapshot", Some(&full), json!({"released_at": now, "fs_type": sc.fs_type})).await;
+    Ok(Json(json!({"released": true, "full_name": full, "fs_type": sc.fs_type, "readonly_preserved": sc.fs_type == "btrfs"})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1399,18 +1641,127 @@ pub struct RollbackReq { #[serde(default)] pub confirm: String, #[serde(default)
 pub async fn rollback_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<RollbackReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.operate")?;
-    let (_, name, zfs) = snapshot_row(&state, &id, trace).await?;
-    if body.confirm != name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
-    let full = format!("{zfs}@{name}");
-    // 默认不带 -r：如果存在更新的快照，ZFS 会拒绝并返回冲突提示；用户明确选择 force 且确认快照名后才销毁更新快照。
-    let mut args = vec!["rollback".to_string()];
-    if body.force { args.push("-r".into()); }
-    args.push(full.clone());
-    let out = priv_exec(&state, "zfs", &args, None, trace).await?;
-    if !out.ok {
-        let detail = if body.force { out.stderr.trim().to_string() } else { format!("回滚失败（若存在更新的快照需先处理，或确认强制回滚）：{}", out.stderr.trim()) };
-        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-ROLLBACK", "快照回滚失败", detail));
+    let sc = snapshot_row(&state, &id, trace).await?;
+    if body.confirm != sc.name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
+    let full = format!("{}@{}", sc.zfs, sc.name);
+    if sc.fs_type == "ext4" { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-SNAP-UNSUPPORTED", "ext4 不支持快照回滚", "ext4 数据集不支持快照回滚")); }
+    if sc.fs_type == "zfs" {
+        let mut args = vec!["rollback".to_string()];
+        if body.force { args.push("-r".into()); }
+        args.push(full.clone());
+        let out = priv_exec(&state, "zfs", &args, None, trace).await?;
+        if !out.ok {
+            let detail = if body.force { out.stderr.trim().to_string() } else { format!("回滚失败（若存在更新的快照需先处理，或确认强制回滚）：{}", out.stderr.trim()) };
+            return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-ROLLBACK", "快照回滚失败", detail));
+        }
+    } else {
+        // Btrfs：把当前子卷移到临时路径保留现场，再从只读快照创建可写子卷；存在更新快照且未 force 时拒绝。
+        let snap_path = btrfs_snap_path(&sc.pool, &sc.ds_name, &sc.name);
+        if !Path::new(&snap_path).exists() { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-MISSING", "快照不在磁盘上", "Btrfs 快照子卷不存在，可能已被外部删除")); }
+        let target_created: String = sqlx::query_scalar("SELECT created_at FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(&sc.dataset_id).bind(&sc.name).fetch_optional(&state.pool).await.ok().flatten().unwrap_or_default();
+        let newer_names: Vec<String> = if target_created.is_empty() { vec![] } else {
+            sqlx::query_scalar("SELECT name FROM storage_snapshots WHERE dataset_id = ? AND name != ? AND created_at > ? ORDER BY created_at ASC")
+                .bind(&sc.dataset_id).bind(&sc.name).bind(&target_created).fetch_all(&state.pool).await.unwrap_or_default()
+        };
+        if !newer_names.is_empty() && !body.force {
+            return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-ROLLBACK", "存在更新的快照", format!("存在更新的快照：{}。如需回滚并丢弃它们请勾选强制回滚", newer_names.join("、"))));
+        }
+        let row = sqlx::query("SELECT mount_path, compression FROM storage_datasets WHERE id = ?").bind(&sc.dataset_id).fetch_one(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
+        let mount_path = row_str(&row, "mount_path"); let compression = row_str(&row, "compression");
+        let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        let old_tmp = format!("/mnt/{}/.rollback-{}-{}", sc.pool, sc.ds_name, ts);
+        let mv = priv_exec(&state, "mv", &[mount_path.clone(), old_tmp.clone()], None, trace).await?;
+        if !mv.ok { return Err(bad_cmd_error(trace, "移出当前子卷", &mv)); }
+        let snap = priv_exec(&state, "btrfs", &["subvolume".into(), "snapshot".into(), snap_path.clone(), mount_path.clone()], None, trace).await?;
+        if !snap.ok {
+            let _ = priv_exec(&state, "mv", &[old_tmp.clone(), mount_path.clone()], None, trace).await;
+            return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-ROLLBACK", "快照回滚失败", snap.stderr.trim().chars().take(400).collect::<String>()));
+        }
+        let _ = priv_exec(&state, "chown", &["985:985".into(), mount_path.clone()], None, trace).await;
+        if let Some(prop) = btrfs_compression(&compression) { if prop != "none" { let _ = priv_exec(&state, "btrfs", &["property".into(), "set".into(), "-ts".into(), mount_path.clone(), "compression".into(), prop.into()], None, trace).await; } }
+        let _ = priv_exec(&state, "btrfs", &["subvolume".into(), "delete".into(), old_tmp], None, trace).await;
+        for n in &newer_names {
+            let p = btrfs_snap_path(&sc.pool, &sc.ds_name, n);
+            if Path::new(&p).exists() { let _ = priv_exec(&state, "btrfs", &["subvolume".into(), "delete".into(), p], None, trace).await; }
+            let _ = sqlx::query("DELETE FROM storage_snapshots WHERE dataset_id = ? AND name = ?").bind(&sc.dataset_id).bind(n).execute(&state.pool).await;
+        }
     }
-    audit_action(&state, &headers, &ctx, "storage.snapshot.rollback", "storage_snapshot", Some(&full), json!({"force": body.force})).await;
-    Ok(Json(json!({"rolled_back": true, "full_name": full, "force": body.force})))
+    audit_action(&state, &headers, &ctx, "storage.snapshot.rollback", "storage_snapshot", Some(&full), json!({"force": body.force, "fs_type": sc.fs_type})).await;
+    Ok(Json(json!({"rolled_back": true, "full_name": full, "force": body.force, "fs_type": sc.fs_type})))
+}
+
+// ---------------- Btrfs 离线去重（duperemove） ----------------
+
+#[derive(Debug, Serialize)]
+pub struct DedupJobView { pub id: String, pub dataset_id: String, pub status: String, pub output_tail: String, pub error: String, pub created_at: String, pub started_at: String, pub finished_at: Option<String> }
+
+fn dedup_job_json(r: &sqlx::sqlite::SqliteRow) -> Value {
+    json!({
+        "id": row_str(r, "id"), "dataset_id": row_str(r, "dataset_id"), "status": row_str(r, "status"),
+        "output_tail": row_str(r, "output_tail"), "error": row_str(r, "error"),
+        "created_by": row_str(r, "created_by"), "created_at": row_str(r, "created_at"),
+        "started_at": row_str(r, "started_at"), "finished_at": row_opt_str(r, "finished_at")
+    })
+}
+
+async fn execute_dedup_job(state: AppState, job_id: String, mount_path: String) {
+    let trace = "dedup-worker";
+    let result = tokio::time::timeout(std::time::Duration::from_secs(12 * 3600), async {
+        tokio::process::Command::new("duperemove").args(["-dr", "-q", &mount_path]).output().await
+    }).await;
+    let now = iso_now();
+    let (status, error, tail) = match result {
+        Err(_) => ("failed", "duperemove 执行超时（12 小时）".to_string(), String::new()),
+        Ok(Err(e)) => ("failed", format!("无法启动 duperemove：{e}"), String::new()),
+        Ok(Ok(out)) => {
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let tail: String = text.chars().rev().take(4000).collect::<String>().chars().rev().collect();
+            if out.status.success() { ("success", String::new(), tail) } else { ("failed", format!("duperemove 退出码 {:?}：{}", out.status.code(), text.chars().rev().take(500).collect::<String>().chars().rev().collect::<String>()), tail) }
+        }
+    };
+    let _ = sqlx::query("UPDATE storage_dedup_jobs SET status = ?, error = ?, output_tail = ?, finished_at = ?, updated_at = ? WHERE id = ?")
+        .bind(status).bind(error.chars().take(1000).collect::<String>()).bind(tail).bind(&now).bind(&now).bind(&job_id).execute(&state.pool).await;
+    tracing::info!(job = %job_id, status, "btrfs dedup job finished");
+    let _ = trace;
+}
+
+pub async fn start_dataset_dedup(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let trace = &req.0;
+    require_cap(&ctx, trace, "storage.operate")?;
+    let (ds_id, pool, name, mount_path) = dataset_row(&state, &id, trace).await?;
+    let fs_type = dataset_fs_type(&state, &ds_id).await;
+    match fs_type.as_str() {
+        "btrfs" => {}
+        "zfs" => return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DEDUP-NOT-NEEDED", "ZFS 无需离线去重", "ZFS 数据集通过 dedup 属性在写入时在线去重，不需要 duperemove")),
+        _ => return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DEDUP-UNSUPPORTED", "ext4 不支持去重", "ext4 没有原生的块级去重能力，也无法安全执行离线重删；请使用 ZFS（写入时去重）或 Btrfs（duperemove 离线去重）")),
+    }
+    let available = tokio::process::Command::new("duperemove").arg("--help").output().await.map(|o| o.status.success() || !o.stderr.is_empty()).unwrap_or(false);
+    if !available { return Err(ApiError::new(trace, StatusCode::PRECONDITION_FAILED, "LINAS-TOOL-MISSING", "缺少 duperemove", "系统未安装 duperemove，无法执行 Btrfs 去重；请先安装 duperemove 软件包")); }
+    let running: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM storage_dedup_jobs WHERE dataset_id = ? AND status = 'running'").bind(&ds_id).fetch_one(&state.pool).await.unwrap_or(0);
+    if running > 0 { return Err(conflict(trace, "该数据集已有运行中的去重任务")); }
+    let job_id = new_id(); let now = iso_now();
+    sqlx::query("INSERT INTO storage_dedup_jobs (id, dataset_id, status, created_by, created_at, started_at, updated_at) VALUES (?, ?, 'running', ?, ?, ?, ?)")
+        .bind(&job_id).bind(&ds_id).bind(&ctx.user.id).bind(&now).bind(&now).bind(&now).execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "insert dedup job failed"); ApiError::internal(trace) })?;
+    let st = state.clone(); let jid = job_id.clone(); let mp = mount_path.clone();
+    tokio::spawn(async move { execute_dedup_job(st, jid, mp).await; });
+    audit_action(&state, &headers, &ctx, "storage.dataset.dedup", "storage_dataset", Some(&format!("{pool}/{name}")), json!({"job_id": job_id})).await;
+    Ok((StatusCode::ACCEPTED, Json(json!({"id": job_id, "dataset_id": ds_id, "status": "running"}))))
+}
+
+pub async fn list_dedup_jobs(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let ds_id = match id.as_str() { "all" => None, other => Some(other.to_string()) };
+    let rows = if let Some(ds) = &ds_id {
+        sqlx::query("SELECT * FROM storage_dedup_jobs WHERE dataset_id = ? ORDER BY created_at DESC LIMIT 50").bind(ds).fetch_all(&state.pool).await.map_err(|_| ApiError::internal(trace))?
+    } else {
+        sqlx::query("SELECT * FROM storage_dedup_jobs ORDER BY created_at DESC LIMIT 50").fetch_all(&state.pool).await.map_err(|_| ApiError::internal(trace))?
+    };
+    let items: Vec<Value> = rows.iter().map(dedup_job_json).collect();
+    Ok(Json(json!({"items": items})))
+}
+
+pub async fn get_dedup_job(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let row = sqlx::query("SELECT * FROM storage_dedup_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace))?.ok_or_else(|| not_found(trace, "去重任务"))?;
+    Ok(Json(dedup_job_json(&row)))
 }

@@ -23,17 +23,84 @@ fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
 fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 
+
+/// A-93 引用 A-86：通知 Webhook URL 仅允许 HTTPS；LAN http 需显式允许且目标为 RFC1918。
+/// 拒绝 169.254.169.254 元数据地址、回环系统管理端口 443/8443、凭据信息与超长 URL。
+pub fn validate_webhook_url(url: &str, allow_lan_http: bool, t: &str) -> Result<(), ApiError> {
+    let url = url.trim();
+    if url.is_empty() || url.len() > 1024 || url.chars().any(|c| c.is_whitespace() || c.is_control()) { return Err(ApiError::field(t, "config.url", "Webhook URL 非法")); }
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") { ("https", r) } else if let Some(r) = url.strip_prefix("http://") { ("http", r) } else { return Err(ApiError::field(t, "config.url", "Webhook URL 必须使用 HTTPS（或在显式允许时使用局域网 HTTP）")); };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') { return Err(ApiError::field(t, "config.url", "Webhook URL 不允许包含凭据信息")); }
+    let (host, port): (String, u16) = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some(end) = stripped.find(']') else { return Err(ApiError::field(t, "config.url", "IPv6 地址非法")); };
+        let h = stripped[..end].to_ascii_lowercase();
+        let p = stripped[end+1..].strip_prefix(':').and_then(|v| v.parse::<u16>().ok()).unwrap_or(if scheme == "https" { 443 } else { 80 });
+        (h, p)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let p = p.parse::<u16>().map_err(|_| ApiError::field(t, "config.url", "端口非法"))?;
+        (h.to_ascii_lowercase(), p)
+    } else { (authority.to_ascii_lowercase(), if scheme == "https" { 443 } else { 80 }) };
+    if host.is_empty() { return Err(ApiError::field(t, "config.url", "Webhook 主机为空")); }
+    if host == "169.254.169.254" || host.starts_with("169.254.") || host == "0.0.0.0" || host == "::" || host == "::1" || host == "localhost" || host.starts_with("127.") {
+        if (host == "localhost" || host.starts_with("127.") || host == "::1") && matches!(port, 443 | 8443) {
+            return Err(ApiError::field(t, "config.url", "Webhook 不得指向本机系统管理端口（443/8443）"));
+        }
+        if host != "localhost" && !host.starts_with("127.") && host != "::1" {
+            return Err(ApiError::field(t, "config.url", "Webhook 不得指向元数据或未指定地址（防 SSRF）"));
+        }
+    }
+    let is_private = host.starts_with("10.") || host.starts_with("192.168.") || host.starts_with("172.16.") || host.starts_with("172.17.") || host.starts_with("172.18.") || host.starts_with("172.19.") || (host.starts_with("172.") && host.split('.').nth(1).and_then(|v| v.parse::<u8>().ok()).is_some_and(|v| (16..=31).contains(&v))) || host.starts_with("fc") || host.starts_with("fd");
+    if scheme == "http" && !(host == "localhost" || host.starts_with("127.") || (allow_lan_http && is_private)) {
+        return Err(ApiError::field(t, "config.url", "Webhook 明文 HTTP 仅允许本机或经 Admin 显式允许的 RFC1918 局域网地址"));
+    }
+    Ok(())
+}
+
+
+/// 投递日志中的邮箱地址脱敏（Operator 只读视图）：保留首字符与域名，如 t***@example.com。
+pub fn mask_emails(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for token in input.split_inclusive(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>')) {
+        let trimmed = token.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>'));
+        if let Some(at) = trimmed.find('@') {
+            if at > 0 && trimmed[at..].contains('.') && !trimmed.contains('/') {
+                let prefix = &trimmed[..at]; let domain = &trimmed[at..];
+                let first = prefix.chars().next().unwrap_or('*');
+                let masked = format!("{first}***{domain}");
+                out.push_str(&masked);
+                out.push_str(&token[trimmed.len()..]);
+                continue;
+            }
+        }
+        out.push_str(token);
+    }
+    out
+}
+
 // ---------------- Notifications ----------------
 
-async fn send_notification_row(state: &AppState, row: &sqlx::sqlite::SqliteRow, severity: &str, title: &str, body: &str) -> Result<(), String> {
-    let id = row_str(row, "id");
-    let kind = row_str(row, "kind");
-    let name = row_str(row, "name");
-    let config: Value = serde_json::from_str(&row_str(row, "config_json")).unwrap_or_else(|_| json!({}));
-    let secret = row_opt_str(row, "secret_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
-    let event_id = new_id(); let now = iso_now();
+fn classify_network_error(stderr: &str, ) -> &'static str {
+    let low = stderr.to_ascii_lowercase();
+    if low.contains("ssl") || low.contains("tls") || low.contains("certificate") { "TLS 阶段" }
+    else if low.contains("could not resolve") || low.contains("connection refused") || low.contains("connect") || low.contains("timed out") || low.contains("timeout") { "连接阶段" }
+    else { "请求阶段" }
+}
+
+fn classify_smtp_error(stderr: &str, status: Option<i32>) -> String {
+    let low = stderr.to_ascii_lowercase();
+    let stage = if low.contains("certificate") || low.contains("ssl") || low.contains("tls") || low.contains("ssl connect") { "TLS 阶段" }
+        else if low.contains("could not resolve") || low.contains("connection refused") || low.contains("connect") || low.contains("timed out") || low.contains("timeout") { "连接阶段" }
+        else if low.contains("535") || low.contains("530") || low.contains("authentication") || low.contains("auth login") || low.contains("login failed") { "认证阶段" }
+        else { "发送阶段" };
+    let code = status.map(|c| c.to_string()).unwrap_or_else(|| "—".to_string());
+    format!("{stage}失败（curl 退出码 {code}）：{}", stderr.chars().take(400).collect::<String>())
+}
+
+async fn deliver_external(state: &AppState, kind: &str, name: &str, config: &Value, secret: &str, severity: &str, title: &str, body: &str, event_id: &str) -> Result<Value, String> {
+    let now = iso_now();
     let payload = json!({"event": "linas.alert", "severity": severity, "title": title, "message": body, "notification": name, "timestamp": now}).to_string();
-    let result: Result<Value, String> = match kind.as_str() {
+    match kind {
         "webhook" => {
             let url = config["url"].as_str().unwrap_or("").to_string();
             if !url.starts_with("http://") && !url.starts_with("https://") { Err("Webhook URL 必须以 http:// 或 https:// 开头".into()) } else {
@@ -51,32 +118,90 @@ async fn send_notification_row(state: &AppState, row: &sqlx::sqlite::SqliteRow, 
                 let out = priv_exec(state, "curl", &args, None, "notification").await.map_err(|_| "执行 curl 失败".to_string())?;
                 let _ = tokio::fs::remove_file(&payload_path).await;
                 let code: u16 = out.stdout.trim().parse().unwrap_or(0);
-                if out.ok && (200..300).contains(&code) { Ok(json!({"http_status": code})) } else { Err(format!("Webhook 返回 HTTP {code} {}", out.stderr.trim())) }
+                if out.ok && (200..300).contains(&code) { Ok(json!({"http_status": code})) } else {
+                    let stage = if code == 0 { classify_network_error(out.stderr.trim()) } else { "响应阶段" };
+                    Err(format!("{stage}：Webhook 返回 HTTP {code} {}", out.stderr.trim()))
+                }
             }
         }
         "email" => {
-            let host = config["smtp_host"].as_str().unwrap_or("").to_string();
-            let port = config["smtp_port"].as_u64().unwrap_or(465);
+            let host = config["smtp_host"].as_str().or_else(|| config["smtp"].as_str()).unwrap_or("").to_string();
+            let port = config["smtp_port"].as_u64().or_else(|| config["port"].as_u64()).unwrap_or(465);
             let from = config["from"].as_str().unwrap_or("").to_string();
             let recipients: Vec<String> = config["to"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
             let username = config["username"].as_str().unwrap_or("").to_string();
+            let prefix = config["subject_prefix"].as_str().unwrap_or("[LINAS]");
             if host.is_empty() || from.is_empty() || recipients.is_empty() { Err("SMTP 配置缺少 smtp_host、from 或 to".into()) } else {
-                let mut cfg = format!("url = \"smtps://{host}:{port}\"\nmail-from = \"{from}\"\nmail-rcpt = \"{}\"\n", recipients[0]);
+                let enc = config["encryption"].as_str().unwrap_or("starttls");
+                let implicit_tls = matches!(enc, "tls" | "tlsx") || (enc != "starttls" && port == 465);
+                let scheme = if implicit_tls { "smtps" } else { "smtp" };
+                let mut cfg = format!("url = \"{scheme}://{host}:{port}\"\nmail-from = \"{from}\"\nmail-rcpt = \"{}\"\n", recipients[0]);
                 for r in recipients.iter().skip(1) { cfg.push_str(&format!("mail-rcpt = \"{r}\"\n")); }
+                // STARTTLS 必须成功升级后才允许发送；implicit TLS 由 smtps:// 强制。
+                if !implicit_tls { cfg.push_str("ssl-reqd\n"); }
                 if !username.is_empty() { cfg.push_str(&format!("user = \"{username}:{}\"\n", secret.replace('"', ""))); }
                 priv_write_file(state, &format!("/run/linas/mail-{event_id}.cfg"), &cfg, 0o600, "notification").await.map_err(|_| "无法写入邮件配置".to_string())?;
-                let body_path = format!("/run/linas/mail-{event_id}.txt"); priv_write_file(state, &body_path, &format!("Subject: [{severity}] {title}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"), 0o600, "notification").await.map_err(|_| "无法写入邮件正文".to_string())?;
+                let body_path = format!("/run/linas/mail-{event_id}.txt"); priv_write_file(state, &body_path, &format!("Subject: {prefix} [{severity}] {title}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"), 0o600, "notification").await.map_err(|_| "无法写入邮件正文".to_string())?;
                 let out = priv_exec(state, "curl", &["-sS".into(), "--max-time".into(), "20".into(), "-K".into(), format!("/run/linas/mail-{event_id}.cfg"), "--upload-file".into(), body_path.clone()], None, "notification").await.map_err(|_| "执行 SMTP 发送失败".to_string())?;
                 let _ = tokio::fs::remove_file(&format!("/run/linas/mail-{event_id}.cfg")).await; let _ = tokio::fs::remove_file(&body_path).await;
-                if out.ok { Ok(json!({"smtp": host})) } else { Err(format!("SMTP 发送失败: {}", out.stderr.trim())) }
+                if out.ok { Ok(json!({"smtp": host})) } else { Err(format!("{}（SMTP 服务器 {}:{}）", classify_smtp_error(out.stderr.trim(), out.status), host, port)) }
             }
         }
         _ => Ok(json!({"in_app": true})),
-    };
-    let (status, error, sent_at) = match result { Ok(_) => ("sent", None, Some(iso_now())), Err(e) => ("failed", Some(e), None) };
-    let _ = sqlx::query("INSERT INTO notification_events (id, notification_id, severity, title, body, status, error, created_at, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    }
+}
+
+async fn notify_channel_failure_desktop(state: &AppState, notification_id: &str, name: &str, severity: &str, error: &str) {
+    let now = chrono::Utc::now();
+    let cutoff = (now - chrono::Duration::minutes(15)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let key = format!("channel-failure-{notification_id}-{severity}");
+    let exists: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM user_notifications WHERE dedupe_key = ? AND created_at >= ?").bind(&key).bind(&cutoff).fetch_one(&state.pool).await.unwrap_or(0);
+    if exists > 0 { return; }
+    // 仅通知启用中的系统固定桌面渠道对应的站内通知；critical 投递失败必须让管理员在本地看到“通知渠道故障”。
+    let desktop_off: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM notifications WHERE kind = 'inapp' AND enabled = 0").fetch_one(&state.pool).await.unwrap_or(0);
+    if desktop_off > 0 { return; }
+    let users: Vec<String> = sqlx::query_scalar("SELECT id FROM users WHERE status = 'active' AND role IN ('owner','admin')").fetch_all(&state.pool).await.unwrap_or_default();
+    let now_s = iso_now();
+    for uid in users {
+        let _ = sqlx::query("INSERT INTO user_notifications (id, user_id, severity, category, title, body, resource_type, resource_id, dedupe_key, state, created_at) VALUES (?, ?, 'critical', 'system', ?, ?, 'notification', ?, ?, 'unread', ?)")
+            .bind(new_id()).bind(&uid).bind("通知渠道故障").bind(format!("关键通知（{severity}）通过渠道「{name}」投递失败（已重试 1 次）：{}", error.chars().take(300).collect::<String>())).bind(notification_id).bind(&key).bind(&now_s)
+            .execute(&state.pool).await;
+    }
+}
+
+/// 发送一条通知到渠道并记录投递事件；外部渠道首次失败后异步 30 秒重试 1 次，critical 最终失败写入本地桌面通知。
+async fn send_notification_row(state: &AppState, row: &sqlx::sqlite::SqliteRow, severity: &str, title: &str, body: &str) -> Result<(), String> {
+    let id = row_str(row, "id");
+    let kind = row_str(row, "kind");
+    let name = row_str(row, "name");
+    let config: Value = serde_json::from_str(&row_str(row, "config_json")).unwrap_or_else(|_| json!({}));
+    let secret = row_opt_str(row, "secret_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    let event_id = new_id(); let now = iso_now();
+    let result = deliver_external(state, &kind, &name, &config, &secret, severity, title, body, &event_id).await;
+    let (status, error, sent_at) = match &result { Ok(_) => ("sent", None, Some(iso_now())), Err(e) => ("failed", Some(e.clone()), None) };
+    let _ = sqlx::query("INSERT INTO notification_events (id, notification_id, severity, title, body, status, error, created_at, sent_at, retry_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)")
         .bind(&event_id).bind(&id).bind(severity).bind(title).bind(body).bind(status).bind(&error).bind(&now).bind(&sent_at).execute(&state.pool).await;
-    match status { "sent" => Ok(()), _ => Err(error.unwrap_or_default()) }
+    if let Err(first_err) = result {
+        if matches!(kind.as_str(), "webhook" | "email") {
+            let st = state.clone(); let eid = event_id.clone(); let nid = id.clone(); let nm = name.clone(); let sv = severity.to_string();
+            let tt = title.to_string(); let bb = body.to_string(); let fe = first_err.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let res2 = deliver_external(&st, &kind, &nm, &config, &secret, &sv, &tt, &bb, &eid).await;
+                let sent = iso_now();
+                match res2 {
+                    Ok(_) => { let _ = sqlx::query("UPDATE notification_events SET status = 'sent', error = NULL, sent_at = ?, retry_count = 1 WHERE id = ?").bind(&sent).bind(&eid).execute(&st.pool).await; }
+                    Err(e2) => {
+                        let _ = sqlx::query("UPDATE notification_events SET status = 'failed', error = ?, retry_count = 1 WHERE id = ?").bind(e2.chars().take(500).collect::<String>()).bind(&eid).execute(&st.pool).await;
+                        tracing::error!(channel = %nid, error = %e2, first_error = %fe, "notification delivery failed after retry");
+                        if sv == "critical" { notify_channel_failure_desktop(&st, &nid, &nm, &sv, &e2).await; }
+                    }
+                }
+            });
+        }
+        return Err(first_err);
+    }
+    Ok(())
 }
 
 fn severity_rank(s: &str) -> u8 { match s { "critical" => 3, "warning" => 2, "info" => 1, _ => 0 } }
@@ -133,6 +258,18 @@ pub async fn notify_event_categorized(state: &AppState, severity: &str, category
     let rows = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE enabled = 1 AND kind IN ('webhook', 'email')").fetch_all(&state.pool).await.unwrap_or_default();
     for row in rows {
         if severity_rank(severity) < severity_rank(&row_str(&row, "min_severity")) { continue; }
+        let cid = row_str(&row, "id");
+        if severity != "critical" {
+            let cutoff = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let sent_count: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM notification_events WHERE notification_id = ? AND severity = ? AND created_at >= ? AND status IN ('sent','failed')")
+                .bind(&cid).bind(severity).bind(&cutoff).fetch_one(&state.pool).await.unwrap_or(0);
+            if sent_count >= 30 {
+                // 同渠道同级别每小时 30 条上限，超出进入合并队列，由通知 tick 在额度释放后发送摘要。
+                let _ = sqlx::query("INSERT INTO notification_rate_queue (id, notification_id, severity, title, body, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+                    .bind(new_id()).bind(&cid).bind(severity).bind(title).bind(body).bind(iso_now()).execute(&state.pool).await;
+                continue;
+            }
+        }
         let _ = send_notification_row(state, &row, severity, title, body).await;
     }
 }
@@ -173,10 +310,11 @@ pub async fn mark_all_user_notifications_read(State(state): State<AppState>, Ext
 
 pub async fn list_notifications(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
-    let rows = sqlx::query("SELECT id, kind, name, config_json, min_severity, enabled, created_at FROM notifications ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "kind": row_str(&r,"kind"), "name": row_str(&r,"name"), "config": serde_json::from_str::<Value>(&row_str(&r,"config_json")).unwrap_or(json!({})), "min_severity": row_str(&r,"min_severity"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "created_at": row_str(&r,"created_at")})).collect();
-    let events = sqlx::query("SELECT id, notification_id, severity, title, body, status, error, created_at, sent_at FROM notification_events ORDER BY created_at DESC LIMIT 100").fetch_all(&state.pool).await.unwrap_or_default();
-    let events: Vec<Value> = events.into_iter().map(|r| json!({"id": row_str(&r,"id"), "notification_id": row_opt_str(&r,"notification_id"), "severity": row_str(&r,"severity"), "title": row_str(&r,"title"), "body": row_str(&r,"body"), "status": row_str(&r,"status"), "error": row_opt_str(&r,"error"), "created_at": row_str(&r,"created_at"), "sent_at": row_opt_str(&r,"sent_at")})).collect();
+    let rows = sqlx::query("SELECT id, kind, name, config_json, min_severity, enabled, created_at, last_test_at, last_test_ok, last_test_error, last_test_ms FROM notifications ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "kind": row_str(&r,"kind"), "name": row_str(&r,"name"), "config": serde_json::from_str::<Value>(&row_str(&r,"config_json")).unwrap_or(json!({})), "min_severity": row_str(&r,"min_severity"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "created_at": row_str(&r,"created_at"), "last_test_at": row_opt_str(&r,"last_test_at"), "last_test_ok": r.try_get::<i64,_>("last_test_ok").ok().map(|v| v != 0), "last_test_error": row_opt_str(&r,"last_test_error"), "last_test_ms": r.try_get::<i64,_>("last_test_ms").ok(), "deletable": row_str(&r,"kind") != "inapp"})).collect();
+    let events = sqlx::query("SELECT id, notification_id, severity, title, body, status, error, created_at, sent_at, retry_count FROM notification_events ORDER BY created_at DESC LIMIT 200").fetch_all(&state.pool).await.unwrap_or_default();
+    let operator_view = matches!(ctx.effective_role, crate::auth::Role::Operator);
+    let events: Vec<Value> = events.into_iter().map(|r| { let body = row_str(&r,"body"); let error = row_opt_str(&r,"error"); json!({"id": row_str(&r,"id"), "notification_id": row_opt_str(&r,"notification_id"), "severity": row_str(&r,"severity"), "title": row_str(&r,"title"), "body": if operator_view { mask_emails(&body) } else { body }, "status": row_str(&r,"status"), "error": error.map(|e| if operator_view { mask_emails(&e) } else { e }), "created_at": row_str(&r,"created_at"), "sent_at": row_opt_str(&r,"sent_at"), "retry_count": r.try_get::<i64,_>("retry_count").unwrap_or(0)}) }).collect();
     Ok(Json(json!({"items": items, "events": events})))
 }
 
@@ -187,39 +325,86 @@ fn default_min_sev() -> String { "warning".into() } fn default_true() -> bool { 
 
 pub async fn create_notification(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<NotificationReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
-    if !matches!(body.kind.as_str(), "webhook" | "email" | "inapp") { return Err(ApiError::field(trace, "kind", "kind 允许 webhook、email、inapp")); }
+    if body.kind == "inapp" { return Err(ApiError::field(trace, "kind", "桌面与站内通知为系统固定渠道，不可新增")); }
+    if !matches!(body.kind.as_str(), "webhook" | "email") { return Err(ApiError::field(trace, "kind", "kind 允许 webhook、email")); }
     if !valid_name(&body.name, 80) || body.name.trim().is_empty() { return Err(ApiError::field(trace, "name", "通知名称不合法")); }
     if !matches!(body.min_severity.as_str(), "info" | "warning" | "critical") { return Err(ApiError::field(trace, "min_severity", "min_severity 允许 info、warning、critical")); }
     if !body.config.is_object() { return Err(ApiError::field(trace, "config", "config 必须是 JSON 对象")); }
     if body.kind == "webhook" {
         let url = body.config["url"].as_str().unwrap_or("");
-        if !url.starts_with("http://") && !url.starts_with("https://") { return Err(ApiError::field(trace, "config", "Webhook 需要合法的 http(s) url")); }
+        let allow_lan = body.config["allow_lan_http"].as_bool().unwrap_or(false);
+        validate_webhook_url(url, allow_lan, trace)?;
     }
     if body.kind == "email" {
-        if body.config["smtp_host"].as_str().unwrap_or("").is_empty() || body.config["from"].as_str().unwrap_or("").is_empty() || body.config["to"].as_array().map(|a| a.is_empty()).unwrap_or(true) { return Err(ApiError::field(trace, "config", "邮件通知需要 smtp_host、from、to")); }
+        let host = body.config["smtp_host"].as_str().or_else(|| body.config["smtp"].as_str()).unwrap_or("");
+        if host.is_empty() || host.len() > 253 || host.contains(char::is_whitespace) || host.contains('/') { return Err(ApiError::field(trace, "config.smtp_host", "SMTP 主机必填且必须合法")); }
+        if !body.config["from"].as_str().unwrap_or("").contains('@') || body.config["to"].as_array().map(|a| a.is_empty() || a.len() > 10).unwrap_or(true) { return Err(ApiError::field(trace, "config", "邮件通知需要 smtp_host、from、to（1–10 个收件人）")); }
     }
-    let secret_enc = match &body.secret { Some(s) if !s.is_empty() => Some(state.master_key.seal(s.as_bytes()).map_err(|_| internal(trace))?), _ => None };
+    if body.kind == "email" {
+        let enc = body.config["encryption"].as_str().unwrap_or("starttls");
+        if !matches!(enc, "starttls" | "tls" | "tlsx") { return Err(ApiError::field(trace, "config.encryption", "邮件加密仅支持 STARTTLS 或 TLS，不允许无加密")); }
+        let to = body.config["to"].as_array().map(|a| a.len()).unwrap_or(0);
+        if to == 0 || to > 10 { return Err(ApiError::field(trace, "config.to", "收件人数量允许 1–10 个")); }
+    }
+    // Webhook 首次创建自动生成签名密钥 whsec_*，仅响应中显示一次，加密落库用于 HMAC-SHA256。
+    let generated_secret: Option<String> = if body.kind == "webhook" && body.secret.as_deref().unwrap_or("").is_empty() { use rand::RngCore; let mut b = [0u8; 32]; rand::thread_rng().fill_bytes(&mut b); Some(format!("whsec_{}", hex(&b))) } else { None };
+    let plain_secret = body.secret.clone().filter(|s| !s.is_empty()).or_else(|| generated_secret.clone());
+    let secret_enc = match &plain_secret { Some(s) if !s.is_empty() => Some(state.master_key.seal(s.as_bytes()).map_err(|_| internal(trace))?), _ => None };
     let id = new_id(); let now = iso_now();
-    sqlx::query("INSERT INTO notifications (id, kind, name, config_json, secret_enc, min_severity, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(&id).bind(&body.kind).bind(&body.name).bind(body.config.to_string()).bind(&secret_enc).bind(&body.min_severity).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "notification.create", "notification", Some(&id), json!({"kind": body.kind, "name": body.name})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id": id, "name": body.name, "kind": body.kind}))))
+    sqlx::query("INSERT INTO notifications (id, kind, name, config_json, secret_enc, min_severity, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)")
+        .bind(&id).bind(&body.kind).bind(&body.name).bind(body.config.to_string()).bind(&secret_enc).bind(&body.min_severity).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    let row = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE id = ?").bind(&id).fetch_one(&state.pool).await.map_err(|_| internal(trace))?;
+    let started = std::time::Instant::now();
+    let res = send_notification_row(&state, &row, "info", "LINAS 通知测试", "这是一条来自 LINAS 的渠道配置测试通知").await;
+    let ms = started.elapsed().as_millis() as i64; let tested_at = iso_now();
+    let _ = sqlx::query("UPDATE notifications SET last_test_at = ?, last_test_ok = ?, last_test_error = ?, last_test_ms = ? WHERE id = ?")
+        .bind(&tested_at).bind(if res.is_ok() {1} else {0}).bind(res.as_ref().err().map(|e| e.chars().take(500).collect::<String>())).bind(ms).bind(&id).execute(&state.pool).await;
+    let enabled = body.enabled && res.is_ok();
+    if enabled { let _ = sqlx::query("UPDATE notifications SET enabled = 1, updated_at = ? WHERE id = ?").bind(&now).bind(&id).execute(&state.pool).await; }
+    audit_action(&state, &headers, &ctx, "notification.create", "notification", Some(&id), json!({"kind": body.kind, "name": body.name, "test_ok": res.is_ok(), "enabled": enabled})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "name": body.name, "kind": body.kind, "enabled": enabled, "test_ok": res.is_ok(), "test_error": res.as_ref().err().cloned(), "test_ms": ms, "webhook_secret_once": generated_secret}))))
 }
 
 pub async fn delete_notification(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM notifications WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+    if kind.as_deref() == Some("inapp") { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-NOT-DELETE", "桌面渠道不可删除", "桌面与站内通知为系统固定渠道，不可删除")); }
     let res = sqlx::query("DELETE FROM notifications WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
     if res.rows_affected() == 0 { return Err(nf(trace, "通知渠道")); }
     audit_action(&state, &headers, &ctx, "notification.delete", "notification", Some(&id), json!({})).await;
     Ok(Json(json!({"deleted": true, "id": id})))
 }
 
+
+/// 编辑渠道后自动探测：发送测试通知并记录 last_test_*，返回测试是否成功（供 p5::update_notification 在失败时自动停用）。
+pub async fn probe_notification_channel(state: &AppState, id: &str) -> Option<Result<i64, String>> {
+    let row = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE id = ?").bind(id).fetch_optional(&state.pool).await.ok()??;
+    if row_str(&row, "kind") == "inapp" { return Some(Ok(0)); }
+    let started = std::time::Instant::now();
+    let res = send_notification_row(state, &row, "info", "LINAS 通知测试", "这是一条来自 LINAS 的渠道配置测试通知").await;
+    let ms = started.elapsed().as_millis() as i64; let now = iso_now();
+    let _ = sqlx::query("UPDATE notifications SET last_test_at = ?, last_test_ok = ?, last_test_error = ?, last_test_ms = ? WHERE id = ?")
+        .bind(&now).bind(if res.is_ok() {1} else {0}).bind(res.as_ref().err().map(|e| e.chars().take(500).collect::<String>())).bind(ms).bind(id).execute(&state.pool).await;
+    Some(res.map(|_| ms).map_err(|e| e))
+}
+
 pub async fn test_notification(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
-    let row = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "通知渠道"))?;
+    let row = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity, last_test_at FROM notifications WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "通知渠道"))?;
+    if let Some(last) = row_opt_str(&row, "last_test_at") {
+        if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&last) {
+            if (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < 60 {
+                return Err(ApiError::new(trace, StatusCode::TOO_MANY_REQUESTS, "LINAS-NOTIFY-TEST-RATE", "测试过于频繁", "同一渠道 1 分钟内只能测试一次"));
+            }
+        }
+    }
+    let started = std::time::Instant::now();
     let res = send_notification_row(&state, &row, "info", "LINAS 通知测试", "这是一条来自 LINAS 的测试通知").await;
-    audit_action(&state, &headers, &ctx, "notification.test", "notification", Some(&id), json!({"ok": res.is_ok()})).await;
-    match res { Ok(_) => Ok(Json(json!({"ok": true}))), Err(e) => Ok(Json(json!({"ok": false, "error": e}))) }
+    let ms = started.elapsed().as_millis() as i64; let now = iso_now();
+    let _ = sqlx::query("UPDATE notifications SET last_test_at = ?, last_test_ok = ?, last_test_error = ?, last_test_ms = ? WHERE id = ?")
+        .bind(&now).bind(if res.is_ok() {1} else {0}).bind(res.as_ref().err().map(|e| e.chars().take(500).collect::<String>())).bind(ms).bind(&id).execute(&state.pool).await;
+    audit_action(&state, &headers, &ctx, "notification.test", "notification", Some(&id), json!({"ok": res.is_ok(), "test_ms": ms})).await;
+    match res { Ok(_) => Ok(Json(json!({"ok": true, "test_ms": ms, "tested_at": now}))), Err(e) => Ok(Json(json!({"ok": false, "error": e, "test_ms": ms, "tested_at": now}))) }
 }
 
 // ---------------- Alert rules ----------------
@@ -523,6 +708,11 @@ async fn save_maintenance_windows(state: &AppState, windows: &[Value]) -> ApiRes
     Ok(())
 }
 
+pub async fn active_maintenance_status(State(state): State<AppState>, Extension(_req): Extension<RequestId>, _ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let active = active_maintenance_for(&state, "all").await;
+    Ok(Json(json!({"active": active})))
+}
+
 pub async fn list_maintenance_windows(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let windows = load_maintenance_windows(&state, trace).await?;
@@ -578,6 +768,8 @@ pub async fn cancel_maintenance_window(State(state): State<AppState>, Extension(
     w["cancelled_at"] = json!(now);
     let win_name = w["name"].as_str().unwrap_or("").to_string();
     save_maintenance_windows(&state, &windows).await?;
+    mark_window_summarized(&state, &id).await;
+    notify_event_categorized(&state, "info", "system", None, Some("maintenance_window"), Some(&id), &format!("维护窗口已取消：{win_name}"), "维护窗口已取消，外部通知已立即恢复；被静音的旧告警不补发。").await;
     audit_action(&state, &headers, &ctx, "system.maintenance.cancel", "maintenance_window", Some(&id), json!({"name": win_name})).await;
     Ok(Json(json!({"cancelled": true, "id": id, "cancelled_at": now})))
 }
@@ -624,15 +816,20 @@ pub async fn clear_maintenance(State(state): State<AppState>, Extension(req): Ex
     if !matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin) { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅管理员或所有者可清除维护窗口")); }
     let mut windows = load_maintenance_windows(&state, trace).await?;
     let now = iso_now(); let mut cleared = 0;
+    let mut cancelled_names: Vec<(String, String)> = Vec::new();
     for w in windows.iter_mut() {
         if w["cancelled_at"].is_null() {
             if let Some(e) = w["end_at"].as_str().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()) {
-                if e > chrono::Utc::now() { w["cancelled_at"] = json!(now); cleared += 1; }
+                if e > chrono::Utc::now() { w["cancelled_at"] = json!(now); cleared += 1; cancelled_names.push((w["id"].as_str().unwrap_or("").to_string(), w["name"].as_str().unwrap_or("维护窗口").to_string())); }
             }
         }
     }
     save_maintenance_windows(&state, &windows).await?;
     let _ = set_setting(&state, "maintenance_window", "").await;
+    for (id, name) in cancelled_names {
+        mark_window_summarized(&state, &id).await;
+        notify_event_categorized(&state, "info", "system", None, Some("maintenance_window"), Some(&id), &format!("维护窗口已取消：{name}"), "维护窗口已取消，外部通知已立即恢复；被静音的旧告警不补发。").await;
+    }
     audit_action(&state, &headers, &ctx, "system.maintenance.clear", "system_settings", None, json!({"cleared": cleared})).await;
     Ok(Json(json!({"cleared": true, "count": cleared})))
 }
@@ -984,4 +1181,108 @@ pub async fn list_retire_records(State(state): State<AppState>, Extension(req): 
     let rows = sqlx::query("SELECT id, disk, serial, method, state, bytes_written, error, started_by, started_at, completed_at FROM retire_records ORDER BY started_at DESC LIMIT 100").fetch_all(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
     let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "disk": row_str(&r,"disk"), "serial": row_str(&r,"serial"), "method": row_str(&r,"method"), "state": row_str(&r,"state"), "bytes_written": r.try_get::<i64,_>("bytes_written").unwrap_or(0), "error": row_opt_str(&r,"error"), "started_by": row_str(&r,"started_by"), "started_at": row_str(&r,"started_at"), "completed_at": row_opt_str(&r,"completed_at")})).collect();
     Ok(Json(json!({"items": items})))
+}
+
+// ---------------- A-93 通知限频摘要 / 维护窗口结束汇总 / 清理 ----------------
+
+async fn summarized_windows(state: &AppState) -> Vec<String> {
+    get_setting(state, "maintenance_summarized").await.and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok()).unwrap_or_default()
+}
+async fn mark_window_summarized(state: &AppState, id: &str) {
+    let mut list = summarized_windows(state).await;
+    if !list.iter().any(|x| x == id) { list.push(id.to_string()); }
+    if list.len() > 500 { let extra = list.len() - 500; list.drain(0..extra); }
+    let _ = set_setting(state, "maintenance_summarized", &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())).await;
+}
+
+async fn notification_cleanup_counts(state: &AppState) -> (u64, u64, u64) {
+    let now = chrono::Utc::now();
+    let cutoff30 = (now - chrono::Duration::days(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let cutoff180 = (now - chrono::Duration::days(180)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let n1 = sqlx::query("DELETE FROM user_notifications WHERE (state = 'read' AND read_at IS NOT NULL AND read_at < ?) OR created_at < ?")
+        .bind(&cutoff30).bind(&cutoff180).execute(&state.pool).await.map(|r| r.rows_affected()).unwrap_or(0);
+    let n2 = sqlx::query("DELETE FROM notification_events WHERE created_at < ?").bind(&cutoff30).execute(&state.pool).await.map(|r| r.rows_affected()).unwrap_or(0);
+    let n3 = sqlx::query("DELETE FROM notification_rate_queue WHERE created_at < ?").bind(&cutoff180).execute(&state.pool).await.map(|r| r.rows_affected()).unwrap_or(0);
+    (n1, n2, n3)
+}
+
+pub async fn cleanup_notifications_now(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
+    if !matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin) { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅管理员或所有者可清理通知")); }
+    let (notifs, events, queued) = notification_cleanup_counts(&state).await;
+    let now = iso_now();
+    audit_action(&state, &headers, &ctx, "notification.cleanup", "user_notification", None, json!({"deleted_notifications": notifs, "deleted_events": events, "deleted_queue": queued})).await;
+    Ok(Json(json!({"deleted_notifications": notifs, "deleted_events": events, "deleted_queue": queued, "cleaned_at": now, "policy": "已读>30天或任意>180天；投递日志保留30天"})))
+}
+
+/// 通知定时任务（每 30 秒）：限频合并摘要、维护窗口结束汇总、每日 04:10（UTC+8）清理。
+pub async fn notification_tick(state: &AppState) {
+    let now = chrono::Utc::now();
+    // 1) 渠道限频队列汇总：额度恢复（滚动 1 小时 <30 条且距上次摘要 ≥1 小时）后发送一条摘要（最多列出 50 条）。
+    let channel_ids: Vec<String> = sqlx::query_scalar("SELECT DISTINCT notification_id FROM notification_rate_queue").fetch_all(&state.pool).await.unwrap_or_default();
+    for cid in channel_ids {
+        let Some(ch) = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE id = ? AND enabled = 1 AND kind IN ('webhook','email')").bind(&cid).fetch_optional(&state.pool).await.ok().flatten() else { continue; };
+        let cutoff = (now - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let sent_count: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM notification_events WHERE notification_id = ? AND created_at >= ? AND status IN ('sent','failed')").bind(&cid).bind(&cutoff).fetch_one(&state.pool).await.unwrap_or(0);
+        if sent_count >= 30 { continue; }
+        let recent_digest: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM notification_events WHERE notification_id = ? AND title = '通知限频合并摘要' AND created_at >= ?").bind(&cid).bind(&cutoff).fetch_one(&state.pool).await.unwrap_or(0);
+        if recent_digest > 0 { continue; }
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM notification_rate_queue WHERE notification_id = ?").bind(&cid).fetch_one(&state.pool).await.unwrap_or(0);
+        if total == 0 { continue; }
+        let rows = sqlx::query("SELECT severity, title FROM notification_rate_queue WHERE notification_id = ? ORDER BY created_at ASC LIMIT 50").bind(&cid).fetch_all(&state.pool).await.unwrap_or_default();
+        let mut body = format!("过去 1 小时渠道「{}」同级别通知超过每小时 30 条上限，共合并 {total} 条，以下列出前 {} 条：\n", row_str(&ch, "name"), rows.len());
+        for (i, r) in rows.iter().enumerate() {
+            body.push_str(&format!("{}. [{}] {}\n", i + 1, row_str(r, "severity"), row_str(r, "title")));
+        }
+        if let Ok(_) = send_notification_row(state, &ch, "warning", "通知限频合并摘要", &body).await {
+            let _ = sqlx::query("DELETE FROM notification_rate_queue WHERE notification_id = ?").bind(&cid).execute(&state.pool).await;
+        }
+    }
+    // 2) 维护窗口结束汇总：列出被静音告警（最多 50 条）并发送汇总通知（站内 + 外部渠道）。
+    if let Ok(windows) = load_maintenance_windows(state, "notification-tick").await {
+        let summarized = summarized_windows(state).await;
+        for w in windows {
+            let id = w["id"].as_str().unwrap_or("").to_string();
+            if id.is_empty() || !w["cancelled_at"].is_null() || summarized.iter().any(|x| x == &id) { continue; }
+            let Some(end) = w["end_at"].as_str().and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()) else { continue; };
+            if end.with_timezone(&chrono::Utc) > now { continue; }
+            let win_name = w["name"].as_str().unwrap_or("维护窗口").to_string();
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM (SELECT 1 FROM user_notifications WHERE muted_by_maintenance = ? GROUP BY severity, category, title, body)").bind(&id).fetch_one(&state.pool).await.unwrap_or(0);
+            if total > 0 {
+                let rows = sqlx::query("SELECT severity, category, title, MIN(created_at) AS first_at FROM user_notifications WHERE muted_by_maintenance = ? GROUP BY severity, category, title ORDER BY first_at DESC LIMIT 50").bind(&id).fetch_all(&state.pool).await.unwrap_or_default();
+                let mut detail = format!("维护窗口「{win_name}」已结束，静音期间共抑制 {total} 条告警通知（以下列出前 {} 条）：\n", rows.len());
+                for (i, r) in rows.iter().enumerate() {
+                    detail.push_str(&format!("{}. [{}][{}] {}\n", i + 1, row_str(r, "severity"), row_str(r, "category"), row_str(r, "title")));
+                }
+                let title = format!("维护窗口已结束：{win_name}（静音告警汇总）");
+                let now_s = iso_now();
+                let users: Vec<String> = sqlx::query_scalar("SELECT id FROM users WHERE status = 'active'").fetch_all(&state.pool).await.unwrap_or_default();
+                for uid in users {
+                    let _ = sqlx::query("INSERT INTO user_notifications (id, user_id, severity, category, title, body, resource_type, resource_id, state, created_at) VALUES (?, ?, 'info', 'system', ?, ?, 'maintenance_window', ?, 'unread', ?)")
+                        .bind(new_id()).bind(&uid).bind(&title).bind(&detail).bind(&id).bind(&now_s).execute(&state.pool).await;
+                }
+                let channels = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE enabled = 1 AND kind IN ('webhook','email')").fetch_all(&state.pool).await.unwrap_or_default();
+                for ch in channels {
+                    if severity_rank("warning") < severity_rank(&row_str(&ch, "min_severity")) { continue; }
+                    let cid = row_str(&ch, "id");
+                    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    let sent_count: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM notification_events WHERE notification_id = ? AND created_at >= ? AND status IN ('sent','failed')").bind(&cid).bind(&cutoff).fetch_one(&state.pool).await.unwrap_or(0);
+                    if sent_count >= 30 { continue; }
+                    let _ = send_notification_row(state, &ch, "info", &title, &detail).await;
+                }
+            }
+            mark_window_summarized(state, &id).await;
+        }
+    }
+    // 3) 每日 04:10（Asia/Shanghai）自动清理；按日期记录避免重复执行。
+    let local = now.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap());
+    let (hour, minute) = (chrono::Timelike::hour(&local), chrono::Timelike::minute(&local));
+    if hour == 4 && minute >= 10 {
+        let today = local.format("%Y-%m-%d").to_string();
+        if get_setting(state, "notifications_cleanup_date").await.as_deref() != Some(today.as_str()) {
+            let (n1, n2, n3) = notification_cleanup_counts(state).await;
+            let _ = set_setting(state, "notifications_cleanup_date", &today).await;
+            tracing::info!(notifications = n1, events = n2, queued = n3, "daily notification cleanup finished");
+        }
+    }
 }

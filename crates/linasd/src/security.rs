@@ -467,12 +467,17 @@ pub async fn spawn_background(state: AppState) {
             audit_anchor_tick(&state).await;
             crate::security_ext::audit_retention_tick(&state).await;
             crate::config_backup::verify_plans_tick(&state).await;
+            crate::config_backup::restore_guard_tick(&state).await;
+            crate::backup::reconcile_interrupted_restores(&state).await;
+            crate::storage::cleanup_expired_restore_snapshots(&state).await;
+            crate::ops_ext::notification_tick(&state).await;
             crate::p5::shell_tasks_tick(&state).await;
             crate::p5::install_schedules_tick(&state).await;
             crate::p5::metrics_retention_tick(&state).await;
             crate::p5::offline_sync_tick(&state).await;
             crate::fshealth::tick(&state).await;
             crate::client_sync::cloud_tick(&state).await;
+            crate::gpu::gpu_tick(&state).await;
             crate::client_sync::cleanup_pairings(&state).await;
             crate::sso::cleanup_expired(&state).await;
             crate::bandwidth::ensure_applied(&state).await;

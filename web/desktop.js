@@ -265,6 +265,7 @@ function renderDesktopShell() {
   $('#app').innerHTML = `
   <div class="os-root" id="os-root">
     <div class="os-wallpaper" id="os-wallpaper" aria-hidden="true"></div>
+    <div class="os-maint-banner hidden" id="maint-banner" role="status" aria-live="polite"></div>
     <div class="os-workspace" id="os-workspace" aria-label="LINAS 桌面">
       <section class="os-icons" id="os-icons" aria-label="桌面图标"></section>
       <section class="os-welcome hidden" id="os-welcome" aria-label="欢迎与初始化清单"></section>
@@ -334,7 +335,7 @@ function renderDesktopShell() {
   $('#os-lock').addEventListener('contextmenu', e => e.preventDefault());
   $('#os-modal').addEventListener('mousedown', e => { if (e.target.id === 'os-modal') osCloseModal(); });
 
-  OSK.timers.push(setInterval(osUpdateClock, 1000), setInterval(osHealthTick, 15000), setInterval(osPollAlerts, 30000), setInterval(osWidgetTick, 30000), setInterval(osIdleTick, 5000));
+  OSK.timers.push(setInterval(osUpdateClock, 1000), setInterval(osHealthTick, 15000), setInterval(osPollAlerts, 30000), setInterval(osWidgetTick, 30000), setInterval(osIdleTick, 5000), setInterval(() => { if (typeof maintBannerTick === 'function') maintBannerTick(); }, 30000));
   window._osTimers = OSK.timers;
   osHealthTick(); osLoadWidgets(); osPollAlerts();
   osRestoreSession();
@@ -1052,33 +1053,100 @@ async function osLoadControlData() {
 }
 window.osRenderNotify = () => {
   const p = $('#os-panel'); if (!p || OSK.panel !== 'notify') return;
+  const tab = OSK.notifyTab || 'messages';
+  const filter = OSK.msgFilter || (OSK.msgFilter = { unread: false, severity: '' });
+  const msgs = OSK.msgs || [];
+  const msgUnread = OSK.msgUnread || 0;
   const seen = new Set(OSK.seenAlerts || []);
   const active = OSK.alerts || [];
+  const alertUnread = active.filter(a => !seen.has(a.id)).length;
+  const head = `<div class="os-panel-head"><h3>通知中心${msgUnread + alertUnread ? ` · ${msgUnread + alertUnread} 条未读` : ''}</h3><div class="row-actions">${tab === 'messages' ? `<button class="os-btn" onclick="osMarkAllMsgsRead()">全部已读</button>` : `<button class="os-btn" onclick="osMarkAllAlertsRead()">全部已读</button>`}<button class="os-btn icon" aria-label="关闭" onclick="osTogglePanel()">${osIcon('i-close')}</button></div></div>`;
+  const tabs = `<div style="display:flex;gap:6px;padding:8px 14px 0"><button class="os-btn${tab === 'messages' ? ' primary' : ''}" onclick="osNotifyTab('messages')">站内通知${msgUnread ? ` (${msgUnread})` : ''}</button><button class="os-btn${tab === 'alerts' ? ' primary' : ''}" onclick="osNotifyTab('alerts')">活动告警${active.length ? ` (${active.length})` : ''}</button></div>`;
+  if (tab === 'alerts') {
+    const groups = {};
+    active.slice(0, 30).forEach(a => { const day = fmtDate(a.last_seen_at || a.created_at || '').slice(0, 10) || '较早'; (groups[day] = groups[day] || []).push(a); });
+    let list = '';
+    Object.keys(groups).sort().reverse().forEach(day => {
+      list += `<div class="os-notif-date">${esc(day)}</div>` + groups[day].map(a => {
+        const sev = a.severity === 'critical' ? 'critical' : a.severity === 'warning' ? 'warn' : '';
+        const icon = a.severity === 'critical' ? 'i-alert-triangle' : a.severity === 'warning' ? 'i-alert-circle' : 'i-info';
+        return `<div class="os-notif-item"><span class="os-notif-icon ${sev}">${osIcon(icon)}</span><div class="os-notif-body"><b>${esc(a.summary || '系统告警')}</b><p>${esc(a.resource_type || '')}${a.resource_id ? ' / ' + esc(a.resource_id) : ''} · ${esc(String(a.state || ''))} · 发生 ${a.occurrence_count || 1} 次 · ${fmtDate(a.last_seen_at || a.created_at)}</p><div class="os-notif-actions"><button class="os-btn" onclick="osOpenAlert('${esc(a.id)}')">查看对象</button>${a.state === 'active' ? `<button class="os-btn" onclick="osAckAlert('${esc(a.id)}')">确认</button>` : ''}${a.state !== 'resolved' ? `<button class="os-btn" onclick="osResolveAlert('${esc(a.id)}')">解决</button>` : ''}</div></div></div>`;
+      }).join('');
+    });
+    p.innerHTML = head + tabs + (list || '<div class="os-empty">没有新的活动告警</div>');
+    return;
+  }
+  const filters = `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:8px 14px 0">
+    <button class="os-btn${!filter.unread && !filter.severity ? ' primary' : ''}" onclick="osNotifySetFilter(false,'')">全部</button>
+    <button class="os-btn${filter.unread ? ' primary' : ''}" onclick="osNotifySetFilter(true,'')">未读</button>
+    <select aria-label="按级别筛选" onchange="osNotifySetFilter(${filter.unread ? 'true' : 'false'},this.value)" style="height:28px;border-radius:8px;padding:0 8px">
+      <option value=""${!filter.severity ? ' selected' : ''}>全部级别</option>
+      <option value="critical"${filter.severity === 'critical' ? ' selected' : ''}>严重</option>
+      <option value="warning"${filter.severity === 'warning' ? ' selected' : ''}>警告</option>
+      <option value="info"${filter.severity === 'info' ? ' selected' : ''}>信息</option>
+    </select></div>`;
   const groups = {};
-  active.slice(0, 30).forEach(a => { const day = fmtDate(a.last_seen_at || a.created_at || '').slice(0, 10) || '较早'; (groups[day] = groups[day] || []).push(a); });
-  const unread = active.filter(a => !seen.has(a.id)).length;
+  msgs.forEach((m, i) => { const day = fmtDate(m.created_at || '').slice(0, 10) || '较早'; (groups[day] = groups[day] || []).push([m, i]); });
   let list = '';
   Object.keys(groups).sort().reverse().forEach(day => {
-    list += `<div class="os-notif-date">${esc(day)}</div>` + groups[day].map(a => {
-      const sev = a.severity === 'critical' ? 'critical' : a.severity === 'warning' ? 'warn' : '';
-      const icon = a.severity === 'critical' ? 'i-alert-triangle' : a.severity === 'warning' ? 'i-alert-circle' : 'i-info';
-      return `<div class="os-notif-item"><span class="os-notif-icon ${sev}">${osIcon(icon)}</span><div class="os-notif-body"><b>${esc(a.summary || '系统告警')}</b><p>${esc(a.resource_type || '')}${a.resource_id ? ' / ' + esc(a.resource_id) : ''} · ${esc(String(a.state || ''))} · 发生 ${a.occurrence_count || 1} 次 · ${fmtDate(a.last_seen_at || a.created_at)}</p><div class="os-notif-actions"><button class="os-btn" onclick="osOpenAlert('${esc(a.id)}')">查看对象</button>${a.state === 'active' ? `<button class="os-btn" onclick="osAckAlert('${esc(a.id)}')">确认</button>` : ''}${a.state !== 'resolved' ? `<button class="os-btn" onclick="osResolveAlert('${esc(a.id)}')">解决</button>` : ''}</div></div></div>`;
+    list += `<div class="os-notif-date">${esc(day)}</div>` + groups[day].map(([m, i]) => {
+      const sevCls = m.severity === 'critical' ? 'critical' : m.severity === 'warning' ? 'warn' : '';
+      const icon = m.severity === 'critical' ? 'i-alert-triangle' : m.severity === 'warning' ? 'i-alert-circle' : 'i-info';
+      const unread = m.state === 'unread';
+      return `<div class="os-notif-item" style="cursor:pointer;${unread ? '' : 'opacity:.72'}" role="button" tabindex="0" onclick="osOpenMsgByIndex(${i})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();osOpenMsgByIndex(${i});}"><span class="os-notif-icon ${sevCls}">${osIcon(icon)}</span><div class="os-notif-body"><b>${unread ? '<span aria-label="未读" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#dc2626;margin-right:6px"></span>' : ''}${esc(m.title || '通知')}</b><p>${esc(m.body || '')}</p><p>${m.severity === 'critical' ? '严重' : m.severity === 'warning' ? '警告' : '信息'} · ${esc(m.category || '')}${m.muted_by_maintenance ? ' · 维护窗口内已静音' : ''} · ${fmtDate(m.created_at)}</p><div class="os-notif-actions">${unread ? `<button class="os-btn" onclick="event.stopPropagation();osMarkMsgRead('${esc(m.id)}')">标为已读</button>` : ''}<button class="os-btn" onclick="event.stopPropagation();osOpenMsgByIndex(${i})">查看资源</button></div></div></div>`;
     }).join('');
   });
-  p.innerHTML = `<div class="os-panel-head"><h3>通知中心${unread ? ` · ${unread} 条未读` : ''}</h3><div class="row-actions"><button class="os-btn" onclick="osMarkAllAlertsRead()">全部已读</button><button class="os-btn icon" aria-label="关闭" onclick="osTogglePanel()">${osIcon('i-close')}</button></div></div>${list || '<div class="os-empty">没有新的通知或活动告警</div>'}`;
+  p.innerHTML = head + tabs + filters + (list || '<div class="os-empty">没有符合条件的站内通知</div>');
 };
-window.osPollAlerts = async (forceRender) => {
-  if (!osCan(['monitor.read'])) return;
+window.osNotifyTab = t => { OSK.notifyTab = t === 'alerts' ? 'alerts' : 'messages'; osRenderNotify(); if (OSK.notifyTab === 'messages') osRefreshMessages(true); };
+window.osNotifySetFilter = (unread, severity) => { OSK.msgFilter = { unread: !!unread, severity: severity || '' }; osRefreshMessages(true); };
+window.osRefreshMessages = async (render) => {
+  if (!ME) return;
+  const f = OSK.msgFilter || { unread: false, severity: '' };
+  const q = new URLSearchParams({ limit: '100' });
+  if (f.unread) q.set('unread', '1');
+  if (f.severity) q.set('severity', f.severity);
   try {
-    const r = await api('/alerts?state=active'); OSK.alerts = r.items || [];
-    const seen = new Set(OSK.seenAlerts || []); const unread = OSK.alerts.filter(a => !seen.has(a.id)).length;
-    const badge = $('#os-alert-badge'); if (badge) { badge.textContent = String(unread); badge.classList.toggle('hidden', unread === 0); }
-    const btn = $('#os-alert-btn'); if (btn) btn.title = unread ? `${unread} 条未读告警` : '通知中心';
-    if (forceRender || OSK.panel === 'notify') osRenderNotify();
-  } catch (_) { /* health indicator handles offline state */ }
+    const r = await api('/notifications/messages?' + q.toString());
+    OSK.msgs = r.items || []; OSK.msgUnread = r.unread_count || 0;
+    osUpdateNotifyBadge();
+    if (render || OSK.panel === 'notify') osRenderNotify();
+  } catch (_) { /* keep last state */ }
+};
+function osUpdateNotifyBadge() {
+  const seen = new Set(OSK.seenAlerts || []);
+  const alertUnread = osCan(['monitor.read']) ? (OSK.alerts || []).filter(a => !seen.has(a.id)).length : 0;
+  const unread = (OSK.msgUnread || 0) + alertUnread;
+  const badge = $('#os-alert-badge'); if (badge) { badge.textContent = String(unread); badge.classList.toggle('hidden', unread === 0); }
+  const btn = $('#os-alert-btn'); if (btn) btn.title = unread ? `${unread} 条未读通知` : '通知中心';
+}
+window.osPollAlerts = async (forceRender) => {
+  await window.osRefreshMessages(forceRender);
+  if (osCan(['monitor.read'])) {
+    try { const r = await api('/alerts?state=active'); OSK.alerts = r.items || []; } catch (_) { /* health indicator handles offline state */ }
+  }
+  osUpdateNotifyBadge();
+  if (forceRender || OSK.panel === 'notify') osRenderNotify();
 };
 window.desktopPollNotifications = () => osPollAlerts(true);
-window.osMarkAllAlertsRead = () => { OSK.seenAlerts = (OSK.alerts || []).map(a => a.id).slice(0, 200); try { localStorage.setItem('linas.os.seen.' + (ME?.user?.id || 'local'), JSON.stringify(OSK.seenAlerts)); } catch (_) {} osRenderNotify(); const b = $('#os-alert-badge'); b?.classList.add('hidden'); };
+window.osMarkAllMsgsRead = async () => {
+  try { await api('/notifications/messages/read-all', { method: 'POST', body: {} }); osToast('全部站内通知已标为已读', 'ok'); await osRefreshMessages(true); osUpdateNotifyBadge(); } catch (e) { osToast(e.message || '操作失败', 'err'); }
+};
+window.osMarkMsgRead = async id => {
+  try { await api('/notifications/messages/' + encodeURIComponent(id) + '/read', { method: 'POST', body: {} }); await osRefreshMessages(true); osUpdateNotifyBadge(); } catch (e) { osToast(e.message || '操作失败', 'err'); }
+};
+window.osOpenMsgByIndex = async i => {
+  const m = (OSK.msgs || [])[i]; if (!m) return;
+  try { if (m.state === 'unread') await api('/notifications/messages/' + encodeURIComponent(m.id) + '/read', { method: 'POST', body: {} }); } catch (_) { /* jump still allowed */ }
+  const map = { dataset: 'storage', share: 'storage', shares: 'shares', backup_run: 'backup', backup: 'backup', config_restore_job: 'backup', replication_job: 'replication', update: 'ops', archive_job: 'ops', gpu: 'ops', notification: 'ops', maintenance_window: 'ops', security_event: 'security', user: 'users', alert: 'alerts' };
+  const app = map[m.resource_type] || '';
+  await osRefreshMessages(false);
+  if (app && osAllowed(osApp(app))) {
+    if (app === 'alerts' && m.resource_id) { osOpenAlert(m.resource_id); }
+    else { osTogglePanel(); osOpen(app, { message: { type: 'linas-open-resource', resource_type: m.resource_type, resource_id: m.resource_id } }); }
+  } else if (!app || !osAllowed(osApp(app))) { osToast('已标记为已读（当前账户无权打开关联页面）', 'ok'); }
+};
+window.osMarkAllAlertsRead = () => { OSK.seenAlerts = (OSK.alerts || []).map(a => a.id).slice(0, 200); try { localStorage.setItem('linas.os.seen.' + (ME?.user?.id || 'local'), JSON.stringify(OSK.seenAlerts)); } catch (_) {} osRenderNotify(); osUpdateNotifyBadge(); };
 window.osOpenAlert = id => { osTogglePanel(); osOpen('alerts', {message:{type:'linas-open-alert', id}}); };
 window.osAckAlert = async id => { try { await api('/alerts/' + encodeURIComponent(id) + '/ack', {method:'POST'}); osToast('告警已确认', 'ok'); await osPollAlerts(true); osLoadWidgets(); } catch (e) { osToast(e.message, 'err'); } };
 window.osResolveAlert = async id => { try { await api('/alerts/' + encodeURIComponent(id) + '/resolve', {method:'POST'}); osToast('告警已解决', 'ok'); await osPollAlerts(true); osLoadWidgets(); } catch (e) { osToast(e.message, 'err'); } };

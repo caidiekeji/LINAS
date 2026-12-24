@@ -2,11 +2,11 @@
 /* LINAS P0-P5 capability governance frontend: real endpoints only, no placeholders. */
 (function(){
   if (typeof VIEWS === 'undefined') return;
-  const GAP_TAB_ICONS = {storage:'i-hard-drive',protocol:'i-globe',search:'i-search',cfgbackup:'i-archive',security:'i-shield',network:'i-router',apps:'i-container',media:'i-film',vms:'i-monitor',monitor:'i-activity',tasks:'i-wind',lifecycle:'i-history'};
+  const GAP_TAB_ICONS = {storage:'i-hard-drive',protocol:'i-globe',search:'i-search',cfgbackup:'i-archive',security:'i-shield',network:'i-router',apps:'i-container',media:'i-film',vms:'i-monitor',monitor:'i-activity',tasks:'i-wind',lifecycle:'i-history',accelerators:'i-cpu'};
   const GAP_TABS = [
     ['storage','存储运维'],['protocol','协议与 iSCSI'],['search','搜索与传输'],['cfgbackup','配置备份'],
     ['security','安全扩展'],['network','网络扩展'],['apps','应用与容器'],['media','媒体与识别'],
-    ['vms','虚拟机扩展'],['monitor','监控与告警'],['tasks','任务与风扇'],['lifecycle','生命周期与隐私']
+    ['vms','虚拟机扩展'],['accelerators','加速器'],['monitor','监控与告警'],['tasks','任务与风扇'],['lifecycle','生命周期与隐私']
   ];
   const GE = { tab:'storage', data:{} };
   const val = id => $('#'+id)?.value?.trim() ?? '';
@@ -121,43 +121,237 @@
   // upload session + archives
   async function renderSearchTab2(){
     const ds=await dsOptions(); const html=`<div class="card" style="margin-top:14px"><div class="toolbar"><h3>分段上传会话</h3><span class="sub">大文件按 16 MiB 分片，支持断点续传会话</span></div><div class="toolbar"><select id="ge-up-ds">${ds}</select><input id="ge-up-path" placeholder="目标相对路径，如 uploads/demo.bin"><input id="ge-up-size" type="number" placeholder="文件大小（字节）" style="max-width:190px"><button class="btn sm primary" onclick="geCreateUpload()">创建上传会话</button></div><div id="ge-up-box" class="sub"></div></div>
-      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>压缩与解压</h3></div><div class="form-row"><div><label>数据集</label><select id="ge-ar-ds">${ds}</select></div><div><label>源路径（每行一个，相对数据集根）</label><textarea id="ge-ar-paths" rows="3" placeholder="dir/a.txt&#10;dir/b"></textarea></div><div><label>目标归档路径</label><input id="ge-ar-dest" placeholder="archives/backup.zip"></div><div><label>格式</label><select id="ge-ar-fmt"><option value="zip">zip</option><option value="tar.gz">tar.gz</option><option value="7z">7z</option></select><label>压缩级别</label><input id="ge-ar-level" type="number" min="1" max="9" value="6"><label>口令（可选）</label><input id="ge-ar-pass" type="password"></div></div><div class="form-actions"><button class="btn sm primary" onclick="geCompress()">开始压缩</button></div><div class="toolbar" style="margin-top:10px"><input id="ge-ex-path" placeholder="压缩包路径，如 archives/backup.zip" style="min-width:240px"><input id="ge-ex-dest" placeholder="解压目标目录（可选）"><input id="ge-ex-pass" type="password" placeholder="口令（可选）"><button class="btn sm" onclick="gePreviewArchive()">预览压缩包</button><button class="btn sm primary" onclick="geExtractArchive()">解压</button></div><div id="ge-ar-preview"></div></div>
-      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>压缩/解压任务</h3><button class="btn sm" onclick="loadGapTab()">刷新</button></div><div id="ge-ar-jobs">加载中…</div></div>`;
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>压缩</h3><span class="sub">支持 zip / tar.gz / 7z；口令压缩使用 7z 引擎，密码需两次确认</span></div>
+        <div class="form-row">
+          <div><label>数据集</label><select id="ge-ar-ds" onchange="geArchiveEstimate()">${ds}</select></div>
+          <div style="grid-column:span 2"><label>源路径（每行一个，相对数据集根）</label><textarea id="ge-ar-paths" rows="3" placeholder="photos/2024&#10;docs/report.pdf" oninput="geArchiveName();geArchiveEstimate()"></textarea></div>
+          <div><label>压缩格式</label><select id="ge-ar-fmt" onchange="geArchiveName();geArchivePwState()"><option value="zip">zip</option><option value="tar.gz">tar.gz</option><option value="7z">7z</option></select></div>
+          <div style="grid-column:span 2"><label>目标归档路径（默认跟随首个源路径）</label><input id="ge-ar-dest" placeholder="photos/2024.zip" oninput="geArchiveAuto=null"></div>
+          <div><label>压缩级别：<b id="ge-ar-level-val">6</b></label><input id="ge-ar-level" type="range" min="1" max="9" value="6" oninput="document.getElementById('ge-ar-level-val').textContent=this.value"></div>
+          <div><label>口令（可选，8–128 字符）</label><input id="ge-ar-pass" type="password" autocomplete="new-password" oninput="geArchivePwState()"></div>
+          <div><label>确认口令</label><input id="ge-ar-pass2" type="password" autocomplete="new-password" oninput="geArchivePwState()"></div>
+        </div>
+        <div id="ge-ar-est" class="sub" style="margin:8px 0"></div>
+        <div id="ge-ar-pw-msg" class="sub"></div>
+        <div class="form-actions"><button class="btn sm primary" onclick="geCompress()">${ico('i-archive')} 开始压缩</button></div>
+      </div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>解压</h3><span class="sub">先预览内容与安全性，再选择冲突策略解压</span></div>
+        <div class="form-row">
+          <div style="grid-column:span 2"><label>压缩包路径</label><input id="ge-ex-path" placeholder="archives/backup.zip" oninput="geArchiveExtractReset()"></div>
+          <div><label>口令（加密包必填）</label><input id="ge-ex-pass" type="password" autocomplete="off"></div>
+          <div><label>&nbsp;</label><button class="btn sm" onclick="gePreviewArchive()">${ico('i-file-search')} 预览压缩包</button></div>
+        </div>
+        <div id="ge-ar-preview"></div>
+        <div id="ge-ex-form" class="hidden" style="margin-top:10px;border-top:1px solid var(--border-subtle);padding-top:10px">
+          <div class="form-row">
+            <div><label>解压目标目录（可选，默认数据集根）</label><input id="ge-ex-dest" placeholder="例如 restored"></div>
+            <div><label>冲突时文件处理</label><select id="ge-ex-conflict"><option value="rename">重命名保留两份（推荐）</option><option value="skip">跳过已存在文件</option><option value="overwrite">覆盖已存在文件</option></select></div>
+            <div><label>目录结构</label><label class="st-check-line"><input type="checkbox" id="ge-ex-sub" checked> 在目标下创建压缩包同名子目录</label></div>
+          </div>
+          <div class="form-actions"><button class="btn sm primary" id="ge-ex-confirm" onclick="geExtractArchive()">${ico('i-folder-open')} 确认解压</button></div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>压缩/解压任务</h3><button class="btn sm" onclick="geLoadArchiveJobs()">${ico('i-refresh')} 刷新</button></div><div id="ge-ar-jobs">加载中…</div></div>`;
     $('#gap-body').insertAdjacentHTML('beforeend',html);
-    try{ const r=await api('/files/archives'); $('#ge-ar-jobs').innerHTML=table(['任务','动作','格式','路径','状态','进度','操作'],list(r).map(j=>[`<span class="code">${esc((j.id||'').slice(0,12))}</span>`,esc(j.kind||j.action||'-'),esc(j.format||'-'),esc(j.dest_path||j.source_path||j.path||'-'),stateTag(j.state),`${j.progress_pct??0}%`,['queued','running'].includes(j.state)?btn('取消','geCancelArchive('+js(String(j.id))+')','sm danger'):esc(j.error||'')]),'暂无任务'); }catch(e){ $('#ge-ar-jobs').innerHTML=emptyBox(e.message); }
+    geArchiveName(); geArchivePwState(); geLoadArchiveJobs();
+  }
+  let geArchiveAuto=true;
+  window.geArchiveName=()=>{
+    const dest=$('#ge-ar-dest'); if(!dest) return;
+    if(dest.value && !geArchiveAuto) return;
+    const paths=($('#ge-ar-paths')?.value||'').split('\n').map(s=>s.trim()).filter(Boolean);
+    const fmt=val('ge-ar-fmt')||'zip'; const ext=fmt==='tar.gz'?'tar.gz':fmt;
+    if(!paths.length){ dest.value=''; return; }
+    const first=paths[0].replace(/^\/+|\/+$/g,''); const parts=first.split('/'); const base=(parts.pop()||'archive'); const parent=parts.join('/');
+    const stem=base.replace(/\.[^.]+$/,'')||'archive';
+    const suffix=paths.length>1?`-等${paths.length}项`:'';
+    dest.value=(parent?parent+'/':'')+stem+suffix+'.'+ext; geArchiveAuto=true;
+  };
+  window.geArchivePwState=()=>{
+    const fmt=val('ge-ar-fmt'); const p=$('#ge-ar-pass'), p2=$('#ge-ar-pass2'), msg=$('#ge-ar-pw-msg'); if(!p) return;
+    const tar=fmt==='tar.gz'; p.disabled=tar; p2.disabled=tar;
+    if(tar){ msg.textContent='tar.gz 不支持内置口令，请选择 zip 或 7z'; return; }
+    if(!p.value && !p2.value){ msg.textContent=''; return; }
+    if(p.value.length<8){ msg.innerHTML='<span style="color:var(--danger,#dc2626)">口令至少 8 个字符</span>'; return; }
+    if(p.value!==p2.value){ msg.innerHTML='<span style="color:var(--danger,#dc2626)">两次输入的口令不一致</span>'; return; }
+    msg.innerHTML='<span style="color:var(--success,#16a34a)">两次口令一致</span>';
+  };
+  let geEstTimer=null;
+  window.geArchiveEstimate=()=>{
+    clearTimeout(geEstTimer); geEstTimer=setTimeout(async()=>{
+      const out=$('#ge-ar-est'), ds=val('ge-ar-ds'); if(!out||!ds) return;
+      const paths=($('#ge-ar-paths')?.value||'').split('\n').map(s=>s.trim()).filter(Boolean);
+      if(!paths.length){ out.textContent='填写源路径后显示大小预估'; return; }
+      try{ const r=await api('/files/archives/estimate',{method:'POST',body:{dataset_id:ds,paths}});
+        const miss=(r.missing||[]).length;
+        out.innerHTML=`包含 ${r.file_count} 个文件，源大小 ${fmtBytes(r.total_bytes)}；预估归档输出 ≤ ${fmtBytes(r.estimate_max_bytes)}（实际取决于内容可压缩性）`+(miss?`<span style="color:var(--danger,#dc2626)"> · ${miss} 个路径不存在</span>`:'');
+      }catch(e){ out.textContent='大小预估失败：'+e.message; }
+    },350);
+  };
+  window.geCompress = () => run(async()=>{
+    const paths=($('#ge-ar-paths')?.value||'').split('\n').map(s=>s.trim()).filter(Boolean);
+    if(!paths.length) return toast('请填写至少一个源路径','err');
+    if(!val('ge-ar-dest')) return toast('请填写目标归档路径','err');
+    const fmt=val('ge-ar-fmt'), pass=$('#ge-ar-pass')?.value||'', pass2=$('#ge-ar-pass2')?.value||'';
+    if(fmt!=='tar.gz' && pass){ if(pass.length<8) return toast('口令至少 8 个字符','err'); if(pass!==pass2) return toast('两次输入的口令不一致','err'); }
+    if(fmt!=='tar.gz' && pass2 && !pass) return toast('请输入口令','err');
+    await api('/files/archives/compress',{method:'POST',body:{dataset_id:val('ge-ar-ds'),paths,dest_path:val('ge-ar-dest'),format:fmt,level:num('ge-ar-level')||6,password:(fmt!=='tar.gz'&&pass)?pass:null}});
+    toast('压缩任务已创建','ok'); geArchiveAuto=true; geLoadArchiveJobs();
+  });
+  window.geArchiveExtractReset=()=>{ $('#ge-ex-form')?.classList.add('hidden'); $('#ge-ar-preview').innerHTML=''; };
+  window.gePreviewArchive = () => run(async()=>{
+    const path=val('ge-ex-path'); if(!path) return toast('请填写压缩包路径','err');
+    const r=await api('/files/archives/preview',{method:'POST',body:{dataset_id:val('ge-ar-ds'),path,password:val('ge-ex-pass')||null}});
+    const entries=list(r,'entries'); const unsafe=Number(r.unsafe_entries)||0; const trunc=!!r.truncated;
+    const summary=`<div class="ge-arch-summary"><span>${ico('i-file-text')} 共 <b>${r.entry_count}</b> 个条目</span><span>解压后大小 <b>${fmtBytes(r.expanded_bytes)}</b></span>${r.password_used?'<span class="tag info">已使用口令</span>':''}${unsafe?`<span class="tag danger">${ico('i-alert-triangle')} ${unsafe} 个危险条目（路径穿越/符号链接），禁止解压</span>`:''}</div>`;
+    const rows=entries.slice(0,300).map(e=>[esc(e.name)+(e.unsafe?' <span class="tag danger">危险</span>':''),e.is_dir?'目录':e.is_symlink?'符号链接':'文件',e.is_dir?'-':fmtBytes(e.size),e.compressed_size!=null?fmtBytes(e.compressed_size):'-']);
+    $('#ge-ar-preview').innerHTML=summary+(trunc?`<p class="sub">仅展示前 ${entries.length} 个条目，压缩包共 ${r.entry_count} 个。</p>`:'')+table(['名称','类型','大小','压缩后'],rows,'压缩包为空');
+    const form=$('#ge-ex-form'); if(form) form.classList.remove('hidden');
+    const confirm=$('#ge-ex-confirm'); if(confirm){ confirm.disabled=unsafe>0; confirm.title=unsafe>0?'存在危险条目，禁止解压':''; }
+  });
+  window.geExtractArchive = () => run(async()=>{
+    const path=val('ge-ex-path'); if(!path) return toast('请填写压缩包路径','err');
+    const res=await api('/files/archives/extract',{method:'POST',body:{dataset_id:val('ge-ar-ds'),path,dest_path:val('ge-ex-dest')||null,password:val('ge-ex-pass')||null,conflict_policy:val('ge-ex-conflict')||'rename',create_subfolder:!!$('#ge-ex-sub')?.checked}});
+    toast('解压任务已创建'+(res.subfolder?'，将解压到 '+res.subfolder+' 子目录':''),'ok'); geLoadArchiveJobs();
+  });
+  window.geCancelArchive = id => run(async()=>{ await api('/files/archives/'+encodeURIComponent(id)+'/cancel',{method:'POST',body:{}}); toast('任务已取消','ok'); geLoadArchiveJobs(); });
+  window.geLoadArchiveJobs = async () => {
+    const box=$('#ge-ar-jobs'); if(!box) return;
+    try{
+      const r=await api('/files/archives');
+      const rows=list(r).map(j=>{
+        const pct=Number(j.progress_pct)||0, total=Number(j.total_bytes)||0, done=Number(j.processed_bytes)||0, speed=Number(j.speed_bps)||0;
+        const prog=['queued','running','cancelling'].includes(j.state)
+          ? `<div class="ge-prog"><div class="ge-prog-track"><i style="width:${Math.max(0,Math.min(100,pct)).toFixed(1)}%"></i></div><span>${pct.toFixed(0)}%${total?` · ${fmtBytes(done)} / ${fmtBytes(total)}`:''}${speed>0?` · ${fmtBytes(speed)}/s`:''}</span></div>`
+          : (j.output_path?`<span class="code">${esc(j.output_path)}</span>`:(j.error?`<span class="sub" style="color:var(--danger,#dc2626)">${esc(j.error)}</span>`:'-'));
+        return [`<span class="code">${esc((j.id||'').slice(0,12))}</span>`,esc(j.action==='compress'?'压缩':j.action==='extract'?'解压':(j.action||'-')),esc(j.format||'-'),esc(j.dest_path||'-'),stateTag(j.state),prog,['queued','running','cancelling'].includes(j.state)?btn('取消','geCancelArchive('+js(String(j.id))+')','sm danger'):''];
+      });
+      box.innerHTML=table(['任务','动作','格式','路径','状态','进度/结果','操作'],rows,'暂无任务');
+      if(list(r).some(j=>['queued','running','cancelling'].includes(j.state))) setTimeout(()=>{ if($('#ge-ar-jobs')) geLoadArchiveJobs(); },2000);
+    }catch(e){ box.innerHTML=emptyBox(e.message); }
   }
   window.geCreateUpload = () => run(async()=>{ const r=await api('/files/uploads',{method:'POST',body:{dataset_id:val('ge-up-ds'),path:val('ge-up-path'),size_bytes:num('ge-up-size'),overwrite:true}}); $('#ge-up-box').innerHTML=`上传会话 <span class="code">${esc(r.upload_id)}</span> 已创建：分片 ${esc(r.part_size_bytes)} 字节 × ${esc(r.parts_total)} 片；<button class="btn sm" onclick="geUploadFile('${esc(r.upload_id)}')">选择文件并上传全部分片</button> <button class="btn sm" onclick="geCompleteUpload('${esc(r.upload_id)}')">完成会话</button> <button class="btn sm danger" onclick="geCancelUpload('${esc(r.upload_id)}')">取消</button>`; toast('上传会话已创建','ok'); });
   window.geUploadFile = async id => { const inp=document.createElement('input'); inp.type='file'; inp.onchange=async()=>{ const f=inp.files[0]; if(!f) return; try{ const sess=await api('/files/uploads/'+encodeURIComponent(id)); const ps=sess.part_size_bytes||16*1024*1024; const total=Math.ceil(f.size/ps); for(let i=0;i<total;i++){ const chunk=f.slice(i*ps,(i+1)*ps); const res=await fetch(`/api/v1/files/uploads/${encodeURIComponent(id)}/parts/${i+1}`,{method:'PUT',body:chunk,credentials:'same-origin'}); if(!res.ok){ const d=await res.json().catch(()=>({})); throw new Error(errText(d)); } toast(`已上传分片 ${i+1}/${total}`); } toast('全部分片已上传，请点击完成会话','ok'); }catch(e){showErr(e)} }; inp.click(); };
   window.geCompleteUpload = id => run(async()=>{ await api('/files/uploads/'+encodeURIComponent(id)+'/complete',{method:'POST',body:{}}); toast('上传已完成','ok'); });
   window.geCancelUpload = id => run(async()=>{ await api('/files/uploads/'+encodeURIComponent(id),{method:'DELETE'}); toast('上传会话已取消','ok'); });
-  window.geCompress = () => run(async()=>{ await api('/files/archives/compress',{method:'POST',body:{dataset_id:val('ge-ar-ds'),paths:$('#ge-ar-paths').value.split('\n').map(s=>s.trim()).filter(Boolean),dest_path:val('ge-ar-dest'),format:val('ge-ar-fmt'),level:num('ge-ar-level')||6,password:val('ge-ar-pass')||null}}); toast('压缩任务已创建','ok'); loadGapTab(); });
-  window.gePreviewArchive = () => run(async()=>{ const r=await api('/files/archives/preview',{method:'POST',body:{dataset_id:val('ge-ar-ds'),path:val('ge-ex-path'),password:val('ge-ex-pass')||null}}); $('#ge-ar-preview').innerHTML=`<p class="sub">共 ${r.total??list(r,'entries').length} 个条目</p>`+table(['名称','大小','类型'],list(r,'entries').slice(0,200).map(e=>[esc(e.path||e.name),fmtBytes(e.size),esc(e.type||'-')]),'压缩包为空'); });
-  window.geExtractArchive = () => run(async()=>{ await api('/files/archives/extract',{method:'POST',body:{dataset_id:val('ge-ar-ds'),path:val('ge-ex-path'),dest_path:val('ge-ex-dest')||null,password:val('ge-ex-pass')||null,overwrite:true}}); toast('解压任务已创建','ok'); loadGapTab(); });
-  window.geCancelArchive = id => run(async()=>{ await api('/files/archives/'+encodeURIComponent(id)+'/cancel',{method:'POST',body:{}}); toast('任务已取消','ok'); loadGapTab(); });
+
+  // ---------- A-56 GPU 与加速器 ----------
+  async function renderAcceleratorsTab(){
+    const data=await api('/hardware/accelerators');
+    const devices=list(data), assignments=list(data,'assignments'), events=list(data,'events'), policy=data.policy||{};
+    GE.accel = { devices, assignments, policy };
+    let apps=[], vms=[];
+    try{ apps=list(await api('/apps')); }catch(_){}
+    try{ vms=list(await api('/vms')); }catch(_){}
+    GE.accel.apps=apps; GE.accel.vms=vms;
+    const caps=d=>{ const c=d.capabilities||{}; return [c.transcode&&'转码',c.encode&&'编码',c.ai&&'AI',c.passthrough&&'直通',c.unverified&&'未验证'].filter(Boolean).map(x=>tag(x,x==='未验证'?'warn':'info')).join(' ')||'<span class="sub">无已认证能力</span>'; };
+    const stateText={ready:'可用',driver_error:'驱动异常',passthrough_only:'仅直通',unverified:'未验证'};
+    const occ=d=>{ const o=d.occupancy||{}; if(!o.busy) return tag('空闲','ok'); const label=o.type==='transcode'?`媒体转码 ×${o.session_count||1}`:o.type==='app'?`应用 ${o.name}`:o.type==='vm'?`虚拟机 ${o.name}`:o.type; return tag('占用：'+label,o.type==='transcode'?'info':'warn'); };
+    const devCards=devices.map(d=>{
+      const st=d.selftest; const busy=!!(d.occupancy&&d.occupancy.busy); const exclusive=busy && (d.occupancy.type==='app'||d.occupancy.type==='vm');
+      return `<div class="card accel-card"><div class="accel-head"><div><div class="eyebrow">${esc(d.vendor||'')} · ${esc(d.pci_address)}</div><h3>${esc(d.model||'加速设备')}</h3></div>${tag(stateText[d.state]||d.state||'未知',d.state==='ready'?'ok':(d.state==='driver_error'?'err':'warn'))}</div>
+        <div class="accel-badges">${caps(d)}</div>
+        <div class="accel-meta"><span>显存 ${d.vram_bytes?fmtBytes(d.vram_bytes):'-'}</span><span>驱动 ${esc(d.driver||'未加载')}</span><span>IOMMU 组 ${esc(d.iommu_group||'-')}</span><span>温度 ${d.temperature_c!=null?Number(d.temperature_c).toFixed(0)+' °C':'-'}</span><span>利用率 ${d.utilization_pct!=null?Number(d.utilization_pct).toFixed(0)+'%':'-'}</span></div>
+        ${d.error?`<div class="accel-error">${ico('i-alert-triangle')} ${esc(d.error)}</div>`:''}
+        ${st?`<div class="sub">自检：${st.ok?tag('通过','ok'):tag('未通过','warn')} · ${esc(st.detail||'')} · ${fmtDate(st.at)}</div>`:''}
+        <div class="accel-state">${occ(d)}${(d.capabilities&&d.capabilities.unverified)?'<span class="sub">未验证设备，仅可直通，不提供转码加速</span>':''}</div>
+        <div class="row-actions">${!exclusive?btn('分配','geAccelAssign('+js(String(d.pci_address))+')','sm primary'):''}${(d.capabilities&&d.capabilities.transcode)?btn('设为首选转码','geAccelPrefer('+js(String(d.pci_address))+')','sm'):''}${!exclusive&&d.driver_loaded?btn('运行自检','geAccelTest('+js(String(d.pci_address))+')','sm'):''}${busy&&d.occupancy.type==='transcode'?`<span class="sub">共享租约随播放结束自动释放</span>`:''}</div></div>`;
+    }).join('');
+    const empty=devices.length?'' : `<div class="empty">${data.items&&data.items.length===0?'未检测到 GPU 或驱动未加载':'未检测到 GPU 或驱动未加载'}</div>`;
+    const asgRows=assignments.map(a=>[esc(a.assigned_type==='vm'?'虚拟机':a.assigned_type==='app'?'应用':a.assigned_type==='transcode'?'媒体转码':a.assigned_type),`<b>${esc(a.name||a.assigned_id)}</b>`,`<span class="code">${esc(a.pci_address)}</span>`,esc({exclusive:'独占',shared:'共享',session:'会话共享'}[a.mode]||a.mode),stateTag(a.status),fmtDate(a.started_at||a.created_at),a.assigned_type==='transcode'?'<span class="sub">会话结束自动释放</span>':btn('释放','geAccelRelease('+js(String(a.id))+','+js(String(a.pci_address))+')','sm danger')]);
+    const evRows=events.map(e=>[fmtDate(e.created_at),stateTag(e.event_type==='assign'?'assigned':e.event_type==='release'?'released':e.event_type==='missing'?'missing':e.event_type),`<span class="code">${esc(e.pci_address||'-')}</span>`,esc(e.assigned_type||'-'),esc(e.assigned_id||'-'),`<span class="sub">${esc(e.detail||'')}</span>`]);
+    const transDevs=devices.filter(d=>d.capabilities&&d.capabilities.transcode);
+    const polHtml=`<div class="form-row"><div><label>自动选择空闲硬件</label><label class="st-check-line"><input type="checkbox" id="ge-gpu-auto" ${policy.auto_select!==false?'checked':''}> 自动选择空闲 GPU 转码（无空闲时按下方策略回退）</label></div><div><label>无硬件时回退 CPU（默认开）</label><label class="st-check-line"><input type="checkbox" id="ge-gpu-fallback" ${policy.cpu_fallback!==false?'checked':''}> 无空闲硬件时回退 CPU 转码</label></div><div><label>CPU 转码并发（1–4）</label><select id="ge-gpu-cpu">${[1,2,3,4].map(n=>`<option value="${n}" ${Number(policy.cpu_concurrency||2)===n?'selected':''}>${n} 路</option>`).join('')}</select></div><div><label>媒体转码优先设备</label><select id="ge-gpu-media"><option value="" ${!policy.media_gpu||policy.media_gpu==='auto'?'selected':''}>自动（空闲硬件）</option><option value="cpu" ${policy.media_gpu==='cpu'?'selected':''}>仅 CPU（不使用硬件）</option>${transDevs.map(d=>`<option value="${esc(d.pci_address)}" ${policy.media_gpu===d.pci_address?'selected':''}>${esc(d.model||d.pci_address)} · ${esc(d.pci_address)}</option>`).join('')}</select></div></div><div class="form-actions"><button class="btn sm primary" onclick="geAccelSavePolicy()">保存转码策略</button></div>`;
+    const html=section('加速器概览',`<div class="accel-summary"><span>IOMMU：${data.iommu_enabled?tag('已启用','ok'):tag('未启用','warn')}</span><span>VFIO：${data.vfio_available?tag('可用','ok'):tag('不可用','warn')}</span><span>硬件转码会话：<b>${data.active_hw_sessions??0}</b></span><span>CPU 转码会话：<b>${data.cpu_active??0}</b> / ${Number(policy.cpu_concurrency||2)}</span></div><div class="row-actions"><button class="btn sm" onclick="geAccelProbe()">刷新探测</button><button class="btn sm" onclick="geAccelOpen('vms')">虚拟机 PCI 直通</button><button class="btn sm" onclick="geAccelOpen('apps')">应用 GPU 声明</button></div>` +
+      `<div class="grid g2 accel-grid" style="margin-top:12px">${devCards||empty}</div>`)+
+      section('转码策略', polHtml, 'GPU 转码会话按驱动能力共享；硬件编码失败自动回退 CPU')+
+      section('设备分配', table(['负载类型','名称','设备 ID','分配方式','状态','开始时间','操作'],asgRows,'当前没有设备分配'))+
+      section('占用历史', table(['时间','事件','设备','负载类型','负载 ID','详情'],evRows,'暂无占用/释放记录'),'最近 200 次分配、释放、自检与掉线事件');
+    $('#gap-body').innerHTML=html;
+  }
+  window.geAccelOpen = t => { if(t==='vms'){ gapGo('vms'); return; } gapGo('apps'); };
+  window.geAccelProbe = () => run(async()=>{ await api('/hardware/accelerators/probe',{method:'POST',body:{}}); toast('设备探测已完成','ok'); loadGapTab(); });
+  window.geAccelSavePolicy = () => run(async()=>{ await api('/hardware/accelerators/policy',{method:'PUT',body:{auto_select:chk('ge-gpu-auto'),cpu_fallback:chk('ge-gpu-fallback'),cpu_concurrency:Number(val('ge-gpu-cpu')||2),media_gpu:val('ge-gpu-media')||''}}); toast('转码策略已保存','ok'); loadGapTab(); });
+  window.geAccelPrefer = pci => run(async()=>{ const p=GE.accel?.policy||{}; await api('/hardware/accelerators/policy',{method:'PUT',body:{auto_select:p.auto_select!==false,cpu_fallback:p.cpu_fallback!==false,cpu_concurrency:Number(p.cpu_concurrency||2),media_gpu:pci}}); toast('已设为首选转码设备','ok'); loadGapTab(); });
+  window.geAccelTest = pci => run(async()=>{ toast('正在运行自检（最多 8 秒）…','info',1200); const r=await api('/hardware/accelerators/selftest',{method:'POST',body:{pci_address:pci}}); const res=r.result||{}; toast((res.ok?'自检通过：':'自检未通过：')+(res.detail||'')+'（'+(res.duration_ms||0)+' ms）',res.ok?'ok':'warn',4500); loadGapTab(); });
+  window.geAccelAssign = pci => {
+    const apps=GE.accel?.apps||[], vms=GE.accel?.vms||[];
+    if(!apps.length && !vms.length) return toast('没有可分配的应用或虚拟机','err');
+    const opts=[...apps.map(a=>`<option value="app:${esc(a.id)}">应用 · ${esc(a.name)}</option>`),...vms.map(v=>`<option value="vm:${esc(v.id)}">虚拟机 · ${esc(v.name)}${v.state&&v.state!=='shutoff'?'（'+esc(v.state)+'）':''}</option>`)].join('');
+    modal('分配加速设备 · '+pci,`<p class="sub">设备 <span class="code">${esc(pci)}</span> 将以独占租约分配给目标负载；同一设备不可同时分配给虚拟机、应用或硬件转码。</p><div class="form-row"><div><label>目标负载</label><select id="ge-gpu-target">${opts}</select></div></div><label class="st-check-line"><input type="checkbox" id="ge-gpu-decl" checked> 若目标为应用，自动写入 manifest：requires_gpu=true</label><p class="sub">分配给虚拟机要求虚拟机已停止且 IOMMU/VFIO 可用；分配应用会自动重建容器，失败自动回滚。</p><div class="form-actions"><button class="btn primary" onclick="geAccelAssignSubmit(${js(pci)})">确认分配</button><button class="btn" onclick="closeModal()">取消</button></div>`);
+  };
+  window.geAccelAssignSubmit = pci => run(async()=>{
+    const raw=val('ge-gpu-target'); const i=raw.indexOf(':'); const type=raw.slice(0,i), id=raw.slice(i+1);
+    if(type==='app' && chk('ge-gpu-decl')) await api('/apps/'+encodeURIComponent(id)+'/manifest',{method:'PUT',body:{requires_gpu:true}});
+    await api('/hardware/accelerators/assign',{method:'POST',body:{pci_address:pci,target_type:type,target_id:id}});
+    closeModal(); toast('设备已分配','ok'); loadGapTab();
+  });
+  window.geAccelRelease = (id,pci) => run(async()=>{ if(!confirm('释放设备 '+pci+' 的分配租约？请确认负载已停止。')) return; await api('/hardware/accelerators/release',{method:'POST',body:{assignment_id:id}}); toast('设备已释放','ok'); loadGapTab(); });
 
   // ---------- P2 config backup ----------
   async function renderCfgBackupTab(){
     const [backs,jobs,plans,reports] = await Promise.all([api('/backup/config').catch(()=>({items:[]})),api('/backup/config/restore-jobs').catch(()=>({items:[]})),api('/backup/verify-plans').catch(()=>({items:[]})),api('/backup/config/verify-reports').catch(()=>({reports:[],actions:[]}))]);
     const bRows=list(backs).map(b=>[esc(b.name),stateTag(b.status),fmtBytes(b.size_bytes),fmtDate(b.created_at),`<div class="row-actions"><a class="btn sm" href="/api/v1/backup/config/${encodeURIComponent(b.id)}/download">下载</a>${btn('校验','geVerifyBackup('+js(String(b.id))+')')}${btn('删除','geDelConfigBackup('+js(String(b.id))+')','sm danger')}</div>`]);
-    const jRows=list(jobs).map(j=>[`<span class="code">${esc((j.id||'').slice(0,12))}</span>`,stateTag(j.state),fmtDate(j.created_at),`<div class="row-actions">${btn('保护状态','geRestoreProtection('+js(String(j.id))+')')}${btn('应用恢复','geShowApplyRestore('+js(String(j.id))+')','sm primary')}</div>`]);
+    const jState = j => {
+      const p=j.preflight||{}, r=j.result||{};
+      const deadline = j.confirm_deadline || (j.state==='awaiting_confirmation' ? r.confirm_deadline : null);
+      const expire = j.expires_at || (j.state==='protection_pending' || j.state==='preflight' ? p.expires_at : null);
+      switch(j.state){
+        case 'preflight': return tag('预检完成','info')+(expire?`<div class="sub" data-cfg-deadline="${esc(expire)}">预检有效期计算中</div>`:'');
+        case 'protection_pending': return tag('待释放保护','warn')+(expire?`<div class="sub" data-cfg-deadline="${esc(expire)}">预检有效期计算中</div>`:'');
+        case 'applying': return tag('应用中','info');
+        case 'awaiting_confirmation': return tag('待确认保留','warn')+(deadline?`<div class="sub" data-cfg-deadline="${esc(deadline)}">自动回滚倒计时计算中</div>`:'');
+        case 'rolled_back': return tag('已自动回滚','info')+`<div class="sub">${fmtDate(r.rolled_back_at)} 未确认已恢复原配置</div>`;
+        case 'rollback_failed': return tag('回滚失败','err')+`<div class="sub">${esc(r.auto_rollback_error||'')}</div>`;
+        case 'expired': return tag('预检过期','warn');
+        case 'completed': return tag('已保留新配置','ok');
+        default: return stateTag(j.state);
+      }
+    };
+    const jRows=list(jobs).map(j=>{
+      const p=j.preflight||{}, r=j.result||{};
+      const info = `${esc(p.source_system_version||'—')} · ${p.include_sensitive?'含敏感项':'不含敏感项'}`;
+      let acts = '';
+      if(j.state==='preflight' || j.state==='protection_pending') acts += btn('保护状态','geRestoreProtection('+js(String(j.id))+')');
+      if(j.state==='protection_pending') acts += btn('应用恢复','geShowApplyRestore('+js(String(j.id))+')','sm primary');
+      if(j.state==='awaiting_confirmation') acts += btn('保留新配置','geShowConfirmRestore('+js(String(j.id))+')','sm primary');
+      if(['applying','awaiting_confirmation','rolled_back','rollback_failed','expired','completed'].includes(j.state)) acts += btn('详情','geShowCfgJob('+js(String(j.id))+')');
+      return [`<span class="code">${esc((j.id||'').slice(0,12))}</span><div class="sub">${esc(j.backup_id||'')}</div>`, jState(j), info, fmtDate(j.created_at), `<div class="row-actions" style="flex-wrap:wrap">${acts}</div>`];
+    });
     const pRows=list(plans).map(p=>[esc(p.name),esc(p.schedule),esc(p.target_id||'全局'),p.ignore_protection?tag('忽略保护','warn'):tag('保护','ok'),p.enabled?tag('启用','ok'):tag('停用','warn'),p.last_run_at?fmtDate(p.last_run_at):'从未',esc(p.last_status||'-'),`<div class="row-actions">${btn('立即校验','geRunPlan('+js(String(p.id))+')')}${btn('删除','geDelPlan('+js(String(p.id))+')','sm danger')}</div>`]);
     const rRows=list(reports,'reports').map(r=>[fmtDate(r.created_at),stateTag(r.status),esc(r.checked_objects),esc(r.summary)]);
     const html=section('系统配置备份',`<div class="toolbar"><input id="ge-cb-name" placeholder="备份名称"><label class="sub"><input id="ge-cb-sens" type="checkbox" style="width:auto"><span>包含敏感项（需 ≥12 位口令）</span></label><input id="ge-cb-pass" type="password" placeholder="敏感项加密口令"><input id="ge-cb-cur" type="password" placeholder="当前账户口令"><button class="btn sm primary" onclick="geExportConfig()">导出配置备份</button>${btn('导入预检','geShowImportPreflight()')}<a class="btn sm" href="/api/v1/backup/health-report" target="_blank">健康报告 JSON</a><a class="btn sm" href="/api/v1/backup/health-report?format=html" target="_blank">HTML</a></div>`+table(['名称','状态','大小','创建时间','操作'],bRows,'暂无配置备份'))+
-      section('配置恢复任务',table(['任务','状态','创建时间','操作'],jRows,'暂无恢复任务'))+
+      section('配置恢复任务',table(['任务','状态','备份版本/敏感项','创建时间','操作'],jRows,'暂无恢复任务'),'应用恢复会重启系统并进入 10 分钟确认期：恢复后请在提示条点击“保留新配置”，超时将自动回滚到导入前配置并再次重启')+
       section('完整性校验计划',`<div class="toolbar"><input id="ge-vp-name" placeholder="计划名称"><input id="ge-vp-sched" value="0 4 * * *" placeholder="Cron 5 段" style="max-width:150px"><label class="sub"><input id="ge-vp-ignore" type="checkbox" style="width:auto"><span>忽略保护标记</span></label><button class="btn sm primary" onclick="geCreatePlan()">新增计划</button></div>`+table(['名称','计划','目标','保护','状态','上次运行','结果','操作'],pRows,'暂无校验计划')+
       `<h3 style="margin-top:14px">校验报告</h3>`+table(['时间','状态','检查项','摘要'],rRows,'暂无报告')+
       `<div class="toolbar" style="margin-top:10px"><select id="ge-int-act"><option value="mark_corrupt">标记损坏</option><option value="quarantine">隔离</option><option value="repair">修复</option><option value="restore_from_snapshot">从快照恢复</option></select><input id="ge-int-target" placeholder="目标配置备份 ID（可选）"><input id="ge-int-note" placeholder="备注"><button class="btn sm" onclick="geIntegrityAction()">记录完整性处置</button></div>`);
     $('#gap-body').innerHTML=html;
+    geCfgTick();
+    clearInterval(window._GE_CFG_TIMER);
+    if(document.querySelector('[data-cfg-deadline]')) window._GE_CFG_TIMER=setInterval(geCfgTick,1000);
+  }
+  function geCfgTick(){
+    document.querySelectorAll('[data-cfg-deadline]').forEach(el=>{
+      const t=Date.parse(el.getAttribute('data-cfg-deadline')); if(isNaN(t)){ el.textContent='有效期未记录'; return; }
+      const left=Math.floor((t-Date.now())/1000);
+      if(left<=0){ el.textContent = el.textContent.includes('自动回滚') ? '确认期已结束（等待系统执行自动回滚）' : '预检已过期，请重新上传预检'; return; }
+      const m=Math.floor(left/60), sec=left%60;
+      const prefix = el.textContent.includes('自动回滚') ? '距离自动回滚 ' : '有效期剩余 ';
+      el.textContent = prefix + `${m}:${String(sec).padStart(2,'0')}`;
+    });
   }
   window.geExportConfig = () => run(async()=>{ await api('/backup/config/export',{method:'POST',body:{name:val('ge-cb-name'),include_sensitive:chk('ge-cb-sens'),passphrase:val('ge-cb-pass')||null,current_password:val('ge-cb-cur')}}); toast('配置备份已导出','ok'); loadGapTab(); });
   window.geVerifyBackup = id => run(async()=>{ await api(`/backup/config/${encodeURIComponent(id)}/verify`,{method:'POST',body:{}}); toast('校验完成','ok'); loadGapTab(); });
   window.geDelConfigBackup = id => run(async()=>{ await api('/backup/config/'+encodeURIComponent(id),{method:'DELETE'}); toast('已删除','ok'); loadGapTab(); });
-  window.geShowImportPreflight = () => modal('导入配置预检',`<label>备份文件</label><input id="ge-imp-file" type="file" accept=".json,.linasbackup"><label>备份口令（如导出时启用敏感项加密）</label><input id="ge-imp-pass" type="password"><div class="form-actions"><button class="btn primary" onclick="geImportPreflight()">上传并预检</button></div>`);
-  window.geImportPreflight = () => run(async()=>{ const f=$('#ge-imp-file')?.files?.[0]; if(!f) throw new Error('请选择备份文件'); const b64=await new Promise((res,rej)=>{ const fr=new FileReader(); fr.onload=()=>res(String(fr.result).split(',')[1]||''); fr.onerror=rej; fr.readAsDataURL(f); }); const r=await api('/backup/config/import/preflight',{method:'POST',body:{filename:f.name,content_base64:b64,passphrase:val('ge-imp-pass')||null}}); closeModal(); modal('预检结果',`<pre class="code" style="white-space:pre-wrap">${esc(JSON.stringify(r,null,2))}</pre><p class="sub">预检通过后，请在配置恢复任务中查看并释放保护、应用恢复。</p>`); loadGapTab(); });
+  window.geShowImportPreflight = () => modal('导入配置预检（仅 Owner）',`<label>备份文件（≤100 MiB，版本不得高于当前系统）</label><input id="ge-imp-file" type="file" accept=".json,.linasbackup,.linasconfig.enc,.enc"><label>备份口令（如导出时启用敏感项加密）</label><input id="ge-imp-pass" type="password"><label>MFA 重验：6 位动态码或当前账户口令（已启用 MFA 的 Owner 必填；未启用 MFA 可留空）</label><input id="ge-imp-code" type="password" autocomplete="off" placeholder="6 位动态码 / 当前账户口令"><p class="sub">预检仅解密到内存并校验完整性，不写入任何配置；结果 10 分钟内有效。通过后需在恢复任务中释放保护并输入 RESTORE CONFIG + Owner 口令应用。</p><div class="form-actions"><button class="btn primary" onclick="geImportPreflight()">上传并预检</button></div>`);
+  window.geImportPreflight = () => run(async()=>{ const f=$('#ge-imp-file')?.files?.[0]; if(!f) throw new Error('请选择备份文件'); if(f.size>100*1024*1024) throw new Error('备份文件超过 100 MiB'); const rv=val('ge-imp-code').trim(); if(rv){ await api('/auth/reverify',{method:'POST',body:/^\d{6}$/.test(rv)?{code:rv}:{password:rv}}); } const b64=await new Promise((res,rej)=>{ const fr=new FileReader(); fr.onload=()=>res(String(fr.result).split(',')[1]||''); fr.onerror=rej; fr.readAsDataURL(f); }); const r=await api('/backup/config/import/preflight',{method:'POST',body:{filename:f.name,content_base64:b64,passphrase:val('ge-imp-pass')||null}}); closeModal(); modal('预检结果',`<div class="kv"><div class="k">来源版本</div><div>${esc(r.preflight?.source_system_version||'—')}</div><div class="k">包含敏感项</div><div>${r.preflight?.include_sensitive?tag('是（将替换凭据与密钥）','warn'):tag('否','ok')}</div><div class="k">表数量</div><div>${(r.preflight?.tables||[]).length}</div><div class="k">有效期至</div><div data-cfg-deadline="${esc(r.expires_at||'')}">${fmtDate(r.expires_at)}</div></div><div class="sub" style="margin-top:8px">${esc((r.preflight?.warnings||[]).join('；'))}</div><pre class="code" style="white-space:pre-wrap;max-height:220px;overflow:auto;margin-top:8px">${esc(JSON.stringify(r.preflight?.tables||[],null,2))}</pre><p class="sub">预检通过未写配置。请在配置恢复任务中释放保护，再点击应用恢复。</p><div class="form-actions"><button class="btn primary" onclick="closeModal();geCfgTick();loadGapTab()">知道了</button></div>`); loadGapTab(); });
   window.geRestoreProtection = id => run(async()=>{ const r=await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}/protection`); modal('恢复前保护状态',`<pre class="code" style="white-space:pre-wrap">${esc(JSON.stringify(r,null,2))}</pre><label>当前账户口令</label><input id="ge-rp-pass" type="password"><label>确认文本（RELEASE PROTECTION）</label><input id="ge-rp-confirm"><div class="form-actions"><button class="btn danger" onclick="geReleaseProtection(${js(id)})">释放保护</button></div>`); });
   window.geReleaseProtection = id => run(async()=>{ await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}/release-protection`,{method:'POST',body:{current_password:val('ge-rp-pass'),confirm:val('ge-rp-confirm')}}); closeModal(); toast('保护已释放','ok'); });
-  window.geShowApplyRestore = id => modal('应用配置恢复',`<p class="sub">应用恢复会生成 pre-restore 快照；失败自动回滚。确认文本：APPLY RESTORE。</p><label>当前账户口令（如涉及敏感项）</label><input id="ge-ap-pass" type="password"><label>确认文本</label><input id="ge-ap-confirm"><div class="form-actions"><button class="btn primary" onclick="geApplyRestore(${js(id)})">应用恢复</button></div>`);
-  window.geApplyRestore = id => run(async()=>{ await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}/apply`,{method:'POST',body:{current_password:val('ge-ap-pass')||null,confirm:val('ge-ap-confirm')}}); closeModal(); toast('配置已恢复，重启后生效','ok'); loadGapTab(); });
+  window.geShowApplyRestore = id => modal('应用配置恢复',`<p class="sub">应用恢复前会创建当前系统配置加密快照；应用后系统会立即重启生效，并进入 <b>10 分钟确认期</b>：重启后请在配置恢复任务中点击“保留新配置”，超时未确认将自动回滚到导入前配置并重启。</p><label>Owner 当前账户口令</label><input id="ge-ap-pass" type="password" autocomplete="current-password"><label>确认文本（请输入 RESTORE CONFIG）</label><input id="ge-ap-confirm" placeholder="RESTORE CONFIG" autocomplete="off"><div class="form-actions"><button class="btn danger" onclick="geApplyRestore(${js(id)})">应用恢复并重启</button><button class="btn" onclick="closeModal()">取消</button></div>`);
+  window.geApplyRestore = id => run(async()=>{ const body={current_password:val('ge-ap-pass'),confirm:val('ge-ap-confirm').trim()}; if(!body.current_password) throw new Error('请输入当前账户口令'); if(body.confirm!=='RESTORE CONFIG') throw new Error('确认文本必须为 RESTORE CONFIG'); const r=await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}/apply`,{method:'POST',body}); closeModal(); modal('配置已应用，等待确认',`<p>${tag('已应用','ok')} 新配置已写入，系统${r.reboot_requested?'已请求重启':'重启请求未成功：'+esc(r.reboot_error||'未知原因')}。</p><p><b>确认截止：</b><span data-cfg-deadline="${esc(r.confirm_deadline||'')}">${fmtDate(r.confirm_deadline)}</span>（10 分钟内未点击“保留新配置”将自动回滚并重启）</p><p class="sub">若当前页面因重启断开：重新打开管理台并登录后，进入 控制台 → 系统/运维 → 配置备份 → 配置恢复任务，点击“保留新配置”（需要输入 KEEP NEW CONFIG 与账户口令）。</p><div class="form-actions"><button class="btn primary" onclick="closeModal();loadGapTab()">我知道了</button></div>`); clearInterval(window._GE_CFG_TIMER); window._GE_CFG_TIMER=setInterval(geCfgTick,1000); setTimeout(()=>run(async()=>{ const x=await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}`); window._GE_PENDING_CONFIRM=x; if(x.state==='awaiting_confirmation'){ modal('需要确认保留新配置',`<p>系统重启后需在 10 分钟内确认保留新配置。剩余时间：<b data-cfg-deadline="${esc(x.confirm_deadline||'')}">${fmtDate(x.confirm_deadline)}</b></p><label>Owner 当前账户口令</label><input id="ge-cf-pass" type="password" autocomplete="current-password"><label>确认文本（请输入 KEEP NEW CONFIG）</label><input id="ge-cf-confirm" placeholder="KEEP NEW CONFIG" autocomplete="off"><div class="form-actions"><button class="btn primary" onclick="geConfirmRestore(${js(id)})">保留新配置</button><button class="btn" onclick="closeModal()">稍后处理</button></div>`); geCfgTick(); } }).catch(()=>{}), 1500); loadGapTab(); });
+  window.geShowConfirmRestore = id => modal('保留新配置',`<p>确认保留本次恢复的系统配置并取消 10 分钟自动回滚。确认后在任务详情中可查看结果。</p><label>Owner 当前账户口令</label><input id="ge-cf-pass" type="password" autocomplete="current-password"><label>确认文本（请输入 KEEP NEW CONFIG）</label><input id="ge-cf-confirm" placeholder="KEEP NEW CONFIG" autocomplete="off"><div class="form-actions"><button class="btn primary" onclick="geConfirmRestore(${js(id)})">保留新配置</button><button class="btn" onclick="closeModal()">取消</button></div>`);
+  window.geConfirmRestore = id => run(async()=>{ const body={current_password:val('ge-cf-pass'),confirm:val('ge-cf-confirm').trim()}; if(!body.current_password) throw new Error('请输入当前账户口令'); if(body.confirm!=='KEEP NEW CONFIG') throw new Error('确认文本必须为 KEEP NEW CONFIG'); await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}/confirm`,{method:'POST',body}); closeModal(); toast('已确认保留新配置，自动回滚已取消','ok'); loadGapTab(); });
+  window.geShowCfgJob = async id => run(async()=>{ const r=await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}`); modal('配置恢复任务详情',`<div class="kv"><div class="k">状态</div><div>${stateTag(r.state||'')}</div><div class="k">来源版本</div><div>${esc(r.preflight?.source_system_version||'—')}</div><div class="k">创建时间</div><div>${fmtDate(r.created_at)}</div><div class="k">应用时间</div><div>${r.applied_at?fmtDate(r.applied_at):'—'}</div><div class="k">自动回滚截止</div><div>${r.confirm_deadline?fmtDate(r.confirm_deadline):'—'}</div><div class="k">回滚快照</div><div class="code">${esc(r.result?.pre_restore_snapshot||'—')}</div>${r.result?.error?`<div class="k">错误</div><div>${esc(r.result.error)}</div>`:''}${r.result?.auto_rollback_error?`<div class="k">回滚错误</div><div>${esc(r.result.auto_rollback_error)}</div>`:''}${r.blockers?.length?`<div class="k">阻塞项</div><div>${esc(r.blockers.join('；'))}</div>`:''}</div><div class="form-actions">${r.state==='awaiting_confirmation'?`<button class="btn primary" onclick="closeModal();geShowConfirmRestore(${js(id)})">保留新配置</button>`:''}<button class="btn" onclick="closeModal()">关闭</button></div>`); });
   window.geCreatePlan = () => run(async()=>{ await api('/backup/verify-plans',{method:'POST',body:{name:val('ge-vp-name'),schedule:val('ge-vp-sched'),ignore_protection:chk('ge-vp-ignore'),enabled:true}}); toast('校验计划已创建','ok'); loadGapTab(); });
   window.geRunPlan = id => run(async()=>{ await api(`/backup/verify-plans/${encodeURIComponent(id)}/run`,{method:'POST',body:{}}); toast('校验执行完成','ok'); loadGapTab(); });
   window.geDelPlan = id => run(async()=>{ await api('/backup/verify-plans/'+encodeURIComponent(id),{method:'DELETE'}); toast('计划已删除','ok'); loadGapTab(); });
@@ -311,16 +505,35 @@
 
   // ---------- P5 monitor ----------
   async function renderMonitorTab(){
-    const [rules,chans,logs,ret] = await Promise.all([api('/alerts/rules').catch(()=>({items:[]})),api('/notifications').catch(()=>({items:[]})),api('/notifications/deliveries').catch(()=>({items:[]})),api('/monitor/metrics/retention').catch(()=>({retention:{}}))]);
+    const [rules,chans,logs,ret,mw] = await Promise.all([api('/alerts/rules').catch(()=>({items:[]})),api('/notifications').catch(()=>({items:[],events:[]})),api('/notifications/deliveries').catch(()=>({items:[]})),api('/monitor/metrics/retention').catch(()=>({retention:{}})),api('/system/maintenance/windows').catch(()=>({items:[],active:null}))]);
     const rRows=list(rules).map(r=>[esc(r.name||r.id),esc(r.metric),esc(r.operator),esc(r.threshold),r.enabled?tag('启用','ok'):tag('停用','warn'),r.muted_until?tag('静音至 '+fmtDate(r.muted_until),'warn'):'-',`<div class="row-actions">${btn('编辑','geEditRule('+js(String(r.id))+','+js(r)+')')}${btn(r.enabled?'停用':'启用','geToggleRule('+js(String(r.id))+','+(!r.enabled)+')')}${btn('静音 60 分钟','geMuteRule('+js(String(r.id))+',60)')}</div>`]);
-    const cRows=list(chans).map(c=>[esc(c.name),esc(c.kind),esc(c.min_severity||''),c.enabled?tag('启用','ok'):tag('停用','warn'),`<div class="row-actions">${btn('编辑','geEditChan('+js(String(c.id))+','+js(c)+')')}</div>`]);
-    const lRows=list(logs).map(l=>[fmtDate(l.created_at),esc(l.severity),esc(l.title),esc(l.status),esc((l.error||'').slice(0,100))]);
+    const cRows=list(chans).map(c=>{
+      const tested = c.last_test_at ? `${c.last_test_ok?tag('通过','ok'):tag('失败','err')}${c.last_test_ms!=null?` <span class="sub">${c.last_test_ms} ms</span>`:''}<div class="sub">${fmtDate(c.last_test_at)}</div>${!c.last_test_ok&&c.last_test_error?`<div class="sub">${esc(c.last_test_error)}</div>`:''}` : tag('未测试','warn');
+      const acts = btn('测试','geTestChan('+js(String(c.id))+','+js(String(c.name))+')') + btn('编辑','geEditChan('+js(String(c.id))+','+js(c)+')') + (c.deletable?btn('删除','geDelChan('+js(String(c.id))+','+js(String(c.name))+')','sm danger'):'');
+      return [esc(c.name)+(c.kind==='inapp'?` ${tag('固定内置','info')}`:''),esc(c.kind),esc(c.min_severity||''),tested,c.enabled?tag('启用','ok'):tag('停用','warn'),`<div class="row-actions" style="flex-wrap:wrap">${acts}</div>`];
+    });
+    const lRows=list(logs).map(l=>[fmtDate(l.created_at),esc(l.severity),esc(l.title),esc(l.status)+(l.retry_count?` <span class="sub">重试 ${l.retry_count} 次</span>`:''),esc((l.error||'').slice(0,100))]);
+    const wins=mw.items||[];
+    const wRows=wins.map(w=>{ const st=w.state==='active'?tag('生效中','warn'):w.state==='upcoming'?tag('即将开始','info'):w.state==='cancelled'?tag('已取消','info'):tag('已结束','ok'); return [esc(w.name)+(w.emergency?` ${tag('紧急静音','err')}`:''),esc(w.scope||'all'),`${fmtDate(w.start_at)}<div class="sub">至 ${fmtDate(w.end_at)}</div>`,st,esc(w.reason||'-'),w.state==='active'||w.state==='upcoming'?btn('取消','geCancelWindow('+js(String(w.id))+','+js(w.name)+')','sm danger'):'']; });
     const rr=ret.retention||{};
     const html=section('实时监控与指标（A-90 / A-91）',`<div class="toolbar"><span id="ge-ws-state" class="sub">WebSocket 未连接</span><button class="btn sm" onclick="geStartWs()">连接实时监控</button><button class="btn sm" onclick="geStopWs()">断开</button><button class="btn sm" onclick="geExportMetrics('csv')">导出 CSV</button><button class="btn sm" onclick="geExportMetrics('json')">导出 JSON</button><button class="btn sm" onclick="geDownsample()">手动降采样（近 30 天）</button></div><div id="ge-ws-box" class="card" style="margin-top:8px">尚未连接</div><div class="toolbar"><label class="sub">原始样本保留天数</label><input id="ge-mr-raw" type="number" min="1" max="3650" value="${esc(rr.raw_days??7)}" style="max-width:120px"><label class="sub">聚合保留天数</label><input id="ge-mr-roll" type="number" min="7" max="3650" value="${esc(rr.rollup_days??90)}" style="max-width:120px"><button class="btn sm primary" onclick="geSaveMetricsRetention()">保存保留策略</button></div>`)+
       section('告警规则编辑与静音（A-92）',table(['名称','指标','比较','阈值','状态','静音','操作'],rRows,'暂无告警规则'))+
-      section('通知渠道编辑与投递日志（A-93）',table(['名称','类型','最低级别','状态','操作'],cRows,'暂无通知渠道')+`<h3 style="margin-top:12px">最近投递日志</h3>`+table(['时间','级别','标题','状态','错误'],lRows,'暂无投递日志'));
+      section('通知渠道、测试、限频与清理（A-93）',`<div class="toolbar"><button class="btn sm primary" onclick="geShowCreateChan()">新增通知渠道</button><button class="btn sm" onclick="geCleanupNotifs()">立即清理通知与投递日志</button><span class="sub">桌面与站内通知为固定内置渠道不可删除；同渠道同级别每小时最多 30 条，超出合并为摘要，critical 不限；测试同一渠道 1 分钟一次</span></div>`+table(['名称','类型','最低级别','最近测试','启用','操作'],cRows,'暂无通知渠道')+`<h3 style="margin-top:12px">最近投递日志（保留 30 天）</h3>`+table(['时间','级别','标题','状态 / 重试','错误'],lRows,'暂无投递日志'),'清理策略：已读超过 30 天或任意超过 180 天的站内通知，以及 30 天前投递日志；每日 04:10 自动执行，也可管理员手动触发')+
+      section('维护窗口与紧急静音（A-93）',`<div class="toolbar"><input id="ge-mw-name" placeholder="窗口名称"><label class="sub">开始</label><input id="ge-mw-start" type="datetime-local"><label class="sub">结束</label><input id="ge-mw-end" type="datetime-local"><select id="ge-mw-scope"><option value="all">全部免打扰</option><option value="storage">仅存储</option><option value="backup">仅备份</option></select><input id="ge-mw-reason" placeholder="维护原因（可选）"><button class="btn sm primary" onclick="geCreateWindow()">新建窗口</button><button class="btn sm danger" onclick="geEmergencyMute()">紧急静音 60 分钟</button></div>`+table(['名称','范围','时间','状态','原因','操作'],wRows,'暂无维护窗口')+`<p class="sub">窗口生效期间静音常规告警（安全事件与 UPS 低电量穿透）；窗口结束自动发送静音期间汇总（最多 50 条）；取消窗口会立即恢复通知且不补发旧告警。</p>`, mw.active?'当前存在生效中的免打扰窗口':'当前无生效中的免打扰窗口');
     $('#gap-body').innerHTML=html;
+    const now=new Date(), st=new Date(now.getTime()+5*60000), en=new Date(now.getTime()+65*60000); const loc=d=>new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);
+    if($('#ge-mw-start')&&!$('#ge-mw-start').value){ $('#ge-mw-start').value=loc(st); $('#ge-mw-end').value=loc(en); }
   }
+  window.geShowCreateChan = () => modal('新增通知渠道',`<label>类型</label><select id="ge-ch-new-kind"><option value="webhook">Webhook</option><option value="email">邮件 SMTP</option></select><label>名称</label><input id="ge-ch-new-name" placeholder="运维告警群"><label>最低级别</label><select id="ge-ch-new-sev"><option value="info">info</option><option value="warning" selected>warning</option><option value="critical">critical</option></select><label>配置 JSON</label><textarea id="ge-ch-new-cfg" rows="6">{
+  "url": "https://hooks.example.com/linas"
+}</textarea><p class="sub">Webhook：{"url":"https://..."}，LAN 明文 HTTP 需加 "allow_lan_http": true（仅 RFC1918）；首次创建自动生成 whsec_ 签名密钥并只显示一次。邮件：{"smtp_host":"smtp.example.com","smtp_port":465,"from":"nas@example.com","to":["admin@example.com"],"username":"nas@example.com","encryption":"tls"}（加密仅支持 starttls/tls/tlsx，收件人 1–10 个，主题前缀默认 [LINAS]）。</p><label>签名密钥 / SMTP 口令（可选；留空由系统生成 Webhook 密钥）</label><input id="ge-ch-new-secret" type="password"><label class="st-check-line"><input type="checkbox" id="ge-ch-new-en" checked> 保存后测试成功才启用</label><div class="form-actions"><button class="btn primary" onclick="geCreateChan()">保存并测试</button><button class="btn" onclick="closeModal()">取消</button></div>`);
+  window.geCreateChan = () => run(async()=>{ let cfg; try{ cfg=JSON.parse($('#ge-ch-new-cfg').value||'{}'); }catch(_){ throw new Error('配置必须是合法 JSON'); } const r=await api('/notifications',{method:'POST',body:{kind:val('ge-ch-new-kind'),name:val('ge-ch-new-name'),config:cfg,secret:val('ge-ch-new-secret')||null,min_severity:val('ge-ch-new-sev'),enabled:chk('ge-ch-new-en')}}); closeModal(); modal('通知渠道测试结果',`<p>${r.test_ok?tag('测试通过','ok'):tag('测试失败','err')} ${r.test_ok?`耗时 ${r.test_ms} ms，渠道${r.enabled?'已启用':'未启用（未勾选保存后启用）'}`:`耗时 ${r.test_ms??'-'} ms，渠道已保存为停用：${esc(r.test_error||'未知错误')}`}</p>${r.webhook_secret_once?`<p>${tag('签名密钥仅显示一次','warn')} 请立即保存：</p><pre class="code" style="white-space:pre-wrap">${esc(r.webhook_secret_once)}</pre>`:''}<div class="form-actions"><button class="btn primary" onclick="closeModal();loadGapTab()">知道了</button></div>`); });
+  window.geTestChan = (id,name) => run(async()=>{ const r=await api('/notifications/'+encodeURIComponent(id)+'/test',{method:'POST',body:{}}); modal('渠道测试 · '+name,`<p>${r.ok?tag('通过','ok'):tag('失败','err')} 耗时 ${r.test_ms} ms · ${fmtDate(r.tested_at)}</p>${r.ok?'':`<p class="sub">${esc(r.error||'')}</p>`}<div class="form-actions"><button class="btn primary" onclick="closeModal();loadGapTab()">完成</button></div>`); });
+  window.geDelChan = (id,name) => run(async()=>{ if(!confirm('删除通知渠道“'+name+'”？历史投递日志保留。')) return; await api('/notifications/'+encodeURIComponent(id),{method:'DELETE'}); toast('通知渠道已删除','ok'); loadGapTab(); });
+  window.geCleanupNotifs = () => run(async()=>{ if(!confirm('清理已读>30 天或任意>180 天的站内通知，以及 30 天前的投递日志？此操作不可恢复。')) return; const r=await api('/notifications/cleanup',{method:'POST',body:{}}); modal('通知清理完成',`<div class="kv"><div class="k">已清理站内通知</div><div>${r.deleted_notifications} 条</div><div class="k">已清理投递日志</div><div>${r.deleted_events} 条</div><div class="k">已清理限频队列</div><div>${r.deleted_queue} 条</div></div><p class="sub">${esc(r.policy||'')}</p><div class="form-actions"><button class="btn primary" onclick="closeModal();loadGapTab()">完成</button></div>`); });
+  window.geCreateWindow = () => run(async()=>{ const start=new Date(val('ge-mw-start')), end=new Date(val('ge-mw-end')); if(isNaN(start)||isNaN(end)) throw new Error('请填写开始与结束时间'); const r=await api('/system/maintenance/windows',{method:'POST',body:{name:val('ge-mw-name'),start_at:start.toISOString(),end_at:end.toISOString(),scope:val('ge-mw-scope'),reason:val('ge-mw-reason')}}); toast('维护窗口已创建'+(r.warnings?.length?'（'+r.warnings.join('；')+'）':''),'ok'); loadGapTab(); });
+  window.geCancelWindow = (id,name) => run(async()=>{ if(!confirm('取消维护窗口“'+name+'”？外部通知立即恢复，静音期间旧告警不补发。')) return; await api('/system/maintenance/windows/'+encodeURIComponent(id),{method:'DELETE'}); toast('维护窗口已取消','ok'); loadGapTab(); });
+  window.geEmergencyMute = () => { const reason=prompt('紧急静音原因（1–128 字符），将静音全部常规告警 60 分钟：'); if(reason===null) return; run(async()=>{ await api('/system/maintenance/emergency-mute',{method:'POST',body:{reason}}); toast('已紧急静音 60 分钟','ok'); loadGapTab(); }); };
   window.geStartWs = () => { try{ if(window._geWs) window._geWs.close(); const proto=location.protocol==='https:'?'wss://':'ws://'; const ws=new WebSocket(proto+location.host+'/api/v1/ws/monitor'); window._geWs=ws; const st=$('#ge-ws-state'); if(st) st.textContent='WebSocket 连接中…'; ws.onopen=()=>{ if(st) st.textContent='WebSocket 已连接（实时推送，2 秒间隔）'; }; ws.onmessage=ev=>{ try{ const d=JSON.parse(ev.data); const box=$('#ge-ws-box'); if(box) box.innerHTML=`<div class="kv"><div class="k">时间</div><div>${fmtDate(d.at||new Date().toISOString())}</div><div class="k">负载</div><div>${esc(JSON.stringify(d.load||{}))}</div><div class="k">内存</div><div>${esc(JSON.stringify(d.memory||d.mem||{}))}</div><div class="k">运行时间</div><div>${fmtUptime(d.uptime_seconds||d.uptime||0)}</div><div class="k">活动告警</div><div>${esc(d.active_alerts??'-')}</div></div>`; }catch(_){ const box=$('#ge-ws-box'); if(box) box.textContent=ev.data; } }; ws.onerror=()=>{ if(st) st.textContent='WebSocket 连接失败，已启用 10 秒轮询回退'; geWsPollFallback(); }; ws.onclose=()=>{ if(st&&st.textContent.includes('已连接')) st.textContent='WebSocket 已断开'; }; }catch(e){ showErr(e); } };
   window.geStopWs = () => { if(window._geWs){ window._geWs.close(); window._geWs=null; } if(window._geWsTimer){ clearInterval(window._geWsTimer); window._geWsTimer=null; } const st=$('#ge-ws-state'); if(st) st.textContent='WebSocket 已断开'; };
   window.geWsPollFallback = () => { if(window._geWsTimer) clearInterval(window._geWsTimer); const tick=async()=>{ try{ const d=await api('/dashboard/overview'); const box=$('#ge-ws-box'); if(box) box.innerHTML=`<div class="sub">轮询回退数据（${fmtDate(new Date().toISOString())}）</div><pre class="code" style="white-space:pre-wrap">${esc(JSON.stringify(d,null,2))}</pre>`; }catch(_){} }; tick(); window._geWsTimer=setInterval(tick,10000); };
@@ -447,6 +660,7 @@
         case 'apps': await renderAppsTab(); break;
         case 'media': await renderMediaTab(); break;
         case 'vms': await renderVmsTab(); break;
+        case 'accelerators': await renderAcceleratorsTab(); break;
         case 'monitor': await renderMonitorTab(); break;
         case 'tasks': await renderTasksTab(); break;
         case 'lifecycle': await renderLifecycleTab(); break;

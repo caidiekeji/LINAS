@@ -8,6 +8,7 @@ pub mod admin;
 pub mod apps;
 pub mod app_repos;
 pub mod apps_ext;
+pub mod gpu;
 pub mod audit;
 pub mod backup;
 pub mod bandwidth;

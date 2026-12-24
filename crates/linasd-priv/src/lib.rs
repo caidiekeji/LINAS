@@ -138,6 +138,8 @@ const WRITE_PREFIXES: &[&str] = &[
     "/etc/letsencrypt/", "/var/www/linas-acme/", "/etc/wpa_supplicant/",
     "/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/etc/systemd/resolved.conf.d/", "/etc/nfs.conf.d/",
     "/sys/class/enclosure/",
+    "/sys/bus/pci/devices/",
+    "/sys/bus/pci/drivers/vfio-pci/",
 ];
 
 impl PrivService {

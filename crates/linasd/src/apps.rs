@@ -111,7 +111,7 @@ fn valid_image(image: &str) -> bool {
     !image.is_empty() && image.len() <= 256 && !image.starts_with('-') && image.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@'))
 }
 
-fn app_args(image: &str, command: &[String], ports: &[Value], volumes: &[Value], env: &Value, restart: &str, name: &str, start: bool, sandbox: bool, read_only: bool, pids_limit: i64, memory_mb: i64, cpu_limit: &str) -> Vec<String> {
+fn app_args(image: &str, command: &[String], ports: &[Value], volumes: &[Value], env: &Value, restart: &str, name: &str, start: bool, sandbox: bool, read_only: bool, pids_limit: i64, memory_mb: i64, cpu_limit: &str, gpu_args: &[String]) -> Vec<String> {
     let mut args = vec!["run".to_string(), "-d".to_string()];
     if !start { args.push("--create".to_string()); } else { args.retain(|a| a != "-d"); args.insert(0, "-d".into()); }
     if args.contains(&"--create".to_string()) { args = vec!["create".into(), "--name".into(), name.to_string()]; } else { args.extend(["--name".to_string(), name.to_string()]); }
@@ -131,9 +131,87 @@ fn app_args(image: &str, command: &[String], ports: &[Value], volumes: &[Value],
         args.extend(["-v".to_string(), vol]);
     }
     if let Some(map) = env.as_object() { for (k, v) in map { args.extend(["-e".to_string(), format!("{k}={}", v.as_str().unwrap_or(""))]); } }
+    args.extend(gpu_args.iter().cloned());
     args.push(image.to_string());
     args.extend(command.iter().cloned());
     args
+}
+
+/// 通过 PCI 地址推导容器设备参数：NVIDIA 走 Docker GPU 运行时，其余走 /dev/dri 设备透传。
+pub fn gpu_container_args(pci: &str, vendor: &str) -> Result<Vec<String>, String> {
+    let v = vendor.trim().to_ascii_lowercase();
+    if v == "0x10de" {
+        if let Ok(out) = std::process::Command::new("nvidia-smi").args(["--query-gpu=index,pci.bus_id", "--format=csv,noheader"]).output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let mut it = line.split(',').map(|s| s.trim());
+                    let Some(idx) = it.next() else { continue; };
+                    let Some(bus) = it.next() else { continue; };
+                    if bus.to_ascii_lowercase().ends_with(&pci.to_ascii_lowercase()) && idx.chars().all(|c| c.is_ascii_digit()) {
+                        return Ok(vec!["--gpus".into(), format!("device={idx}")]);
+                    }
+                }
+            }
+        }
+        return Err("未找到该 NVIDIA GPU 的运行时编号（nvidia-smi 无匹配），无法声明独占设备".into());
+    }
+    let drm = format!("/sys/bus/pci/devices/{pci}/drm");
+    let entries = std::fs::read_dir(&drm).map_err(|_| "该 GPU 没有 DRM 设备节点，无法透传给容器".to_string())?;
+    let mut nodes = Vec::new();
+    for e in entries.flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.starts_with("renderD") || n.starts_with("card") {
+            let p = format!("/dev/dri/{n}");
+            if std::path::Path::new(&p).exists() { nodes.push(p); }
+        }
+    }
+    if !nodes.iter().any(|n| n.contains("renderD")) { return Err("该 GPU 没有可用的 render 节点，无法进行容器转码加速".into()); }
+    let mut out = Vec::new();
+    for n in nodes { out.push("--device".into()); out.push(n); }
+    Ok(out)
+}
+
+/// 按应用的 GPU 绑定重建容器；失败时回滚 apps.gpu_pci 并尽力恢复旧容器。
+pub async fn rebuild_app_with_gpu(state: &AppState, id: &str, gpu_pci: &str, trace: &str) -> ApiResult<()> {
+    let row = sqlx::query("SELECT id, image, command_json, ports_json, volumes_json, env_json, restart_policy, enabled, sandbox_enabled, read_only, pids_limit, memory_mb, cpu_limit, gpu_pci FROM apps WHERE id = ?").bind(id)
+        .fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "应用"))?;
+    let image = row_str(&row, "image"); let command: Vec<String> = serde_json::from_str(&row_str(&row, "command_json")).unwrap_or_default();
+    let ports: Value = serde_json::from_str(&row_str(&row, "ports_json")).unwrap_or(json!([]));
+    let volumes: Value = serde_json::from_str(&row_str(&row, "volumes_json")).unwrap_or(json!([]));
+    let env: Value = serde_json::from_str(&row_str(&row, "env_json")).unwrap_or(json!({}));
+    let restart = row_str(&row, "restart_policy");
+    let enabled = row.try_get::<i64, _>("enabled").unwrap_or(0) != 0;
+    let sandbox = row.try_get::<i64, _>("sandbox_enabled").unwrap_or(1) != 0;
+    let read_only = row.try_get::<i64, _>("read_only").unwrap_or(0) != 0;
+    let pids_limit = row.try_get::<i64, _>("pids_limit").unwrap_or(256);
+    let memory_mb = row.try_get::<i64, _>("memory_mb").unwrap_or(0);
+    let cpu_limit = row_str(&row, "cpu_limit");
+    let old_pci = row_str(&row, "gpu_pci");
+    let name = container_name(id);
+    let gpu_args = if gpu_pci.is_empty() { Vec::new() } else {
+        let vendor = std::fs::read_to_string(format!("/sys/bus/pci/devices/{gpu_pci}/vendor")).map(|s| s.trim().to_string()).unwrap_or_default();
+        gpu_container_args(gpu_pci, &vendor).map_err(|e| ApiError::new(trace, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "LINAS-GPU-UNSUPPORTED", "应用容器不支持该 GPU 透传", e))?
+    };
+    let old_args = if old_pci.is_empty() { Vec::new() } else {
+        let vendor = std::fs::read_to_string(format!("/sys/bus/pci/devices/{old_pci}/vendor")).map(|s| s.trim().to_string()).unwrap_or_default();
+        gpu_container_args(&old_pci, &vendor).unwrap_or_default()
+    };
+    let now = iso_now();
+    sqlx::query("UPDATE apps SET gpu_pci = ?, updated_at = ? WHERE id = ?").bind(gpu_pci).bind(&now).bind(id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    let rm = priv_exec(state, "docker", &["rm".into(), "-f".into(), name.clone()], None, trace).await?;
+    if !rm.ok && !rm.stderr.contains("No such container") {
+        sqlx::query("UPDATE apps SET gpu_pci = ?, updated_at = ? WHERE id = ?").bind(&old_pci).bind(&now).bind(id).execute(&state.pool).await.ok();
+        return Err(bad_cmd_error(trace, "移除旧应用容器", &rm));
+    }
+    let args = app_args(&image, &command, ports.as_array().unwrap_or(&vec![]), volumes.as_array().unwrap_or(&vec![]), &env, &restart, &name, enabled, sandbox, read_only, pids_limit, memory_mb, &cpu_limit, &gpu_args);
+    let out = priv_exec(state, "docker", &args, None, trace).await?;
+    if !out.ok {
+        sqlx::query("UPDATE apps SET gpu_pci = ?, updated_at = ? WHERE id = ?").bind(&old_pci).bind(&now).bind(id).execute(&state.pool).await.ok();
+        let rollback_args = app_args(&image, &command, ports.as_array().unwrap_or(&vec![]), volumes.as_array().unwrap_or(&vec![]), &env, &restart, &name, enabled, sandbox, read_only, pids_limit, memory_mb, &cpu_limit, &old_args);
+        let _ = priv_exec(state, "docker", &rollback_args, None, trace).await;
+        return Err(bad_cmd_error(trace, "按 GPU 绑定重建应用容器", &out));
+    }
+    Ok(())
 }
 
 pub async fn create_app(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<AppReq>) -> ApiResult<(StatusCode, Json<Value>)> {
@@ -173,7 +251,7 @@ pub async fn create_app(State(state): State<AppState>, Extension(req): Extension
         .bind(&id).bind(&body.name).bind(&body.image).bind(json!(body.command).to_string()).bind(ports_json.to_string()).bind(volumes_json.to_string()).bind(json!(body.env).to_string()).bind(&body.restart_policy).bind(if body.start { 1 } else { 0 })
         .bind(if body.sandbox_enabled { 1 } else { 0 }).bind(if body.read_only { 1 } else { 0 }).bind(body.pids_limit).bind(body.memory_mb).bind(&cpu_limit).bind(&now).bind(&now)
         .execute(&state.pool).await.map_err(|_| internal(trace))?;
-    let args = app_args(&body.image, &body.command, ports_json.as_array().unwrap_or(&vec![]), volumes_json.as_array().unwrap_or(&vec![]), &json!(body.env), &body.restart_policy, &container_name(&id), body.start, body.sandbox_enabled, body.read_only, body.pids_limit, body.memory_mb, &cpu_limit);
+    let args = app_args(&body.image, &body.command, ports_json.as_array().unwrap_or(&vec![]), volumes_json.as_array().unwrap_or(&vec![]), &json!(body.env), &body.restart_policy, &container_name(&id), body.start, body.sandbox_enabled, body.read_only, body.pids_limit, body.memory_mb, &cpu_limit, &[]);
     let out = priv_exec(&state, "docker", &args, None, trace).await?;
     if !out.ok { sqlx::query("DELETE FROM apps WHERE id = ?").bind(&id).execute(&state.pool).await.ok(); return Err(bad_cmd_error(trace, "创建应用容器", &out)); }
     audit_action(&state, &headers, &ctx, "apps.create", "app", Some(&id), json!({"name": body.name, "image": body.image})).await;
@@ -609,7 +687,7 @@ pub async fn update_app_sandbox(State(state): State<AppState>, Extension(req): E
     require_cap(&ctx, trace, "apps.manage")?;
     validate_sandbox(trace, body.pids_limit, body.memory_mb, &body.cpu_limit)?;
     let cpu_limit = body.cpu_limit.trim().to_string();
-    let row = sqlx::query("SELECT id, image, command_json, ports_json, volumes_json, env_json, restart_policy, enabled, sandbox_enabled, read_only, pids_limit, memory_mb, cpu_limit FROM apps WHERE id = ?").bind(&id)
+    let row = sqlx::query("SELECT id, image, command_json, ports_json, volumes_json, env_json, restart_policy, enabled, sandbox_enabled, read_only, pids_limit, memory_mb, cpu_limit, gpu_pci FROM apps WHERE id = ?").bind(&id)
         .fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "应用"))?;
     let image = row_str(&row, "image"); let command: Vec<String> = serde_json::from_str(&row_str(&row, "command_json")).unwrap_or_default();
     let ports: Value = serde_json::from_str(&row_str(&row, "ports_json")).unwrap_or(json!([]));
@@ -618,6 +696,11 @@ pub async fn update_app_sandbox(State(state): State<AppState>, Extension(req): E
     let restart = row_str(&row, "restart_policy");
     let enabled = row.try_get::<i64, _>("enabled").unwrap_or(0) != 0;
     let old = (row.try_get::<i64, _>("sandbox_enabled").unwrap_or(1) != 0, row.try_get::<i64, _>("read_only").unwrap_or(0) != 0, row.try_get::<i64, _>("pids_limit").unwrap_or(256), row.try_get::<i64, _>("memory_mb").unwrap_or(0), row_str(&row, "cpu_limit"));
+    let gpu_pci = row_str(&row, "gpu_pci");
+    let gpu_args = if gpu_pci.is_empty() { Vec::new() } else {
+        let vendor = std::fs::read_to_string(format!("/sys/bus/pci/devices/{gpu_pci}/vendor")).map(|s| s.trim().to_string()).unwrap_or_default();
+        gpu_container_args(&gpu_pci, &vendor).unwrap_or_default()
+    };
     let name = container_name(&id);
     let now = iso_now();
     sqlx::query("UPDATE apps SET sandbox_enabled = ?, read_only = ?, pids_limit = ?, memory_mb = ?, cpu_limit = ?, updated_at = ? WHERE id = ?")
@@ -629,13 +712,13 @@ pub async fn update_app_sandbox(State(state): State<AppState>, Extension(req): E
             .bind(if old.0 { 1 } else { 0 }).bind(if old.1 { 1 } else { 0 }).bind(old.2).bind(old.3).bind(&old.4).bind(&now).bind(&id).execute(&state.pool).await.ok();
         return Err(bad_cmd_error(trace, "移除旧应用容器", &rm));
     }
-    let args = app_args(&image, &command, ports.as_array().unwrap_or(&vec![]), volumes.as_array().unwrap_or(&vec![]), &env, &restart, &name, enabled, body.sandbox_enabled, body.read_only, body.pids_limit, body.memory_mb, &cpu_limit);
+    let args = app_args(&image, &command, ports.as_array().unwrap_or(&vec![]), volumes.as_array().unwrap_or(&vec![]), &env, &restart, &name, enabled, body.sandbox_enabled, body.read_only, body.pids_limit, body.memory_mb, &cpu_limit, &gpu_args);
     let out = priv_exec(&state, "docker", &args, None, trace).await?;
     if !out.ok {
         // Roll back configuration and try to restore the previous container so the app is not left missing.
         sqlx::query("UPDATE apps SET sandbox_enabled = ?, read_only = ?, pids_limit = ?, memory_mb = ?, cpu_limit = ?, updated_at = ? WHERE id = ?")
             .bind(if old.0 { 1 } else { 0 }).bind(if old.1 { 1 } else { 0 }).bind(old.2).bind(old.3).bind(&old.4).bind(&now).bind(&id).execute(&state.pool).await.ok();
-        let old_args = app_args(&image, &command, ports.as_array().unwrap_or(&vec![]), volumes.as_array().unwrap_or(&vec![]), &env, &restart, &name, enabled, old.0, old.1, old.2, old.3, &old.4);
+        let old_args = app_args(&image, &command, ports.as_array().unwrap_or(&vec![]), volumes.as_array().unwrap_or(&vec![]), &env, &restart, &name, enabled, old.0, old.1, old.2, old.3, &old.4, &gpu_args);
         let _ = priv_exec(&state, "docker", &old_args, None, trace).await;
         return Err(bad_cmd_error(trace, "按新沙箱策略重建应用容器", &out));
     }
