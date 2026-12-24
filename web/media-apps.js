@@ -349,7 +349,7 @@
         <div class="section-head"><div><h3>片源库</h3><p class="sub">媒体库只属于影视应用，只索引视频文件；不会移动原文件。</p></div><button class="btn sm primary" onclick="addMediaLib()">${ico('i-plus')} 新建媒体库</button></div>
         <div class="mmx-libraries">${libCards}</div>
         <section class="mmx-section"><div class="section-head"><div><h3>DLNA 服务</h3><p class="sub">让电视、音箱和播放器在同一局域网发现 LINAS。</p></div><button class="btn sm" onclick="editDlna()">${ico('i-settings')}配置 DLNA</button></div>
-          <div class="card dlna-card"><div class="dlna-state">${d.enabled?tag('已启用','ok'):tag('未启用','warn')} ${stateTag(state)}<b>端口 ${d.port||8200}</b></div><div class="dlna-meta"><div><span>媒体库</span><b>${(d.library_ids||[]).length} 个</b></div><div><span>用户组</span><b>${(d.user_groups||[]).length} 个</b></div><div><span>访问范围</span><b>${(d.user_groups||[]).join(', ')||'未配置'}</b></div></div></div></section>`;
+          <div class="card dlna-card"><div class="dlna-state">${d.enabled?tag('已启用','ok'):tag('未启用','warn')} ${stateTag(state)}<b>端口 ${d.port||8200}</b></div><div class="dlna-meta"><div><span>媒体库</span><b>${(d.library_ids||[]).length} 个</b></div><div><span>用户组</span><b>${(d.user_groups||[]).length} 个</b></div><div><span>访问范围</span><b>${(d.user_groups||[]).join(', ')||'未配置'}</b></div><div><span>客户端</span><b>${(d.allowed_clients||[]).length?(d.allowed_clients||[]).join(', '):'默认局域网'}</b></div></div></div></section>`;
     }catch(e){ root.innerHTML=`<div class="card empty-state"><b>加载失败</b><p class="sub">${esc(e.message)}</p><button class="btn" onclick="mmxLoad()">重试</button></div>`; }
   }
   window.mmxRerender=()=>{ if(CURRENT==='videos'){ if(MM.tab==='libraries') return mmxLoadLibraries(); return mmxLoadCinema(); } if(CURRENT==='photos' && typeof window.phxReload==='function') return window.phxReload(); if(CURRENT==='music' && typeof window.muxReload==='function') return window.muxReload(); };
@@ -383,7 +383,7 @@
     try{
       const [r,libs,groups]=await Promise.all([api('/media/dlna'),api('/media/libraries'),api('/groups')]);
       const c=r.config||{}; const gl=groups.items||[];
-      modal('配置 DLNA', `<label class="check-line"><input type="checkbox" id="dl-enabled" ${c.enabled?'checked':''}> 启用 DLNA 服务</label><label>端口</label><input id="dl-port" type="number" min="1" max="65535" value="${esc(c.port||8200)}"><span class="vinfo-label">可访问的媒体库</span><div class="check-grid" id="dl-libs">${(libs.items||[]).map(l=>`<label class="check-line"><input type="checkbox" value="${esc(l.id)}" ${(c.library_ids||[]).includes(l.id)?'checked':''}> ${esc(l.name)}</label>`).join('')||'<span class="sub">暂无媒体库</span>'}</div><span class="vinfo-label">允许访问的用户组</span><div class="check-grid" id="dl-groups">${gl.map(g=>`<label class="check-line"><input type="checkbox" value="${esc(g.id)}" ${(c.user_groups||[]).includes(g.id)||(c.user_groups||[]).includes(g.name)?'checked':''}> ${esc(g.name)}</label>`).join('')||'<span class="sub">暂无用户组</span>'}</div><p class="sub">启用前至少选择一个媒体库和一个用户组。</p><div class="form-actions"><button class="btn primary" onclick="mmSaveDlna()">保存配置</button></div>`);
+      modal('配置 DLNA', `<label class="check-line"><input type="checkbox" id="dl-enabled" ${c.enabled?'checked':''}> 启用 DLNA 服务</label><label>端口</label><input id="dl-port" type="number" min="1" max="65535" value="${esc(c.port||8200)}"><span class="vinfo-label">可访问的媒体库</span><div class="check-grid" id="dl-libs">${(libs.items||[]).map(l=>`<label class="check-line"><input type="checkbox" value="${esc(l.id)}" ${(c.library_ids||[]).includes(l.id)?'checked':''}> ${esc(l.name)}</label>`).join('')||'<span class="sub">暂无媒体库</span>'}</div><span class="vinfo-label">允许访问的用户组</span><div class="check-grid" id="dl-groups">${gl.map(g=>`<label class="check-line"><input type="checkbox" value="${esc(g.id)}" ${(c.user_groups||[]).includes(g.id)||(c.user_groups||[]).includes(g.name)?'checked':''}> ${esc(g.name)}</label>`).join('')||'<span class="sub">暂无用户组</span>'}</div><label>允许访问的客户端 IP / CIDR（每行一个；留空默认仅局域网私网段）</label><textarea id="dl-clients" rows="3" placeholder="192.168.1.0/24">${esc((c.allowed_clients||[]).join('\n'))}</textarea><p class="sub">启用前至少选择一个媒体库和一个用户组；外部客户端由防火墙按白名单过滤。</p><div class="form-actions"><button class="btn primary" onclick="mmSaveDlna()">保存配置</button></div>`);
     }catch(e){ showErr(e); }
   };
   window.mmSaveDlna = async () => {
@@ -391,8 +391,9 @@
     const port=Number(field('dl-port')||8200);
     const library_ids=[...document.querySelectorAll('#dl-libs input:checked')].map(x=>x.value);
     const user_groups=[...document.querySelectorAll('#dl-groups input:checked')].map(x=>x.value);
+    const allowed_clients=(field('dl-clients')||'').split(/\n|,/).map(x=>x.trim()).filter(Boolean);
     if(enabled && (!library_ids.length || !user_groups.length)) return toast('启用 DLNA 前请选择媒体库和用户组','err');
-    try{ await api('/media/dlna',{method:'PUT',body:{enabled,port,library_ids,user_groups}}); closeModal(); toast('DLNA 配置已保存','ok'); mmxRerender(); }catch(e){ showErr(e); }
+    try{ await api('/media/dlna',{method:'PUT',body:{enabled,port,library_ids,user_groups,allowed_clients}}); closeModal(); toast('DLNA 配置已保存','ok'); mmxRerender(); }catch(e){ showErr(e); }
   };
 
   /* ---------- 相册：时光轴 / 相册 / 人物 / 收藏 ---------- */

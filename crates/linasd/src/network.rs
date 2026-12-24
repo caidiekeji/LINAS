@@ -238,6 +238,19 @@ pub fn management_ports() -> (u16, u16) {
     (get("http_port", 7666), get("https_port", 8666))
 }
 
+/// DLNA 外部客户端白名单：允许 CIDR 或单个 IP，拒绝前缀 0（不放行全网）与未指定地址。
+pub fn valid_client_cidr(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() { return false; }
+    if let Some((addr, prefix)) = value.split_once('/') {
+        let Ok(ip) = addr.parse::<std::net::IpAddr>() else { return false; };
+        let Ok(p) = prefix.parse::<u8>() else { return false; };
+        if p == 0 { return false; }
+        return match ip { std::net::IpAddr::V4(_) => p <= 32, std::net::IpAddr::V6(_) => p <= 128 };
+    }
+    match value.parse::<std::net::IpAddr>() { Ok(ip) => !ip.is_unspecified(), Err(_) => false }
+}
+
 fn valid_cidr_any(value: &str) -> bool {
     let Some((addr, prefix)) = value.split_once('/') else { return value.parse::<std::net::IpAddr>().is_ok(); };
     let Ok(ip) = addr.parse::<std::net::IpAddr>() else { return false; };
@@ -303,6 +316,24 @@ async fn render_firewall_inner(state: &AppState, trace: &str) -> ApiResult<Strin
     }
     let mgmt_ports = format!("tcp dport {{ 22, {http_port}, {https_port}, {app_ports} }}");
     conf.push_str("        ct state established,related accept\n        ip protocol icmp accept\n        ip6 nexthdr icmpv6 accept\n");
+    // F-48：DLNA 的外部客户端按白名单 CIDR 过滤（SSDP 发现 UDP 1900 + 媒体 HTTP 端口）。
+    let dlna = get_setting(&state.pool, "media.dlna").await.unwrap_or(Value::Null);
+    if dlna["enabled"].as_bool() == Some(true) {
+        let port = dlna["port"].as_u64().filter(|p| (1..=65535).contains(p)).unwrap_or(8200);
+        let configured: Vec<String> = dlna["allowed_clients"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let defaults = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"];
+        let list: Vec<&str> = if configured.is_empty() { defaults.to_vec() } else { configured.iter().map(String::as_str).filter(|c| valid_client_cidr(c)).collect() };
+        let v4: Vec<&str> = list.iter().copied().filter(|c| !c.contains(':')).collect();
+        let v6: Vec<&str> = list.iter().copied().filter(|c| c.contains(':')).collect();
+        if !v4.is_empty() {
+            conf.push_str(&format!("        ip saddr {{ {} }} udp dport {{ 1900, {port} }} accept\n", v4.join(", ")));
+            conf.push_str(&format!("        ip saddr {{ {} }} tcp dport {port} accept\n", v4.join(", ")));
+        }
+        if !v6.is_empty() {
+            conf.push_str(&format!("        ip6 saddr {{ {} }} udp dport {{ 1900, {port} }} accept\n", v6.join(", ")));
+            conf.push_str(&format!("        ip6 saddr {{ {} }} tcp dport {port} accept\n", v6.join(", ")));
+        }
+    }
     let access = management_access_config(state).await;
     if access["mode"].as_str() == Some("allow_all") {
         conf.push_str(&format!("        {mgmt_ports} accept\n"));

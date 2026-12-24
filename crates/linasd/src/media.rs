@@ -456,7 +456,7 @@ pub async fn remove_album_item(State(state): State<AppState>, Extension(req): Ex
 pub async fn get_dlna(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let val: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
-    let cfg: Value = val.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_else(|| json!({"enabled": false, "library_ids": [], "user_groups": [], "port": 8200}));
+    let cfg: Value = val.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_else(|| json!({"enabled": false, "library_ids": [], "user_groups": [], "port": 8200, "allowed_clients": []}));
     let active = priv_exec(&state, "systemctl", &["is-active".into(), "minidlna".into()], None, trace).await.map(|o| o.stdout.trim().to_string()).unwrap_or_else(|_| "unknown".into());
     let hostname = state.config.hostname.replace(['\n','\r'], "");
     let ids: Vec<String> = cfg["library_ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -467,7 +467,7 @@ pub async fn get_dlna(State(state): State<AppState>, Extension(req): Extension<R
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DlnaReq { pub enabled: bool, #[serde(default)] pub library_ids: Vec<String>, #[serde(default)] pub user_groups: Vec<String>, #[serde(default = "default_port")] pub port: u16 }
+pub struct DlnaReq { pub enabled: bool, #[serde(default)] pub library_ids: Vec<String>, #[serde(default)] pub user_groups: Vec<String>, #[serde(default = "default_port")] pub port: u16, #[serde(default)] pub allowed_clients: Vec<String> }
 fn default_port() -> u16 { 8200 }
 
 pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<DlnaReq>) -> ApiResult<Json<Value>> {
@@ -478,6 +478,13 @@ pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<
         if body.library_ids.len() > 64 || body.user_groups.len() > 64 { return Err(ApiError::field(trace, "library_ids", "媒体库或用户组数量超出限制")); }
         let mut seen_ids = std::collections::HashSet::new(); if body.library_ids.iter().any(|id| id.trim().is_empty() || !seen_ids.insert(id)) { return Err(ApiError::field(trace, "library_ids", "媒体库 ID 不能为空或重复")); }
         for gid in &body.user_groups { let exists: Option<String> = sqlx::query_scalar("SELECT id FROM groups WHERE id = ? OR name = ?").bind(gid).bind(gid).fetch_optional(&state.pool).await.unwrap_or(None); if exists.is_none() { return Err(ApiError::field(trace, "user_groups", format!("用户组不存在: {gid}"))); } }
+        if body.allowed_clients.len() > 64 { return Err(ApiError::field(trace, "allowed_clients", "客户端白名单最多 64 项")); }
+        let mut seen_clients = std::collections::HashSet::new();
+        for cidr in &body.allowed_clients {
+            let cidr = cidr.trim();
+            if !crate::network::valid_client_cidr(cidr) { return Err(ApiError::field(trace, "allowed_clients", format!("非法客户端 IP/CIDR（不可使用 0 前缀）: {cidr}"))); }
+            if !seen_clients.insert(cidr.to_string()) { return Err(ApiError::field(trace, "allowed_clients", format!("客户端白名单重复: {cidr}"))); }
+        }
         let mut lines = format!("# Managed by LINAS\nfriendly_name=LINAS Media ({})\nexpand_wide=yes\ninotify=yes\nnotify_interval=60\n", state.config.hostname.replace(['\n','\r'], ""));
         lines.push_str(&format!("port={}\n", body.port));
         let mut seen = 0usize;
@@ -508,9 +515,15 @@ pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<
     } else {
         let _ = priv_exec(&state, "systemctl", &["disable".into(), "--now".into(), "minidlna.service".into()], None, trace).await;
     }
-    let now = iso_now(); let cfg = json!({"enabled": body.enabled, "library_ids": body.library_ids, "user_groups": body.user_groups, "port": body.port});
+    let now = iso_now(); let cfg = json!({"enabled": body.enabled, "library_ids": body.library_ids, "user_groups": body.user_groups, "port": body.port, "allowed_clients": body.allowed_clients.iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect::<Vec<_>>()});
+    let previous: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
     sqlx::query("INSERT INTO system_settings (id, key, value, sensitive, updated_by, updated_at, version) VALUES (?, 'media.dlna', ?, 0, ?, ?, 1) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at, version = version + 1")
         .bind(new_id()).bind(cfg.to_string()).bind(&ctx.user.id).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    // F-48：DLNA 端口按客户端白名单经 nftables 过滤；失败则回退配置，避免服务已启用但暴露范围不可控。
+    if let Err(error) = crate::network::apply_firewall(&state, trace).await {
+        match previous { Some(prev) => { let _ = sqlx::query("UPDATE system_settings SET value = ? WHERE key = 'media.dlna'").bind(prev).execute(&state.pool).await; }, None => { let _ = sqlx::query("DELETE FROM system_settings WHERE key = 'media.dlna'").execute(&state.pool).await; } }
+        return Err(error);
+    }
     audit_action(&state, &headers, &ctx, "media.dlna.save", "media_dlna", None, cfg.clone()).await;
     Ok(Json(json!({"saved": true, "config": cfg})))
 }

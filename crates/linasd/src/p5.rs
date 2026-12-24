@@ -743,7 +743,7 @@ async fn run_schedule_row(state: &AppState, row_id: &str, t: &str) {
             _ => { let _ = sqlx::query("UPDATE install_schedules SET state='failed',error='找不到可执行安装的用户' WHERE id=?").bind(row_id).execute(&state.pool).await; return; }
         }
     };
-    let body = crate::updates::ApplyReq { bundle_dir: bundle, version: Some(version).filter(|v| !v.is_empty()), root_image_path: None, uki_path: None, sha256: None, signature_b64: None, preflight_token: None, reboot: true, confirm: "UPDATE".into(), internal_bypass: true, schedule_id: Some(row_id.to_string()) };
+    let body = crate::updates::ApplyReq { bundle_dir: bundle, version: Some(version).filter(|v| !v.is_empty()), root_image_path: None, uki_path: None, sha256: None, signature_b64: None, preflight_token: None, reboot: true, confirm: "UPDATE".into(), internal_bypass: true, schedule_id: Some(row_id.to_string()), skip_config_snapshot: false };
     let result = if body.bundle_dir.is_none() { Err(ApiError::field(t, "bundle_dir", "预约安装必须提供已下载的更新包目录")) } else { crate::updates::apply(State(state.clone()), Extension(RequestId(new_id())), HeaderMap::new(), owner, NasJson(body)).await.map(|_| ()) };
     match result {
         Ok(()) => { let _ = sqlx::query("UPDATE install_schedules SET state='completed',error='' WHERE id=?").bind(row_id).execute(&state.pool).await; crate::ops_ext::notify_event(state, "info", "预约安装已完成", &format!("预约任务 {row_id} 已完成槽位写入并进入重启流程")).await; }
@@ -809,7 +809,7 @@ pub async fn emergency_reinstall(State(state): State<AppState>, Extension(req): 
     let t=&req.0; local_console_only(t,&headers)?; if b.confirm!="REINSTALL"{return Err(ApiError::field(t,"confirm","请输入 REINSTALL 确认"));}
     if !b.bundle_dir.starts_with("/system-data/updates/")&&!b.bundle_dir.starts_with("/mnt/")||b.bundle_dir.contains(".."){return Err(ApiError::field(t,"bundle_dir","安装包目录必须位于 /system-data/updates/ 或 /mnt/"));}
     let owner_id:Option<String>=sqlx::query_scalar("SELECT id FROM users WHERE role='owner' AND status='active' ORDER BY created_at LIMIT 1").fetch_optional(&state.pool).await.map_err(|_|internal(t))?; let oid=owner_id.ok_or_else(||ApiError::new(t,StatusCode::UNPROCESSABLE_ENTITY,"LINAS-OWNER-MISSING","找不到可用的 Owner 账户",""))?;
-    let owner=owner_context(&state,&oid,t).await?; let body=crate::updates::ApplyReq{bundle_dir:Some(b.bundle_dir.clone()),version:None,root_image_path:None,uki_path:None,sha256:None,signature_b64:None,preflight_token:None,reboot:true,confirm:"UPDATE".into(),internal_bypass:true,schedule_id:None};
+    let owner=owner_context(&state,&oid,t).await?; let body=crate::updates::ApplyReq{bundle_dir:Some(b.bundle_dir.clone()),version:None,root_image_path:None,uki_path:None,sha256:None,signature_b64:None,preflight_token:None,reboot:true,confirm:"UPDATE".into(),internal_bypass:true,schedule_id:None,skip_config_snapshot:false};
     let res=crate::updates::apply(State(state.clone()),Extension(RequestId(new_id())),HeaderMap::new(),owner,NasJson(body)).await?;
     Ok(res)
 }

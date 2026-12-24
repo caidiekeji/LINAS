@@ -771,3 +771,63 @@
   --c-white-a96:rgba(255,255,255,.96);
   --c-white-a98:rgba(255,255,255,.98);
 }
+
+/* ============================================================
+   Semantic app tile palette — 所有 JS 应用磁贴颜色令牌集中定义
+   ============================================================ */
+:root{
+  --tile-default-a:#2e8b84; --tile-default-b:#115b57;
+  --tile-settings-a:#7d8fa1; --tile-settings-b:#43546a;
+  --tile-dashboard-a:#2d8b84; --tile-dashboard-b:#135b57;
+  --tile-files-a:#3f8bb8; --tile-files-b:#1f5a85;
+  --tile-videos-a:#3f6788; --tile-videos-b:#1d3f5c;
+  --tile-photos-a:#a58a72; --tile-photos-b:#6d5643;
+  --tile-music-a:#7b8f7f; --tile-music-b:#4a5f4f;
+  --tile-storage-a:#398d6c; --tile-storage-b:#1c5a48;
+  --tile-apps-a:#2f82a8; --tile-apps-b:#175473;
+  --tile-network-a:#2d7da7; --tile-network-b:#174d6c;
+  --tile-help-a:#4f7f8a; --tile-help-b:#2b5560;
+  --tile-shares-a:#4d84a5; --tile-shares-b:#2a556e;
+  --tile-mounts-a:#59829d; --tile-mounts-b:#33536b;
+  --tile-iscsi-a:#4d7898; --tile-iscsi-b:#2c4d68;
+  --tile-versions-a:#4f8b91; --tile-versions-b:#285b61;
+  --tile-seek-a:#6380aa; --tile-seek-b:#38537a;
+  --tile-backup-a:#498a74; --tile-backup-b:#265c4c;
+  --tile-replication-a:#4b7d9c; --tile-replication-b:#2b506a;
+  --tile-compose-a:#6b6fe0; --tile-compose-b:#3d3e9e;
+  --tile-vms-a:#367e96; --tile-vms-b:#1b5264;
+  --tile-downloads-a:#4e8b79; --tile-downloads-b:#2a5d4e;
+  --tile-ddns-a:#4a8090; --tile-ddns-b:#2c5663;
+  --tile-account-a:#3d8d84; --tile-account-b:#1c5f59;
+  --tile-users-a:#4c7c9c; --tile-users-b:#2b536e;
+  --tile-directory-a:#587b99; --tile-directory-b:#36536c;
+  --tile-security-a:#397c7b; --tile-security-b:#1a5453;
+  --tile-alerts-a:#a46e35; --tile-alerts-b:#6e461c;
+  --tile-hardware-a:#617b92; --tile-hardware-b:#3b536a;
+  --tile-audit-a:#5c7f92; --tile-audit-b:#365567;
+  --tile-tasks-a:#4f8791; --tile-tasks-b:#2a5962;
+  --tile-logs-a:#4e7588; --tile-logs-b:#2c4e60;
+  --tile-ops-a:#4c7784; --tile-ops-b:#2b515e;
+  --tile-taskcenter-a:#4d7b88; --tile-taskcenter-b:#2d515d;
+  --tile-sync-a:#2f8b86; --tile-sync-b:#175956;
+  --tile-ai-a:#5b7fc4; --tile-ai-b:#314a80;
+  --tile-k8s-a:#3b7fd0; --tile-k8s-b:#1e4d8a;
+  --tile-bandwidth-a:#2e8a98; --tile-bandwidth-b:#175461;
+  --tile-remote-a:#4c8794; --tile-remote-b:#2a5764;
+  --tile-trash-a:#5b8795; --tile-trash-b:#2c5565;
+  --tile-appcenter-a:#6b6fe0; --tile-appcenter-b:#3d3e9e;
+  --tile-monitor-a:#17445d; --tile-monitor-b:#0b2638;
+  --tile-gaps-a:#4a7f8f; --tile-gaps-b:#285465;
+}
+
+/* Accent themes: light defaults + dark overrides */
+:root[data-accent="teal"]{--accent-teal-a:#0f6b66;--accent-teal-hover:#0a5955;--accent-teal-soft:#e2f2f0;--accent-teal-bright:#63c9bd;--os-accent:#0f6b66;--os-accent-solid:#0f6b66;--os-accent-hover:#0a5955;--os-accent-soft:#e2f2f0;--os-accent-bright:#63c9bd}
+:root[data-accent="ocean"]{--accent-ocean-a:#1b6aa5;--accent-ocean-hover:#145485;--accent-ocean-soft:#e1edf7;--accent-ocean-bright:#79b9e6;--os-accent:#1b6aa5;--os-accent-solid:#1b6aa5;--os-accent-hover:#145485;--os-accent-soft:#e1edf7;--os-accent-bright:#79b9e6}
+:root[data-accent="indigo"]{--accent-indigo-a:#5656d0;--accent-indigo-hover:#4444ae;--accent-indigo-soft:#ededfc;--accent-indigo-bright:#9d9df2;--os-accent:#5656d0;--os-accent-solid:#5656d0;--os-accent-hover:#4444ae;--os-accent-soft:#ededfc;--os-accent-bright:#9d9df2}
+:root[data-accent="graphite"]{--accent-graphite-a:#3f4b5a;--accent-graphite-hover:#2f3946;--accent-graphite-soft:#e8edf2;--accent-graphite-bright:#9fb0c1;--os-accent:#3f4b5a;--os-accent-solid:#3f4b5a;--os-accent-hover:#2f3946;--os-accent-soft:#e8edf2;--os-accent-bright:#9fb0c1}
+:root[data-accent="amber"]{--accent-amber-a:#9a5a16;--accent-amber-hover:#7c480f;--accent-amber-soft:#f6ebdc;--accent-amber-bright:#e0a867;--os-accent:#9a5a16;--os-accent-solid:#9a5a16;--os-accent-hover:#7c480f;--os-accent-soft:#f6ebdc;--os-accent-bright:#e0a867}
+:root[data-theme="dark"][data-accent="teal"]{--os-accent:#66c9bd;--os-accent-solid:#0f6b66;--os-accent-hover:#0c5b57;--os-accent-soft:#173c3b;--os-accent-bright:#63c9bd}
+:root[data-theme="dark"][data-accent="ocean"]{--os-accent:#7dbde9;--os-accent-solid:#1b6aa5;--os-accent-hover:#16578a;--os-accent-soft:#1a3449;--os-accent-bright:#79b9e6}
+:root[data-theme="dark"][data-accent="indigo"]{--os-accent:#a4a4f3;--os-accent-solid:#5b5bd6;--os-accent-hover:#4848b7;--os-accent-soft:#292a4b;--os-accent-bright:#9d9df2}
+:root[data-theme="dark"][data-accent="graphite"]{--os-accent:#b4c2d0;--os-accent-solid:#43505f;--os-accent-hover:#333e4a;--os-accent-soft:#2b3541;--os-accent-bright:#9fb0c1}
+:root[data-theme="dark"][data-accent="amber"]{--os-accent:#e2ac6e;--os-accent-solid:#9a5a16;--os-accent-hover:#7d4912;--os-accent-soft:#40311e;--os-accent-bright:#e0a867}

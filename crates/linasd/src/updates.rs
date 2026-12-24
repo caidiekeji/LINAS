@@ -40,6 +40,123 @@ async fn blkid_partuuid(state: &AppState, label: &str, trace: &str) -> String {
     out.ok().map(|o| o.stdout.trim().to_string()).unwrap_or_default()
 }
 
+const ESP_LINUX_DIR: &str = "/boot/efi/EFI/LINUX";
+const UPDATE_PENDING_PATH: &str = "/system-data/update-pending.json";
+
+fn normalize_slot(slot: &str) -> &'static str {
+    if slot.eq_ignore_ascii_case("B") { "B" } else { "A" }
+}
+
+fn slot_uki_candidates(slot: &str) -> Vec<String> {
+    let s = normalize_slot(slot).to_ascii_lowercase();
+    let mut names = vec![
+        format!("{ESP_LINUX_DIR}/linas-{s}.efi"),
+        format!("{ESP_LINUX_DIR}/linas-{s}+3.efi"),
+        format!("{ESP_LINUX_DIR}/linas-{s}+2-1.efi"),
+        format!("{ESP_LINUX_DIR}/linas-{s}+1-2.efi"),
+        format!("{ESP_LINUX_DIR}/linas-{s}+0-3.efi"),
+    ];
+    for left in 0..=3 { for done in 0..=3 {
+        if left == 0 && done == 0 { continue; }
+        let n = format!("{ESP_LINUX_DIR}/linas-{s}+{left}-{done}.efi");
+        if !names.contains(&n) { names.push(n); }
+    }}
+    names
+}
+
+fn existing_slot_uki_files(slot: &str) -> Vec<String> {
+    slot_uki_candidates(slot).into_iter().filter(|p| Path::new(p).is_file()).collect()
+}
+
+async fn remove_slot_boot_files(state: &AppState, slot: &str, trace: &str) {
+    for path in existing_slot_uki_files(slot) {
+        let _ = priv_exec(state, "rm", &["-f".into(), path], None, trace).await;
+    }
+}
+
+/// 将启动计数中的候选槽 UKI 重命名为无计数的正式文件（写入 boot_ok=1 的等价语义）。
+async fn bless_slot(state: &AppState, slot: &str, trace: &str) -> ApiResult<()> {
+    let s = normalize_slot(slot).to_ascii_lowercase();
+    let plain = format!("{ESP_LINUX_DIR}/linas-{s}.efi");
+    let counted = slot_uki_candidates(slot).into_iter().filter(|p| p != &plain && Path::new(p).is_file()).min_by_key(|p| {
+        let name = Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let rest = name.rsplit_once('+').map(|(_, r)| r.trim_end_matches(".efi")).unwrap_or("");
+        let mut parts = rest.split('-');
+        let left = parts.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(i32::MAX);
+        let done = parts.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0);
+        (left, -done)
+    });
+    if let Some(counted) = counted {
+        let _ = priv_exec(state, "rm", &["-f".into(), plain.clone()], None, trace).await;
+        let mv = priv_exec(state, "mv", &[counted.clone(), plain.clone()], None, trace).await?;
+        if !mv.ok { return Err(bad_cmd_error(trace, "确认新槽位启动文件", &mv)); }
+    }
+    if !Path::new(&plain).is_file() {
+        return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-UPDATE-UKI", "未找到新槽位启动文件", format!("缺少 {plain}")));
+    }
+    Ok(())
+}
+
+async fn write_loader_conf(state: &AppState, default_entry: &str, trace: &str) -> ApiResult<()> {
+    if !matches!(default_entry, "linas-*.efi" | "linas-a.efi" | "linas-b.efi") {
+        return Err(ApiError::field(trace, "default", "启动默认项不合法"));
+    }
+    let _ = priv_exec(state, "mkdir", &["-p".into(), "/boot/efi/loader".into()], None, trace).await;
+    let content = format!("default {default_entry}\ntimeout 3\nconsole-mode auto\n");
+    let staged = "/run/linas/loader.conf";
+    priv_write_file(state, staged, &content, 0o644, trace).await?;
+    let cp = priv_exec(state, "cp", &[staged.into(), "/boot/efi/loader/loader.conf".into()], None, trace).await?;
+    if !cp.ok { return Err(bad_cmd_error(trace, "切换 systemd-boot 默认槽位", &cp)); }
+    let _ = priv_exec(state, "sync", &[], None, trace).await;
+    Ok(())
+}
+
+async fn write_loader_pending(state: &AppState, trace: &str) -> ApiResult<()> {
+    // systemd-boot 按入口 ID 排序；新槽尝试次数耗尽后排序靠后，通配默认项会自动落到旧槽。
+    write_loader_conf(state, "linas-*.efi", trace).await
+}
+
+async fn background_update_audit(state: &AppState, action: &str, resource_id: Option<&str>, metadata: Value) {
+    let mut tx = match state.pool.begin().await { Ok(tx) => tx, Err(error) => { tracing::error!(%error, action, "打开后台审计事务失败"); return; } };
+    let result = crate::audit::append_tx(&mut tx, crate::audit::AuditEntry {
+        actor_type: "system", actor_id: None, source_ip: None, user_agent: None,
+        action, resource_type: "update", resource_id, outcome: "success", reason: None, metadata,
+    }).await;
+    if result.is_ok() { let _ = tx.commit().await; } else { tracing::error!(action, "写入后台审计失败"); }
+}
+
+/// 新槽健康检查通过后自动确认：重命名启动计数文件、切换显式默认槽、标记历史成功。
+async fn finalize_success(state: &AppState, pending: &Value, slot: &str, trace: &str) -> Result<(), ()> {
+    let slot = normalize_slot(slot);
+    bless_slot(state, slot, trace).await.map_err(|e| { tracing::error!(code = %e.code, "确认新槽启动文件失败"); })?;
+    write_loader_default(state, slot, trace).await.map_err(|_| ())?;
+    let _ = std::fs::remove_file(UPDATE_PENDING_PATH);
+    let now = iso_now();
+    let _ = sqlx::query("UPDATE update_history SET status = 'success', message = '新槽位健康检查通过，已自动确认', updated_at = ? WHERE target_slot = ? AND status IN ('installed', 'health_check')")
+        .bind(&now).bind(slot).execute(&state.pool).await;
+    background_update_audit(state, "system.update.succeeded", pending["id"].as_str(), json!({
+        "slot": slot, "version": pending["version"], "from_version": pending["from_version"],
+        "config_snapshot_id": pending["config_snapshot_id"]
+    })).await;
+    let _ = state.event_tx.send(json!({"type": "update", "ts": now, "state": "succeeded", "slot": slot, "version": pending["version"]}));
+    Ok(())
+}
+
+/// 新槽尝试耗尽后 systemd-boot 自动回旧槽；旧槽启动后收尾并清理坏槽启动文件，无需再次重启。
+async fn finalize_boot_fallback(state: &AppState, pending: &Value, old_slot: &str, target_slot: &str, trace: &str) {
+    remove_slot_boot_files(state, target_slot, trace).await;
+    let _ = write_loader_default(state, old_slot, trace).await;
+    let _ = std::fs::remove_file(UPDATE_PENDING_PATH);
+    let now = iso_now();
+    let _ = sqlx::query("UPDATE update_history SET status = 'rolled_back', message = '新槽启动失败，启动器已自动回滚到旧槽', updated_at = ? WHERE target_slot = ? AND status IN ('installed', 'health_check')")
+        .bind(&now).bind(normalize_slot(target_slot)).execute(&state.pool).await;
+    background_update_audit(state, "system.update.auto_rollback", pending["id"].as_str(), json!({
+        "from_slot": old_slot, "target_slot": target_slot, "reason": "boot_count_exhausted",
+        "version": pending["version"], "boot_files": existing_slot_uki_files(old_slot)
+    })).await;
+    crate::ops_ext::notify_event(state, "warning", "系统更新失败已自动回滚", &format!("新槽 {} 启动失败，启动器已自动切回槽 {}，当前版本保持不变", target_slot, old_slot)).await;
+}
+
 pub async fn status(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let (active_slot, root_partuuid) = slot_from_cmdline();
@@ -50,10 +167,17 @@ pub async fn status(State(state): State<AppState>, Extension(req): Extension<Req
     let pubkey = Path::new("/etc/linas/update.pub").exists();
     let a_present = tokio::fs::metadata("/dev/disk/by-partlabel/LINAS_ROOT_A").await.is_ok();
     let b_present = tokio::fs::metadata("/dev/disk/by-partlabel/LINAS_ROOT_B").await.is_ok();
+    let other_slot = if active_slot == "A" { "B" } else { "A" };
+    let other_boot_files = existing_slot_uki_files(other_slot);
+    let a_boot_files = existing_slot_uki_files("A").into_iter().filter_map(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string())).collect::<Vec<_>>();
+    let b_boot_files = existing_slot_uki_files("B").into_iter().filter_map(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string())).collect::<Vec<_>>();
+    let rollback_available = other_boot_files.iter().any(|p| !p.contains("+0-"));
     Ok(Json(json!({
         "version": version, "active_slot": active_slot,
         "slots": {"A": {"present": a_present, "partuuid": blkid_partuuid(&state, "LINAS_ROOT_A", trace).await}, "B": {"present": b_present, "partuuid": blkid_partuuid(&state, "LINAS_ROOT_B", trace).await}},
         "root_device": root_partuuid,
+        "rollback_available": rollback_available, "rollback_slot": other_slot,
+        "boot_files": {"A": a_boot_files, "B": b_boot_files},
         "update_channel": {"configured": pubkey, "signed": pubkey, "signature_algorithm": "ed25519-or-rsa-sha256-via-openssl", "public_key_path": "/etc/linas/update.pub", "bundle_dir": "/system-data/updates"},
         "pending": pending, "history": history
     })))
@@ -77,6 +201,9 @@ pub struct ApplyReq {
     pub internal_bypass: bool,
     #[serde(skip)]
     pub schedule_id: Option<String>,
+    /// 仅 Owner 可显式跳过更新前自动配置快照（PRD A-98 E-12）。
+    #[serde(default)]
+    pub skip_config_snapshot: bool,
 }
 
 struct PreflightEntry { user_id: String, bundle_dir: String, expires_ms: i64, version: String }
@@ -130,6 +257,9 @@ pub async fn preflight(State(state): State<AppState>, Extension(req): Extension<
     let (active_slot, _) = slot_from_cmdline(); let target_slot = if active_slot == "A" { "B" } else { "A" };
     let target_dev = format!("/dev/disk/by-partlabel/LINAS_ROOT_{target_slot}"); let slot_ok = Path::new(&target_dev).exists();
     check("非活动槽位可用", slot_ok, if slot_ok { format!("目标槽位 {target_slot} 存在且非当前槽") } else { format!("目标槽位 {target_slot} 不存在") }, &mut blockers, &mut checks);
+    let snapshot_dir = state.config.data_dir.join("config-backups");
+    let snapshot_ok = tokio::fs::create_dir_all(&snapshot_dir).await.is_ok();
+    check("更新前配置快照", snapshot_ok, if snapshot_ok { "可创建不含敏感项的配置快照".into() } else { format!("配置快照目录不可写：{}", snapshot_dir.display()) }, &mut blockers, &mut checks);
     let free = crate::p5::free_bytes(&dir).unwrap_or(u64::MAX);
     let space_ok = free >= 1024 * 1024 * 1024;
     check("更新包所在空间", space_ok, if space_ok { format!("可用 {} MiB", free / 1024 / 1024) } else { format!("可用空间不足 1 GiB（剩余 {} MiB）", free / 1024 / 1024) }, &mut blockers, &mut checks);
@@ -210,6 +340,7 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
     if body.confirm != "UPDATE" { return Err(ApiError::field(trace, "confirm", "确认文本必须为 UPDATE")); }
     if !matches!(ctx.effective_role, crate::auth::Role::Admin | crate::auth::Role::Owner) { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅管理员或所有者可执行系统更新")); }
+    if body.skip_config_snapshot && ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅所有者可跳过更新前配置快照")); }
     if !body.internal_bypass {
         let token = body.preflight_token.as_deref().unwrap_or("").trim();
         if token.is_empty() { return Err(ApiError::new(trace, StatusCode::PRECONDITION_REQUIRED, "LINAS-UPDATE-PREFLIGHT-REQUIRED", "需要先完成更新预检", "请先调用更新预检并凭预检 token 在 10 分钟内确认安装")); }
@@ -279,6 +410,14 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
         Ok(hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect())
     }).await.map_err(|_| internal(trace))?.map_err(|_| ApiError::field(trace, "root_image", "无法读取根镜像"))?;
     if !actual_sha.eq_ignore_ascii_case(&expected_sha) { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-HASH", "更新镜像校验失败", "payload SHA-256 与 manifest 不一致")); }
+    // A-98：写槽前自动创建不含敏感项的系统配置快照；失败默认阻止更新，仅 Owner 可显式跳过。
+    let snapshot = if body.skip_config_snapshot { None } else {
+        match crate::config_backup::create_update_snapshot(&state, &ctx.user.id).await {
+            Ok(v) => Some(v),
+            Err(error) => return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-SNAPSHOT", "更新前配置快照失败", format!("未创建系统配置快照，更新已阻止：{}", error.chars().take(160).collect::<String>()))),
+        }
+    };
+    let config_snapshot_id = snapshot.as_ref().and_then(|v| v["id"].as_str()).map(str::to_string);
     // 3) Write inactive slot and stage UKI, keeping backup for rollback.
     let (active_slot, _) = slot_from_cmdline();
     let target_slot = if active_slot == "A" { "B" } else { "A" };
@@ -329,16 +468,18 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
     // Keep BOOTX64.EFI (systemd-boot) and the active slot UKI untouched; only install into the inactive slot and switch default entry.
     let mount_a = if Path::new("/boot/efi/EFI/BOOT").is_dir() { true } else { priv_exec(&state, "mount", &["/dev/disk/by-partlabel/LINAS_ESP_A".into(), "/boot/efi".into()], None, trace).await.map(|o| o.ok).unwrap_or(false) };
     if !mount_a { return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-UPDATE-ESP", "无法挂载 ESP A", "更新未写入启动项")); }
-    let slot_uki = format!("/boot/efi/EFI/LINUX/linas-{}.efi", target_slot.to_ascii_lowercase());
+    // 清理目标槽旧 UKI（含上次升级残留），再写入带 3 次启动计数的候选 UKI。
+    remove_slot_boot_files(&state, target_slot, trace).await;
+    let slot_uki = format!("{ESP_LINUX_DIR}/linas-{}+3.efi", target_slot.to_ascii_lowercase());
     let out = priv_exec(&state, "cp", &[uki_path.clone(), slot_uki.clone()], None, trace).await?;
     if !out.ok { return Err(bad_cmd_error(trace, "写入目标槽位 EFI 启动文件", &out)); }
-    write_loader_default(&state, target_slot, trace).await?;
+    write_loader_pending(&state, trace).await?;
     let now = iso_now(); let id = new_id();
-    let pending = json!({"version": version, "from_version": current_version(), "from_slot": active_slot, "target_slot": target_slot, "backup_dir": backup_dir, "created_at": now, "attempts": 0, "manifest": manifest, "stopped_containers": stopped_containers, "stopped_vms": stopped_vms});
+    let pending = json!({"id": id, "version": version, "from_version": current_version(), "from_slot": active_slot, "target_slot": target_slot, "backup_dir": backup_dir, "created_at": now, "attempts": 0, "boot_tries": 3, "config_snapshot_id": config_snapshot_id, "config_snapshot_skipped": body.skip_config_snapshot, "manifest": manifest, "stopped_containers": stopped_containers, "stopped_vms": stopped_vms});
     tokio::fs::write("/system-data/update-pending.json", serde_json::to_string_pretty(&pending).unwrap_or_default()).await.map_err(|_| internal(trace))?;
     sqlx::query("INSERT INTO update_history (id, version, from_version, target_slot, status, payload_sha256, message, created_at, updated_at) VALUES (?, ?, ?, ?, 'installed', ?, ?, ?, ?)")
-        .bind(&id).bind(&version).bind(current_version()).bind(target_slot).bind(&actual_sha).bind("等待重启进入新槽位并进行健康确认").bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "updates.apply", "update", Some(&id), json!({"version": version, "target_slot": target_slot, "stopped_containers": stopped_containers.len(), "stopped_vms": stopped_vms.len()})).await;
+        .bind(&id).bind(&version).bind(current_version()).bind(target_slot).bind(&actual_sha).bind("等待重启进入新槽位；启动计数 3 次，健康通过后自动确认").bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "updates.apply", "update", Some(&id), json!({"version": version, "target_slot": target_slot, "stopped_containers": stopped_containers.len(), "stopped_vms": stopped_vms.len(), "config_snapshot_id": config_snapshot_id, "config_snapshot_skipped": body.skip_config_snapshot})).await;
     let mut reboot_requested = false;
     if body.reboot {
         match priv_exec(&state, "systemctl", &["reboot".into(), "--no-block".into()], None, trace).await { Ok(out) if out.ok => reboot_requested = true, Ok(out) => tracing::error!(stderr = %out.stderr, "请求重启失败，更新已写槽但需手动重启"), Err(error) => tracing::error!(error = ?error, "请求重启调用失败，更新已写槽但需手动重启") }
@@ -460,11 +601,9 @@ pub async fn confirm(State(state): State<AppState>, Extension(req): Extension<Re
     if !failures.is_empty() {
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-UPDATE-UNHEALTHY", "新槽位健康检查未通过", failures.join("；")));
     }
-    let _ = std::fs::remove_file(pending_path);
-    let now = iso_now();
-    let _ = sqlx::query("UPDATE update_history SET status = 'success', message = '新槽位健康确认通过', updated_at = ? WHERE target_slot = ? AND status = 'installed'").bind(&now).bind(slot).execute(&state.pool).await;
-    audit_action(&state, &headers, &ctx, "updates.confirm", "update", None, json!({"slot": slot, "version": pending["version"]})).await;
-    Ok(Json(json!({"confirmed": true, "active_slot": slot})))
+    finalize_success(&state, &pending, slot, trace).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "updates.confirm", "update", pending["id"].as_str(), json!({"slot": slot, "version": pending["version"], "auto": false})).await;
+    Ok(Json(json!({"confirmed": true, "active_slot": slot, "boot_blessed": true})))
 }
 
 async fn write_loader_default(state: &AppState, slot: &str, trace: &str) -> ApiResult<()> {
@@ -473,14 +612,7 @@ async fn write_loader_default(state: &AppState, slot: &str, trace: &str) -> ApiR
         "B" | "b" => "b",
         _ => return Err(ApiError::field(trace, "slot", "启动槽位必须为 A 或 B")),
     };
-    let _ = priv_exec(state, "mkdir", &["-p".into(), "/boot/efi/loader".into()], None, trace).await;
-    let content = format!("default linas-{slot}.efi\ntimeout 3\nconsole-mode auto\n");
-    let staged = "/run/linas/loader.conf";
-    priv_write_file(state, staged, &content, 0o644, trace).await?;
-    let cp = priv_exec(state, "cp", &[staged.into(), "/boot/efi/loader/loader.conf".into()], None, trace).await?;
-    if !cp.ok { return Err(bad_cmd_error(trace, "切换 systemd-boot 默认槽位", &cp)); }
-    let _ = priv_exec(state, "sync", &[], None, trace).await;
-    Ok(())
+    write_loader_conf(state, &format!("linas-{slot}.efi"), trace).await
 }
 
 pub async fn rollback(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
@@ -492,12 +624,18 @@ pub async fn rollback(State(state): State<AppState>, Extension(req): Extension<R
             conf.lines().find_map(|line| line.trim().strip_prefix("default linas-").and_then(|rest| rest.strip_suffix(".efi")).and_then(|s| match s { "a" => Some("A".into()), "b" => Some("B".into()), _ => None }))
         })
     }).ok_or_else(|| ApiError::conflict(trace, "没有可用的启动回滚备份"))?;
+    if existing_slot_uki_files(&from_slot).is_empty() {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-UPDATE-NO-PREVIOUS", "当前无可回滚版本", format!("槽位 {from_slot} 缺少可启动的 UKI 文件")));
+    }
+    if let Some(target) = pending["target_slot"].as_str() {
+        if normalize_slot(target) != normalize_slot(&from_slot) { remove_slot_boot_files(&state, target, trace).await; }
+    }
     write_loader_default(&state, &from_slot, trace).await?;
     let backup = "/system-data/update-rollback/loader.conf";
     let _ = std::fs::remove_file("/system-data/update-pending.json");
     let now = iso_now();
-    let _ = sqlx::query("UPDATE update_history SET status = 'rolled_back', message = '已恢复上一版启动文件', updated_at = ? WHERE status IN ('installed', 'health_check')").bind(&now).execute(&state.pool).await;
-    audit_action(&state, &headers, &ctx, "updates.rollback", "update", None, json!({"backup": backup})).await;
+    let _ = sqlx::query("UPDATE update_history SET status = 'rolled_back', message = '已手动回滚并恢复上一版启动文件', updated_at = ? WHERE status IN ('installed', 'health_check', 'success')").bind(&now).execute(&state.pool).await;
+    audit_action(&state, &headers, &ctx, "updates.rollback", "update", pending["id"].as_str(), json!({"backup": backup, "to_slot": from_slot})).await;
     let _ = priv_exec(&state, "systemctl", &["reboot".into(), "--no-block".into()], None, trace).await;
     Ok(Json(json!({"rolled_back": true, "reboot_requested": true})))
 }
@@ -521,7 +659,7 @@ pub async fn tick(state: &AppState) {
         let health_started = pending["health_started_at"].as_str().map(str::to_string).unwrap_or_else(|| created.clone());
         let health_at = chrono::DateTime::parse_from_rfc3339(&health_started).ok().map(|d| d.with_timezone(&chrono::Utc)).or(created_at);
         let now_utc = chrono::Utc::now();
-        let expired = health_at.is_some_and(|t| now_utc.signed_duration_since(t).num_seconds() > 600);
+        let expired = health_at.is_some_and(|t| now_utc.signed_duration_since(t).num_seconds() > 300);
         let grace_passed = health_at.is_some_and(|t| now_utc.signed_duration_since(t).num_seconds() >= 15);
         let last_check = pending["health_last_check_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
         let check_due = grace_passed && last_check.is_none_or(|t| now_utc.signed_duration_since(t).num_seconds() >= 10);
@@ -533,7 +671,14 @@ pub async fn tick(state: &AppState) {
             if failures.is_empty() {
                 pending["health_failures"] = json!(0);
                 pending["health_ok_at"] = json!(iso_now());
+                let ok_checks = pending["health_ok_checks"].as_i64().unwrap_or(0) + 1;
+                pending["health_ok_checks"] = json!(ok_checks);
+                // 连续两次（约 20 秒）核心健康检查通过后自动确认，无需人工点击。
+                if ok_checks >= 2 {
+                    if finalize_success(state, &pending, slot, "update-tick").await.is_ok() { return; }
+                }
             } else {
+                pending["health_ok_checks"] = json!(0);
                 let count = pending["health_failures"].as_i64().unwrap_or(0) + 1;
                 pending["health_failures"] = json!(count);
                 pending["health_last_error"] = json!(failures.join("；"));
@@ -543,10 +688,11 @@ pub async fn tick(state: &AppState) {
             let _ = tokio::fs::write(pending_path, pending.to_string()).await;
         }
     } else if slot != target {
-        let attempts = pending["attempts"].as_i64().unwrap_or(0) + 1;
-        pending["attempts"] = json!(attempts);
-        let _ = tokio::fs::write(pending_path, pending.to_string()).await;
-        if attempts >= 3 { let _ = rollback_from_background(state).await; }
+        // 仅当目标槽 UKI 已被 systemd-boot 尝试过（计数从 +3 变更为已消耗计数）才认定自动回退，避免重启前误判。
+        let attempted = existing_slot_uki_files(target).iter().any(|p| !p.ends_with("+3.efi"));
+        if attempted {
+            finalize_boot_fallback(state, &pending, slot, target, "update-tick").await;
+        }
     }
 }
 
@@ -643,12 +789,21 @@ async fn auto_update_tick(state: &AppState) {
 }
 
 async fn rollback_from_background(state: &AppState) -> Result<(), ()> {
-    let pending: Value = std::fs::read_to_string("/system-data/update-pending.json").ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_else(|| json!({}));
+    let pending: Value = std::fs::read_to_string(UPDATE_PENDING_PATH).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_else(|| json!({}));
     let from_slot = pending["from_slot"].as_str().map(str::to_string).ok_or(())?;
+    if existing_slot_uki_files(&from_slot).is_empty() { tracing::error!(from_slot, "回滚失败：旧槽缺少 UKI 文件"); return Err(()); }
+    if let Some(target) = pending["target_slot"].as_str() {
+        if !target.eq_ignore_ascii_case(&from_slot) { remove_slot_boot_files(state, target, "update-tick").await; }
+    }
     write_loader_default(state, &from_slot, "update-tick").await.map_err(|_| ())?;
-    let _ = std::fs::remove_file("/system-data/update-pending.json");
+    let _ = std::fs::remove_file(UPDATE_PENDING_PATH);
     let now = iso_now();
-    let _ = sqlx::query("UPDATE update_history SET status = 'rolled_back', message = '健康检查失败自动回滚', updated_at = ? WHERE status IN ('installed', 'health_check')").bind(&now).execute(&state.pool).await;
+    let _ = sqlx::query("UPDATE update_history SET status = 'rolled_back', message = '新槽健康检查失败，已自动回滚到旧槽', updated_at = ? WHERE status IN ('installed', 'health_check')").bind(&now).execute(&state.pool).await;
+    background_update_audit(state, "system.update.auto_rollback", pending["id"].as_str(), json!({
+        "from_slot": from_slot, "target_slot": pending["target_slot"], "reason": "health_check_failed",
+        "health_failures": pending["health_failures"], "last_error": pending["health_last_error"], "version": pending["version"]
+    })).await;
+    crate::ops_ext::notify_event(state, "warning", "系统更新健康检查失败已自动回滚", &format!("新槽位健康检查连续失败，已切回槽 {} 并重启", from_slot)).await;
     let _ = priv_exec(state, "systemctl", &["reboot".into(), "--no-block".into()], None, "update-tick").await;
     Ok(())
 }

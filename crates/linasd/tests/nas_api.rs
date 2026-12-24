@@ -108,6 +108,25 @@ async fn nas_core_api_smoke() {
     assert!(drop_pos < service_pos, "firewall user rules must render before default service accepts");
     assert!(fw.contains("meta nfproto ipv6 ip6 saddr 2001:db8::/32 tcp dport 443 accept"), "IPv6 source rule must use ip6 saddr");
 
+    // F-48：DLNA 客户端白名单校验与 nftables 暴露规则
+    assert!(!linasd::network::valid_client_cidr("0.0.0.0/0"));
+    assert!(linasd::network::valid_client_cidr("192.168.50.0/24"));
+    sqlx::query("INSERT INTO system_settings (id,key,value,sensitive,updated_by,updated_at,version) VALUES ('019a0000-0000-7000-8000-000000000980','media.dlna',?,0,'alice',datetime('now'),1) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(json!({"enabled":true,"port":8200,"library_ids":["l"],"user_groups":["g"],"allowed_clients":["192.168.50.0/24"]}).to_string()).execute(&t.state.pool).await.unwrap();
+    let fw_dlna=linasd::network::render_firewall(&t.state,"test").await.unwrap();
+    assert!(fw_dlna.contains("ip saddr { 192.168.50.0/24 } udp dport { 1900, 8200 } accept"), "DLNA SSDP/HTTP UDP rule missing");
+    assert!(fw_dlna.contains("ip saddr { 192.168.50.0/24 } tcp dport 8200 accept"), "DLNA HTTP TCP rule missing");
+    sqlx::query("DELETE FROM system_settings WHERE key='media.dlna'").execute(&t.state.pool).await.unwrap();
+
+    // A-98：更新状态暴露回滚可用性；更新前自动配置快照保留最近 3 份且不含敏感列
+    let (s,upd,_)=req(&t.app,Method::GET,"/api/v1/updates/status",Some(&cookie),&[],None).await; assert_eq!(s,StatusCode::OK,"{}",upd);
+    assert_eq!(upd["rollback_available"],false); assert!(upd["boot_files"]["A"].is_array());
+    for _ in 0..4 { let snap=linasd::config_backup::create_update_snapshot(&t.state,"alice").await.unwrap(); assert_eq!(snap["include_sensitive"],false); }
+    let active_snaps:i64=sqlx::query_scalar("SELECT COUNT(1) FROM config_backups WHERE kind='update' AND status!='deleted'").fetch_one(&t.state.pool).await.unwrap();
+    assert_eq!(active_snaps,3);
+    let meta:String=sqlx::query_scalar("SELECT meta_json FROM config_backups WHERE kind='update' AND status!='deleted' LIMIT 1").fetch_one(&t.state.pool).await.unwrap();
+    assert!(meta.contains("\"include_sensitive\":false"));
+
     // 快照策略能通过池名关联到数据集（修复前 join p.id=d.pool_id 会误报数据集不存在）
     let (s,b,_)=req(&t.app,Method::POST,"/api/v1/storage/snapshot-policies",Some(&cookie),&[],Some(json!({"dataset_id":ds_id,"name_prefix":"auto","schedule":"daily","keep":7,"enabled":true}))).await;
     assert_eq!(s,StatusCode::CREATED,"{}",b);

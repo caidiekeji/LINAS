@@ -7,43 +7,43 @@
 const OS_APP_PORTS = { videos: 8005, photos: 8006, music: 8007 };
 const OS_APP_ENTRIES = Object.fromEntries(Object.entries(OS_APP_PORTS).map(([k, port]) => [k, `https://${location.hostname}:${port}/`]));
 const OS_APPS = [
-  { id:'settings', name:'系统设置', icon:'i-settings', group:'系统管理', caps:[], tile:['#7d8fa1','#43546a'], w:960, h:660, desktop:false, native:true, keywords:'系统设置 控制面板 外观 壁纸 主题 Dock 玻璃 桌面 快捷方式' },
-  { id:'dashboard', name:'仪表盘', icon:'i-home', group:'系统管理', caps:[], tile:['#2d8b84','#135b57'], w:1080, h:720, desktop:true, pinned:true, keywords:'首页 概览 资源 状态' },
-  { id:'files', name:'文件管理', icon:'i-folder', group:'文件与协作', caps:['files.use'], tile:['#3f8bb8','#1f5a85'], w:1080, h:720, desktop:true, pinned:true, keywords:'文件 文件夹 上传 下载 回收站 分享' },
-  { id:'videos', name:'影视', icon:'i-film', group:'影音', caps:['media.use'], tile:['#3f6788','#1d3f5c'], w:1100, h:740, desktop:true, pinned:true, keywords:'影视 电影 视频 影片 片库 放映厅 继续观看 播放 转码 DLNA 媒体库' },
-  { id:'photos', name:'相册', icon:'i-image', group:'影音', caps:['media.use'], tile:['#a58a72','#6d5643'], w:1080, h:720, desktop:true, pinned:false, keywords:'相册 照片 人物 收藏 相册共享 去重 时光轴' },
-  { id:'music', name:'音乐', icon:'i-music', group:'影音', caps:['media.use'], tile:['#7b8f7f','#4a5f4f'], w:1060, h:700, desktop:true, pinned:false, keywords:'音乐 歌单 音频 播放 继续听 听歌' },
-  { id:'storage', name:'存储管理', icon:'i-hard-drive', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['#398d6c','#1c5a48'], w:1060, h:720, desktop:true, pinned:true, keywords:'存储池 数据集 磁盘 ZFS 快照' },
-  { id:'apps', name:'Docker 应用', icon:'i-container', group:'应用与虚拟化', caps:['apps.manage','apps.operate'], tile:['#2f82a8','#175473'], w:1080, h:720, desktop:true, pinned:true, keywords:'应用 容器 Docker' },
-  { id:'network', name:'网络与防火墙', icon:'i-globe', group:'网络与安全', caps:['network.manage'], tile:['#2d7da7','#174d6c'], w:1040, h:700, desktop:true, pinned:true, keywords:'网络 接口 IP 防火墙 代理 VPN' },
-  { id:'help', name:'帮助与诊断', icon:'i-help-circle', group:'帮助', caps:[], tile:['#4f7f8a','#2b5560'], w:820, h:660, desktop:true, pinned:true, native:true, keywords:'帮助 快捷键 问题 诊断' },
-  { id:'shares', name:'共享服务', icon:'i-share', group:'文件与协作', caps:['shares.manage'], tile:['#4d84a5','#2a556e'], w:1000, h:700, desktop:true, keywords:'共享 文件夹 SMB NFS WebDAV' },
-  { id:'mounts', name:'外接与远程挂载', icon:'i-server', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['#59829d','#33536b'], w:980, h:680, desktop:true, keywords:'外接 USB 远程挂载' },
-  { id:'iscsi', name:'iSCSI 存储', icon:'i-database', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['#4d7898','#2c4d68'], w:1000, h:680, desktop:true, keywords:'iSCSI LUN target' },
-  { id:'versions', name:'同步与版本', icon:'i-history', group:'文件与协作', caps:['files.use'], tile:['#4f8b91','#285b61'], w:1000, h:680, desktop:true, keywords:'同步 版本 历史' },
-  { id:'seek', name:'素材库 Seek', icon:'i-image', group:'文件与协作', caps:['media.use'], tile:['#6380aa','#38537a'], w:1040, h:700, desktop:true, keywords:'素材 索引 搜索 图片' },
-  { id:'backup', name:'备份与恢复', icon:'i-archive', group:'数据保护', caps:['backup.manage'], tile:['#498a74','#265c4c'], w:1040, h:700, desktop:true, keywords:'备份 恢复 restic' },
-  { id:'replication', name:'存储复制', icon:'i-git-branch', group:'数据保护', caps:['backup.manage'], tile:['#4b7d9c','#2b506a'], w:1040, h:700, desktop:true, keywords:'复制 异地 ZFS send' },
-  { id:'compose', name:'应用中心', icon:'i-store', group:'应用与虚拟化', caps:['apps.manage','apps.operate'], tile:['#6b6fe0','#3d3e9e'], w:1040, h:700, desktop:true, keywords:'应用中心 应用 仓 仓库 模板 compose' },
-  { id:'vms', name:'虚拟机', icon:'i-monitor', group:'应用与虚拟化', caps:['vms.manage','vms.operate'], tile:['#367e96','#1b5264'], w:1040, h:700, desktop:true, keywords:'虚拟机 KVM VM VNC' },
-  { id:'downloads', name:'下载器', icon:'i-download', group:'应用与虚拟化', caps:['apps.operate'], tile:['#4e8b79','#2a5d4e'], w:980, h:680, desktop:true, keywords:'下载 任务 磁力' },
-  { id:'ddns', name:'DDNS 与证书', icon:'i-key', group:'网络与安全', caps:['network.manage'], tile:['#4a8090','#2c5663'], w:1000, h:680, desktop:true, keywords:'DDNS 域名 证书 TLS' },
-  { id:'account', name:'个人账户', icon:'i-user', group:'系统管理', caps:[], tile:['#3d8d84','#1c5f59'], w:980, h:700, desktop:true, keywords:'个人账户 资料 偏好 通行密钥 会话 令牌 配额 活动' },
-  { id:'users', name:'用户与组', icon:'i-users', group:'系统管理', caps:['system.manage'], tile:['#4c7c9c','#2b536e'], w:980, h:680, desktop:true, keywords:'用户 账户 群组 权限 MFA' },
-  { id:'directory', name:'目录服务', icon:'i-server', group:'系统管理', caps:['system.manage'], tile:['#587b99','#36536c'], w:960, h:660, desktop:true, keywords:'目录 LDAP AD' },
-  { id:'security', name:'安全中心', icon:'i-shield', group:'网络与安全', caps:['security.manage'], tile:['#397c7b','#1a5453'], w:1060, h:720, desktop:true, keywords:'安全 基线 病毒 事件 防火墙' },
-  { id:'alerts', name:'告警中心', icon:'i-bell', group:'系统管理', caps:['monitor.read'], tile:['#a46e35','#6e461c'], w:1040, h:700, desktop:true, keywords:'告警 规则 通知' },
-  { id:'hardware', name:'硬件与电源', icon:'i-cpu', group:'系统管理', caps:['monitor.read'], tile:['#617b92','#3b536a'], w:980, h:680, desktop:true, keywords:'硬件 传感器 风扇 UPS 电源' },
-  { id:'audit', name:'审计日志', icon:'i-audit', group:'系统管理', caps:['monitor.read'], tile:['#5c7f92','#365567'], w:1040, h:700, desktop:true, keywords:'审计 日志 操作记录' },
-  { id:'tasks', name:'定时任务', icon:'i-clock', group:'系统管理', caps:['system.manage'], tile:['#4f8791','#2a5962'], w:980, h:680, desktop:true, keywords:'计划任务 定时 cron' },
-  { id:'logs', name:'系统运维', icon:'i-terminal', group:'系统管理', caps:['monitor.read'], tile:['#4e7588','#2c4e60'], w:1020, h:700, desktop:true, keywords:'日志 诊断 维护 模式' },
-  { id:'ops', name:'更新与运行模式', icon:'i-settings', group:'系统管理', caps:['monitor.read'], tile:['#4c7784','#2b515e'], w:1000, h:700, desktop:true, keywords:'更新 重启 重置 离线模式 系统设置' },
-  { id:'taskcenter', name:'任务中心', icon:'i-clock', group:'系统管理', caps:['monitor.read'], tile:['#4d7b88','#2d515d'], w:820, h:620, desktop:false, native:true, keywords:'任务 活动 后台 日志' },
-  { id:'sync', name:'同步与远程', icon:'i-cloud', group:'数据保护', caps:['files.use'], tile:['#2f8b86','#175956'], w:1080, h:720, desktop:true, pinned:false, keywords:'同步 客户端 云同步 手机 相册 整机备份 3-2-1 SSO 单点登录' },
-  { id:'ai', name:'AI 与 OCR', icon:'i-sparkles', group:'应用与虚拟化', caps:['files.use'], tile:['#5b7fc4','#314a80'], w:1080, h:720, desktop:true, pinned:false, keywords:'AI OCR 文字识别 向量 检索 助手' },
-  { id:'k8s', name:'Kubernetes', icon:'i-layers', group:'应用与虚拟化', caps:['apps.manage'], tile:['#3b7fd0','#1e4d8a'], w:1080, h:720, desktop:true, pinned:false, keywords:'kubernetes k8s k3s 集群 deployment pod' },
-  { id:'bandwidth', name:'带宽管理', icon:'i-activity', group:'网络与安全', caps:['network.manage'], tile:['#2e8a98','#175461'], w:1000, h:680, desktop:true, pinned:false, keywords:'带宽 限速 tc 上行 下行' },
-  { id:'remote', name:'远程访问', icon:'i-key', group:'网络与安全', caps:['network.manage'], tile:['#4c8794','#2a5764'], w:1000, h:700, desktop:true, pinned:false, keywords:'远程 内网穿透 P2P 中继 SSH 隧道 UPnP DDNS' }
+  { id:'settings', name:'系统设置', icon:'i-settings', group:'系统管理', caps:[], tile:['var(--tile-settings-a)','var(--tile-settings-b)'], w:960, h:660, desktop:false, native:true, keywords:'系统设置 控制面板 外观 壁纸 主题 Dock 玻璃 桌面 快捷方式' },
+  { id:'dashboard', name:'仪表盘', icon:'i-home', group:'系统管理', caps:[], tile:['var(--tile-dashboard-a)','var(--tile-dashboard-b)'], w:1080, h:720, desktop:true, pinned:true, keywords:'首页 概览 资源 状态' },
+  { id:'files', name:'文件管理', icon:'i-folder', group:'文件与协作', caps:['files.use'], tile:['var(--tile-files-a)','var(--tile-files-b)'], w:1080, h:720, desktop:true, pinned:true, keywords:'文件 文件夹 上传 下载 回收站 分享' },
+  { id:'videos', name:'影视', icon:'i-film', group:'影音', caps:['media.use'], tile:['var(--tile-videos-a)','var(--tile-videos-b)'], w:1100, h:740, desktop:true, pinned:true, keywords:'影视 电影 视频 影片 片库 放映厅 继续观看 播放 转码 DLNA 媒体库' },
+  { id:'photos', name:'相册', icon:'i-image', group:'影音', caps:['media.use'], tile:['var(--tile-photos-a)','var(--tile-photos-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'相册 照片 人物 收藏 相册共享 去重 时光轴' },
+  { id:'music', name:'音乐', icon:'i-music', group:'影音', caps:['media.use'], tile:['var(--tile-music-a)','var(--tile-music-b)'], w:1060, h:700, desktop:true, pinned:false, keywords:'音乐 歌单 音频 播放 继续听 听歌' },
+  { id:'storage', name:'存储管理', icon:'i-hard-drive', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['var(--tile-storage-a)','var(--tile-storage-b)'], w:1060, h:720, desktop:true, pinned:true, keywords:'存储池 数据集 磁盘 ZFS 快照' },
+  { id:'apps', name:'Docker 应用', icon:'i-container', group:'应用与虚拟化', caps:['apps.manage','apps.operate'], tile:['var(--tile-apps-a)','var(--tile-apps-b)'], w:1080, h:720, desktop:true, pinned:true, keywords:'应用 容器 Docker' },
+  { id:'network', name:'网络与防火墙', icon:'i-globe', group:'网络与安全', caps:['network.manage'], tile:['var(--tile-network-a)','var(--tile-network-b)'], w:1040, h:700, desktop:true, pinned:true, keywords:'网络 接口 IP 防火墙 代理 VPN' },
+  { id:'help', name:'帮助与诊断', icon:'i-help-circle', group:'帮助', caps:[], tile:['var(--tile-help-a)','var(--tile-help-b)'], w:820, h:660, desktop:true, pinned:true, native:true, keywords:'帮助 快捷键 问题 诊断' },
+  { id:'shares', name:'共享服务', icon:'i-share', group:'文件与协作', caps:['shares.manage'], tile:['var(--tile-shares-a)','var(--tile-shares-b)'], w:1000, h:700, desktop:true, keywords:'共享 文件夹 SMB NFS WebDAV' },
+  { id:'mounts', name:'外接与远程挂载', icon:'i-server', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['var(--tile-mounts-a)','var(--tile-mounts-b)'], w:980, h:680, desktop:true, keywords:'外接 USB 远程挂载' },
+  { id:'iscsi', name:'iSCSI 存储', icon:'i-database', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['var(--tile-iscsi-a)','var(--tile-iscsi-b)'], w:1000, h:680, desktop:true, keywords:'iSCSI LUN target' },
+  { id:'versions', name:'同步与版本', icon:'i-history', group:'文件与协作', caps:['files.use'], tile:['var(--tile-versions-a)','var(--tile-versions-b)'], w:1000, h:680, desktop:true, keywords:'同步 版本 历史' },
+  { id:'seek', name:'素材库 Seek', icon:'i-image', group:'文件与协作', caps:['media.use'], tile:['var(--tile-seek-a)','var(--tile-seek-b)'], w:1040, h:700, desktop:true, keywords:'素材 索引 搜索 图片' },
+  { id:'backup', name:'备份与恢复', icon:'i-archive', group:'数据保护', caps:['backup.manage'], tile:['var(--tile-backup-a)','var(--tile-backup-b)'], w:1040, h:700, desktop:true, keywords:'备份 恢复 restic' },
+  { id:'replication', name:'存储复制', icon:'i-git-branch', group:'数据保护', caps:['backup.manage'], tile:['var(--tile-replication-a)','var(--tile-replication-b)'], w:1040, h:700, desktop:true, keywords:'复制 异地 ZFS send' },
+  { id:'compose', name:'应用中心', icon:'i-store', group:'应用与虚拟化', caps:['apps.manage','apps.operate'], tile:['var(--tile-compose-a)','var(--tile-compose-b)'], w:1040, h:700, desktop:true, keywords:'应用中心 应用 仓 仓库 模板 compose' },
+  { id:'vms', name:'虚拟机', icon:'i-monitor', group:'应用与虚拟化', caps:['vms.manage','vms.operate'], tile:['var(--tile-vms-a)','var(--tile-vms-b)'], w:1040, h:700, desktop:true, keywords:'虚拟机 KVM VM VNC' },
+  { id:'downloads', name:'下载器', icon:'i-download', group:'应用与虚拟化', caps:['apps.operate'], tile:['var(--tile-downloads-a)','var(--tile-downloads-b)'], w:980, h:680, desktop:true, keywords:'下载 任务 磁力' },
+  { id:'ddns', name:'DDNS 与证书', icon:'i-key', group:'网络与安全', caps:['network.manage'], tile:['var(--tile-ddns-a)','var(--tile-ddns-b)'], w:1000, h:680, desktop:true, keywords:'DDNS 域名 证书 TLS' },
+  { id:'account', name:'个人账户', icon:'i-user', group:'系统管理', caps:[], tile:['var(--tile-account-a)','var(--tile-account-b)'], w:980, h:700, desktop:true, keywords:'个人账户 资料 偏好 通行密钥 会话 令牌 配额 活动' },
+  { id:'users', name:'用户与组', icon:'i-users', group:'系统管理', caps:['system.manage'], tile:['var(--tile-users-a)','var(--tile-users-b)'], w:980, h:680, desktop:true, keywords:'用户 账户 群组 权限 MFA' },
+  { id:'directory', name:'目录服务', icon:'i-server', group:'系统管理', caps:['system.manage'], tile:['var(--tile-directory-a)','var(--tile-directory-b)'], w:960, h:660, desktop:true, keywords:'目录 LDAP AD' },
+  { id:'security', name:'安全中心', icon:'i-shield', group:'网络与安全', caps:['security.manage'], tile:['var(--tile-security-a)','var(--tile-security-b)'], w:1060, h:720, desktop:true, keywords:'安全 基线 病毒 事件 防火墙' },
+  { id:'alerts', name:'告警中心', icon:'i-bell', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-alerts-a)','var(--tile-alerts-b)'], w:1040, h:700, desktop:true, keywords:'告警 规则 通知' },
+  { id:'hardware', name:'硬件与电源', icon:'i-cpu', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-hardware-a)','var(--tile-hardware-b)'], w:980, h:680, desktop:true, keywords:'硬件 传感器 风扇 UPS 电源' },
+  { id:'audit', name:'审计日志', icon:'i-audit', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-audit-a)','var(--tile-audit-b)'], w:1040, h:700, desktop:true, keywords:'审计 日志 操作记录' },
+  { id:'tasks', name:'定时任务', icon:'i-clock', group:'系统管理', caps:['system.manage'], tile:['var(--tile-tasks-a)','var(--tile-tasks-b)'], w:980, h:680, desktop:true, keywords:'计划任务 定时 cron' },
+  { id:'logs', name:'系统运维', icon:'i-terminal', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-logs-a)','var(--tile-logs-b)'], w:1020, h:700, desktop:true, keywords:'日志 诊断 维护 模式' },
+  { id:'ops', name:'更新与运行模式', icon:'i-settings', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-ops-a)','var(--tile-ops-b)'], w:1000, h:700, desktop:true, keywords:'更新 重启 重置 离线模式 系统设置' },
+  { id:'taskcenter', name:'任务中心', icon:'i-clock', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-taskcenter-a)','var(--tile-taskcenter-b)'], w:820, h:620, desktop:false, native:true, keywords:'任务 活动 后台 日志' },
+  { id:'sync', name:'同步与远程', icon:'i-cloud', group:'数据保护', caps:['files.use'], tile:['var(--tile-sync-a)','var(--tile-sync-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'同步 客户端 云同步 手机 相册 整机备份 3-2-1 SSO 单点登录' },
+  { id:'ai', name:'AI 与 OCR', icon:'i-sparkles', group:'应用与虚拟化', caps:['files.use'], tile:['var(--tile-ai-a)','var(--tile-ai-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'AI OCR 文字识别 向量 检索 助手' },
+  { id:'k8s', name:'Kubernetes', icon:'i-layers', group:'应用与虚拟化', caps:['apps.manage'], tile:['var(--tile-k8s-a)','var(--tile-k8s-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'kubernetes k8s k3s 集群 deployment pod' },
+  { id:'bandwidth', name:'带宽管理', icon:'i-activity', group:'网络与安全', caps:['network.manage'], tile:['var(--tile-bandwidth-a)','var(--tile-bandwidth-b)'], w:1000, h:680, desktop:true, pinned:false, keywords:'带宽 限速 tc 上行 下行' },
+  { id:'remote', name:'远程访问', icon:'i-key', group:'网络与安全', caps:['network.manage'], tile:['var(--tile-remote-a)','var(--tile-remote-b)'], w:1000, h:700, desktop:true, pinned:false, keywords:'远程 内网穿透 P2P 中继 SSH 隧道 UPnP DDNS' }
 ];
 const OS_WALLPAPERS = [
   {id:'linas-celadon', name:'青瓷晨雾', url:'/wallpapers/linas-celadon.jpg'},
@@ -52,12 +52,9 @@ const OS_WALLPAPERS = [
   {id:'linas-grid-flow', name:'网格光带', url:'/wallpapers/linas-grid-flow.jpg'},
   {id:'linas-night-peaks', name:'夜峰', url:'/wallpapers/linas-night-peaks.jpg'}
 ];
+// 颜色值与深浅变体统一由 web/tokens.css 的 data-accent 令牌管理。
 const OS_ACCENTS = {
-  teal: { name:'青瓷', a:'#0f6b66', hover:'#0a5955', soft:'#e2f2f0', bright:'#63c9bd', darkText:'#66c9bd', darkSoft:'#173c3b', darkSolid:'#0f6b66', darkHover:'#0c5b57' },
-  ocean:{ name:'海蓝', a:'#1b6aa5', hover:'#145485', soft:'#e1edf7', bright:'#79b9e6', darkText:'#7dbde9', darkSoft:'#1a3449', darkSolid:'#1b6aa5', darkHover:'#16578a' },
-  indigo:{name:'暮紫', a:'#5656d0', hover:'#4444ae', soft:'#ededfc', bright:'#9d9df2', darkText:'#a4a4f3', darkSoft:'#292a4b', darkSolid:'#5b5bd6', darkHover:'#4848b7' },
-  graphite:{name:'石墨', a:'#3f4b5a', hover:'#2f3946', soft:'#e8edf2', bright:'#9fb0c1', darkText:'#b4c2d0', darkSoft:'#2b3541', darkSolid:'#43505f', darkHover:'#333e4a' },
-  amber:{ name:'琥珀', a:'#9a5a16', hover:'#7c480f', soft:'#f6ebdc', bright:'#e0a867', darkText:'#e2ac6e', darkSoft:'#40311e', darkSolid:'#9a5a16', darkHover:'#7d4912' }
+  teal:{ name:'青瓷' }, ocean:{ name:'海蓝' }, indigo:{ name:'暮紫' }, graphite:{ name:'石墨' }, amber:{ name:'琥珀' }
 };
 const OS_TILE_KINDS = {
   settings:'settings', files:'files', compose:'appcenter', dashboard:'monitor', backup:'backup', videos:'media',
@@ -68,12 +65,12 @@ const OS_TILE_KINDS = {
   audit:'audit', tasks:'tasks', ops:'ops', taskcenter:'taskcenter'
 };
 const OS_SPECIAL_SHORTCUTS = [
-  { key:'trash', appId:'files', name:'回收站', icon:'i-trash', kind:'trash', tile:['#5b8795','#2c5565'], caps:['files.use'], message:{type:'linas-files-view', view:'trash'}, keywords:'回收站 trash 删除 恢复' },
-  { key:'settings', appId:'settings', name:'系统设置', icon:'i-settings', kind:'settings', tile:['#7d8fa1','#43546a'], caps:[], keywords:'系统设置 控制面板 外观 桌面 Dock 壁纸 主题' },
-  { key:'appcenter', appId:'compose', name:'应用中心', icon:'i-store', kind:'appcenter', tile:['#6b6fe0','#3d3e9e'], caps:['apps.manage','apps.operate'], keywords:'应用中心 应用 仓库 模板' },
-  { key:'monitor', appId:'dashboard', name:'资源监控', icon:'i-activity', kind:'monitor', tile:['#17445d','#0b2638'], caps:[], keywords:'资源 监控 CPU 内存 存储 仪表盘' },
-  { key:'logs', appId:'logs', name:'日志', icon:'i-terminal', kind:'logs', tile:['#4b6f82','#29485a'], caps:['monitor.read'], keywords:'日志 系统运维 诊断' },
-  { key:'downloads', appId:'downloads', name:'下载', icon:'i-download', kind:'downloads', tile:['#3d8a7a','#1d5b50'], caps:['apps.operate'], keywords:'下载 任务 aria2' }
+  { key:'trash', appId:'files', name:'回收站', icon:'i-trash', kind:'trash', tile:['var(--tile-trash-a)','var(--tile-trash-b)'], caps:['files.use'], message:{type:'linas-files-view', view:'trash'}, keywords:'回收站 trash 删除 恢复' },
+  { key:'settings', appId:'settings', name:'系统设置', icon:'i-settings', kind:'settings', tile:['var(--tile-settings-a)','var(--tile-settings-b)'], caps:[], keywords:'系统设置 控制面板 外观 桌面 Dock 壁纸 主题' },
+  { key:'appcenter', appId:'compose', name:'应用中心', icon:'i-store', kind:'appcenter', tile:['var(--tile-appcenter-a)','var(--tile-appcenter-b)'], caps:['apps.manage','apps.operate'], keywords:'应用中心 应用 仓库 模板' },
+  { key:'monitor', appId:'dashboard', name:'资源监控', icon:'i-activity', kind:'monitor', tile:['var(--tile-monitor-a)','var(--tile-monitor-b)'], caps:[], keywords:'资源 监控 CPU 内存 存储 仪表盘' },
+  { key:'logs', appId:'logs', name:'日志', icon:'i-terminal', kind:'logs', tile:['var(--tile-logs-a)','var(--tile-logs-b)'], caps:['monitor.read'], keywords:'日志 系统运维 诊断' },
+  { key:'downloads', appId:'downloads', name:'下载', icon:'i-download', kind:'downloads', tile:['var(--tile-downloads-a)','var(--tile-downloads-b)'], caps:['apps.operate'], keywords:'下载 任务 aria2' }
 ];
 const OS_DEFAULT_SHORTCUTS = ['files','trash','settings','appcenter','backup','monitor','logs','apps','videos','photos','downloads'];
 const OS_SETTINGS_PANES = [
@@ -150,7 +147,7 @@ function osInitials() { const n = ME?.user?.display_name || ME?.user?.username |
 function osTile(app, opts={}) {
   const kind = opts.kind || app.kind || OS_TILE_KINDS[app.id] || 'default';
   const icon = opts.icon || app.icon || 'i-grid';
-  const tile = opts.tile || app.tile || ['#2e8b84','#115b57'];
+  const tile = opts.tile || app.tile || ['var(--tile-default-a)','var(--tile-default-b)'];
   const mark = opts.shortcut ? `<i class="os-shortcut-mark">${osIcon('i-arrow-up-right')}</i>` : '';
   return `<span class="os-app-tile tile-${esc(kind)}" style="--tile-a:${tile[0]};--tile-b:${tile[1]}" data-kind="${esc(kind)}">${osIcon(icon)}${mark}</span>`;
 }
@@ -206,20 +203,16 @@ function osSaveSession() {
   try { sessionStorage.setItem('linas.os.open.' + (ME?.user?.id || 'local'), JSON.stringify({open:OSK.windows.map(w => w.id), active:OSK.active})); } catch (_) { /* ignore */ }
 }
 function osResolvedTheme() { return OSK.settings.theme === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : OSK.settings.theme; }
-function osAccentState() {
-  const a = OS_ACCENTS[OSK.settings.accent] || OS_ACCENTS.teal; const dark = osResolvedTheme() === 'dark';
-  return dark
-    ? {accent:a.darkText, solid:a.darkSolid, hover:a.darkHover, soft:a.darkSoft, bright:a.bright, raw:a.a}
-    : {accent:a.a, solid:a.a, hover:a.hover, soft:a.soft, bright:a.bright, raw:a.a};
-}
 function osAccentTokens() {
-  const c = osAccentState();
-  return {'--os-accent':c.accent, '--os-accent-solid':c.solid, '--os-accent-hover':c.hover, '--os-accent-soft':c.soft, '--os-accent-bright':c.bright};
+  const cs = getComputedStyle(document.documentElement);
+  const keys = ['--os-accent','--os-accent-solid','--os-accent-hover','--os-accent-soft','--os-accent-bright'];
+  return Object.fromEntries(keys.map(k => [k, cs.getPropertyValue(k).trim()]));
 }
 function osApplyAccent() {
-  const tokens = osAccentTokens();
-  Object.entries(tokens).forEach(([k,v]) => document.documentElement.style.setProperty(k, v));
-  document.documentElement.dataset.accent = OSK.settings.accent || 'teal';
+  const d = document.documentElement;
+  // 清理旧版内联强调色，切回 tokens.css 的 data-accent 单一来源。
+  ['--os-accent','--os-accent-solid','--os-accent-hover','--os-accent-soft','--os-accent-bright'].forEach(k => d.style.removeProperty(k));
+  d.dataset.accent = OSK.settings.accent || 'teal';
 }
 function osApplyTheme() {
   const t = osResolvedTheme();
@@ -229,7 +222,7 @@ function osApplyTheme() {
   OSK.windows.forEach(w => { const ifr = w.el?.querySelector('iframe'); if (ifr?.contentWindow) ifr.contentWindow.postMessage({type:'linas-theme', theme:t, tokens}, '*'); });
 }
 function osApplySettings() {
-  osApplyTheme(); osApplyAccent();
+  osApplyAccent(); osApplyTheme();
   const d = document.documentElement;
   d.dataset.glass = OSK.settings.glass;
   d.dataset.iconSize = OSK.settings.iconSize;
@@ -429,8 +422,8 @@ function osRenderDock() {
     return `<button class="os-dock-app os-dock-pin${running ? ' running' : ''}${active ? ' active' : ''}" data-app="${id}" onclick="osDockClick(${js(id)})" oncontextmenu="osDockMenu(event,${js(id)})" aria-label="${esc(app.name)}"><span class="os-dock-tip">${esc(app.name)}</span>${osTile(app)}</button>`;
   }).join('');
   host.innerHTML = pinnedHtml + `<span class="os-dock-sep" aria-hidden="true"></span>
-    <button class="os-dock-app os-dock-util" onclick="osOpenLauncher()" aria-label="启动器" title="启动器"><span class="os-dock-tip">启动器</span>${osTile({icon:'i-grid',tile:['#478d8a','#1b5553']},{kind:'launcher'})}</button>
-    <button class="os-dock-app os-dock-util" onclick="osShowDesktop()" aria-label="显示桌面" title="显示桌面"><span class="os-dock-tip">显示桌面</span>${osTile({icon:'i-layout',tile:['#7d8fa1','#415366']},{kind:'showdesk'})}</button>`;
+    <button class="os-dock-app os-dock-util" onclick="osOpenLauncher()" aria-label="启动器" title="启动器"><span class="os-dock-tip">启动器</span>${osTile({icon:'i-grid'},{kind:'default'})}</button>
+    <button class="os-dock-app os-dock-util" onclick="osShowDesktop()" aria-label="显示桌面" title="显示桌面"><span class="os-dock-tip">显示桌面</span>${osTile({icon:'i-layout'},{kind:'settings'})}</button>`;
   osBindDockMagnify(host);
 }
 function osBindDockMagnify(host) {
@@ -1019,7 +1012,7 @@ window.osRenderControl = () => {
         <button data-theme-choice="system" class="${OSK.settings.theme === 'system' ? 'active' : ''}" onclick="osSetTheme('system')">跟随系统</button>
       </div>
       <div class="os-panel-label" style="margin-top:12px">强调色</div>
-      <div class="os-accent-row">${Object.entries(OS_ACCENTS).map(([key,a]) => `<button class="os-accent-swatch${OSK.settings.accent === key ? ' active' : ''}" data-accent-choice="${key}" style="--swatch:${a.a};--swatch-soft:${a.soft}" title="${a.name}" aria-label="强调色：${a.name}" onclick="osSetAccent('${key}')"><i></i><span>${a.name}</span></button>`).join('')}</div>
+      <div class="os-accent-row">${Object.entries(OS_ACCENTS).map(([key,a]) => `<button class="os-accent-swatch${OSK.settings.accent === key ? ' active' : ''}" data-accent-choice="${key}" style="--swatch:var(--accent-${key}-a);--swatch-soft:var(--accent-${key}-soft)" title="${a.name}" aria-label="强调色：${a.name}" onclick="osSetAccent('${key}')"><i></i><span>${a.name}</span></button>`).join('')}</div>
       <div class="os-panel-label" style="margin-top:12px">桌面壁纸 · ${esc(wall.name)}</div>
       <div class="os-wallpaper-grid">${OS_WALLPAPERS.map(w => `<button class="os-wallpaper-swatch${OSK.settings.wallpaper === w.id ? ' active' : ''}" data-wallpaper="${w.id}" style="background-image:url('${w.url}')" title="${esc(w.name)}" aria-label="壁纸：${esc(w.name)}" onclick="osSetWallpaper('${w.id}')">${OSK.settings.wallpaper === w.id ? `<i>${osIcon('i-check')}</i>` : ''}<span>${esc(w.name)}</span></button>`).join('')}</div>
     </div>
@@ -1232,7 +1225,7 @@ function osSettingsAppearancePane() {
       </section>
       <div class="os-set-grid">
         <section class="os-set-card"><div class="os-set-card-head"><div><h3>强调色</h3><p>界面强调与选中状态。</p></div></div>
-          <div class="os-accent-row os-accent-row--settings">${Object.entries(OS_ACCENTS).map(([key,a]) => `<button class="os-accent-swatch${OSK.settings.accent === key ? ' active' : ''}" data-accent-choice="${key}" style="--swatch:${a.a};--swatch-soft:${a.soft}" title="${a.name}" aria-label="强调色：${a.name}" onclick="osSetAccent('${key}')"><i></i><span>${a.name}</span></button>`).join('')}</div>
+          <div class="os-accent-row os-accent-row--settings">${Object.entries(OS_ACCENTS).map(([key,a]) => `<button class="os-accent-swatch${OSK.settings.accent === key ? ' active' : ''}" data-accent-choice="${key}" style="--swatch:var(--accent-${key}-a);--swatch-soft:var(--accent-${key}-soft)" title="${a.name}" aria-label="强调色：${a.name}" onclick="osSetAccent('${key}')"><i></i><span>${a.name}</span></button>`).join('')}</div>
         </section>
         <section class="os-set-card"><div class="os-set-card-head"><div><h3>表面材质</h3><p>液态玻璃的透光、折射与高光层次。</p></div></div>
           <div class="os-glass-row">${glass.map(g => `<button class="os-glass-card${OSK.settings.glass === g.id ? ' active' : ''}" data-glass-choice="${g.id}" onclick="osSetGlass('${g.id}')"><span class="os-glass-chip chip-${g.id}"></span><b>${g.name}</b><small>${g.desc}</small></button>`).join('')}</div>

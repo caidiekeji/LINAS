@@ -112,6 +112,30 @@ pub async fn export_config(State(state): State<AppState>, Extension(req): Extens
     audit_action(&state, &headers, &ctx, "backup.config.export", "config_backup", Some(&id), json!({"include_sensitive":body.include_sensitive,"encrypted":encrypted,"sha256":sha})).await;
     Ok((StatusCode::CREATED, Json(json!({"id":id,"name":name,"size_bytes":bytes.len(),"sha256":sha,"encrypted":encrypted,"include_sensitive":body.include_sensitive,"status":"ready","created_at":now,"omitted_columns":omitted}))))
 }
+/// A-98：系统更新前自动创建不含敏感项的配置快照，保留最近 3 份。
+pub async fn create_update_snapshot(state: &AppState, created_by: &str) -> Result<Value, String> {
+    let (doc, omitted) = build_export(state, false).await?;
+    let plain = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+    if plain.len() > 100 * 1024 * 1024 { return Err("配置快照超过 100 MiB".into()); }
+    let id = new_id(); let d = dir(state); tokio::fs::create_dir_all(&d).await.map_err(|e| e.to_string())?;
+    let path = d.join(format!("{id}.linasconfig"));
+    tokio::fs::write(&path, &plain).await.map_err(|e| e.to_string())?;
+    let now = iso_now(); let sha = sha_hex(&plain);
+    let meta = json!({"encrypted":false,"include_sensitive":false,"auto":true,"reason":"system_update","system_version":version(),"omitted_columns":omitted,"table_count":doc["tables"].as_object().map(|m| m.len()).unwrap_or(0)});
+    sqlx::query("INSERT INTO config_backups (id, name, kind, path, sha256, size_bytes, status, meta_json, created_by, created_at) VALUES (?, ?, 'update', ?, ?, ?, 'ready', ?, ?, ?)")
+        .bind(&id).bind("系统更新前自动快照").bind(path.to_string_lossy().to_string()).bind(&sha).bind(plain.len() as i64).bind(meta.to_string()).bind(created_by).bind(&now)
+        .execute(&state.pool).await.map_err(|e| e.to_string())?;
+    // 保留最近 3 份自动更新快照；更早的标记删除并清理文件（失败日志不阻断更新）。
+    let old = sqlx::query("SELECT id, path FROM config_backups WHERE kind = 'update' AND status != 'deleted' ORDER BY created_at DESC LIMIT -1 OFFSET 3")
+        .fetch_all(&state.pool).await.unwrap_or_default();
+    for row in old {
+        let old_id = row_str(&row, "id"); let old_path = row_str(&row, "path");
+        let _ = tokio::fs::remove_file(&old_path).await;
+        let _ = sqlx::query("UPDATE config_backups SET status = 'deleted' WHERE id = ?").bind(&old_id).execute(&state.pool).await;
+    }
+    Ok(json!({"id": id, "name": "系统更新前自动快照", "sha256": sha, "size_bytes": plain.len(), "include_sensitive": false, "created_at": now}))
+}
+
 fn backup_view(r: &sqlx::sqlite::SqliteRow) -> Value {
     json!({"id":row_str(r,"id"),"name":row_str(r,"name"),"kind":row_str(r,"kind"),"sha256":row_str(r,"sha256"),"size_bytes":r.try_get::<i64,_>("size_bytes").unwrap_or(0),"status":row_str(r,"status"),"meta":serde_json::from_str::<Value>(&row_str(r,"meta_json")).unwrap_or(json!({})),"created_by":row_str(r,"created_by"),"created_at":row_str(r,"created_at"),"verified_at":row_opt_str(r,"verified_at")})
 }
