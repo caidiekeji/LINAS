@@ -426,7 +426,7 @@ async fn ntp_config_sync_manual_time_and_failure_paths() {
         .unwrap();
     assert_eq!(sync_audits, 1);
 
-    // NTP 启用时禁止手动调时（状态校验优先于口令）
+    // NTP 启用时禁止手动调时（状态校验优先于密码）
     let target = Utc::now() + Duration::days(1);
     let state_conflict = send(
         &t.app,
@@ -517,7 +517,7 @@ async fn ntp_config_sync_manual_time_and_failure_paths() {
     assert_eq!(unchanged.body["servers"], json!(["pool.ntp.org"]));
     fs::remove_file(stubs.dir.join("systemctl.exit")).unwrap();
 
-    // 手动调时：权限、字段、口令、二次确认
+    // 手动调时：权限、字段、密码、二次确认
     let bob_set = send(&t.app, Method::PUT, "/api/v1/system/time", Some(&bob), Some(json!({
         "utc_time": target.to_rfc3339_opts(SecondsFormat::Millis, true),
         "current_password": "Owner-Strong-Pass-2026",

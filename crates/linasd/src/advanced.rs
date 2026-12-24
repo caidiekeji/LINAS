@@ -15,7 +15,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 pub async fn dataset_root(state: &AppState, dataset_id: &str, trace: &str) -> ApiResult<PathBuf> {
     let mount: Option<String> = sqlx::query_scalar("SELECT mount_path FROM storage_datasets WHERE id = ?").bind(dataset_id)

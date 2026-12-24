@@ -13,7 +13,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 fn valid_host(host: &str) -> bool {
     !host.is_empty() && host.len() <= 253 && !host.starts_with('-') && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':') && !host.contains("..")
@@ -146,7 +146,7 @@ pub async fn create_site(State(state): State<AppState>, Extension(req): Extensio
         if !out.ok { return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-REPL-KEYGEN", "生成 SSH 密钥失败", out.stderr.chars().take(240).collect::<String>())); }
     } else { return Err(ApiError::field(trace, "generate_key", "请生成新密钥或导入私钥")); }
     let pub_out = priv_exec(&state, "ssh-keygen", &["-y".into(), "-f".into(), key_path.clone()], None, trace).await?;
-    if !pub_out.ok || !pub_out.stdout.trim().starts_with("ssh-") { return Err(ApiError::field(trace, "private_key", "无法读取私钥对应的公钥（可能受口令保护或格式无效）")); }
+    if !pub_out.ok || !pub_out.stdout.trim().starts_with("ssh-") { return Err(ApiError::field(trace, "private_key", "无法读取私钥对应的公钥（可能受密码保护或格式无效）")); }
     priv_write_file(&state, &kh_path, &format!("{pinned_line}\n"), 0o600, trace).await?;
     let now = iso_now();
     let res = sqlx::query("INSERT INTO replication_sites (id, name, kind, host, port, username, key_path, known_hosts_path, host_key_fingerprint, host_key_line, remote_root, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")

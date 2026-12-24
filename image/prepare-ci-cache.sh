@@ -15,7 +15,10 @@ if [[ -f "${ZFS_MODULES_DIR}/zfs.ko" && -f "${ZFS_MODULES_DIR}/spl.ko" ]] \
    && compgen -G "${DEB_CACHE_DIR}/btrfs-progs_*.deb" >/dev/null \
    && compgen -G "${DEB_CACHE_DIR}/duperemove_*.deb" >/dev/null \
    && compgen -G "${DEB_CACHE_DIR}/mdadm_*.deb" >/dev/null \
-   && compgen -G "${DEB_CACHE_DIR}/7zip_*.deb" >/dev/null; then
+   && compgen -G "${DEB_CACHE_DIR}/7zip_*.deb" >/dev/null \
+   && compgen -G "${DEB_CACHE_DIR}/docker.io_*.deb" >/dev/null \
+   && compgen -G "${DEB_CACHE_DIR}/tini_*.deb" >/dev/null \
+   && [[ -s image/.cache/tools/k3s ]]; then
   echo "CI image cache already prepared"
   exit 0
 fi
@@ -44,6 +47,9 @@ print("\n".join(json.load(open("image/profiles.json"))["minimal"]["packages"]))
 PY
 )
     apt-get install -y --no-install-recommends --download-only "${PKGS[@]}"
+    # ISO 离线运行时组件仓库所需的 Docker/containerd 包（--download-only 落入 apt 缓存后统一复制到 trixie-debs）
+    apt-get install -y --no-install-recommends --download-only \
+      docker.io docker-cli containerd runc tini
 
     apt-get install -y --no-install-recommends \
       build-essential autoconf automake libtool pkg-config file lsb-release \
@@ -91,3 +97,11 @@ PY
     mkdir -p image/.cache/trixie-debs
     cp -f /var/cache/apt/archives/*.deb image/.cache/trixie-debs/
   '
+
+# K3s 离线组件：复用 build.py 的固定版本、URL 与 SHA-256 校验下载到缓存目录
+python3 - <<'PYK3S'
+import sys
+sys.path.insert(0, "image")
+import build
+build.ensure_download(build.K3S_URL, build.TOOLS / "k3s", build.K3S_SHA256)
+PYK3S

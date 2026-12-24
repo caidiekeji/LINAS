@@ -37,7 +37,7 @@ fn bad_request(trace: &str, msg: impl Into<String>) -> ApiError { ApiError::bad_
 async fn dataset_info(state: &AppState, id: &str, trace: &str) -> ApiResult<(String, PathBuf, bool)> {
     let row = sqlx::query("SELECT name, mount_path, readonly, locked FROM storage_datasets WHERE id = ?").bind(id)
         .fetch_optional(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "load dataset for files failed"); internal(trace) })?
-        .ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "数据集不存在"))?;
+        .ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "数据集不存在"))?;
     let name = row_str(&row, "name");
     let root = PathBuf::from(row_str(&row, "mount_path"));
     let readonly = row.try_get::<i64, _>("readonly").unwrap_or(0) != 0;
@@ -79,7 +79,7 @@ fn safe_join(root: &StdPath, rel: &str) -> ApiResult<PathBuf> {
     }
     if current != root {
         let parent = current.parent().unwrap_or(root);
-        let canonical_parent = std::fs::canonicalize(parent).map_err(|_| ApiError::new("path", StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "父目录不存在"))?;
+        let canonical_parent = std::fs::canonicalize(parent).map_err(|_| ApiError::new("path", StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "父目录不存在"))?;
         if !canonical_parent.starts_with(root) { return Err(bad_request("path", "路径越界")); }
         if current.exists() {
             let canonical = std::fs::canonicalize(&current).map_err(|_| bad_request("path", "无效路径"))?;
@@ -144,7 +144,7 @@ pub async fn list_dir(State(state): State<AppState>, Extension(req): Extension<R
     let (_, root, readonly) = dataset_info(&state, ds, trace).await?;
     let path = safe_join(&root, rel)?;
     let rel_clean = clean_rel(rel)?;
-    let meta = tokio::fs::metadata(&path).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "目录不存在"))?;
+    let meta = tokio::fs::metadata(&path).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "目录不存在"))?;
     if !meta.is_dir() { return Err(bad_request(trace, "目标不是目录")); }
     let display_path = path.clone();
     let rel_for_task = rel_clean.clone();
@@ -183,7 +183,7 @@ pub async fn stat_path(State(state): State<AppState>, Extension(req): Extension<
     let rel = clean_rel(q.get("path").map(String::as_str).unwrap_or(""))?;
     let (_, root, _) = dataset_info(&state, ds, trace).await?;
     let path = safe_join(&root, &rel)?;
-    let meta = tokio::fs::metadata(&path).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "文件或目录不存在"))?;
+    let meta = tokio::fs::metadata(&path).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "文件或目录不存在"))?;
     let mut value = dir_entry_json(rel.rsplit('/').next().unwrap_or("").to_string(), rel.clone(), &meta);
     value["dataset_id"] = json!(ds);
     Ok(Json(value))
@@ -203,7 +203,7 @@ pub async fn mkdir(State(state): State<AppState>, Extension(req): Extension<Requ
     let target_rel = if body.path.trim_matches('/').is_empty() { body.name.clone() } else { format!("{}/{}", body.path.trim_matches('/'), body.name) };
     let target = safe_join(&root, &target_rel)?;
     if target.exists() { return Err(ApiError::conflict(trace, "同名文件或目录已存在")); }
-    if !parent.is_dir() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "父目录不存在")); }
+    if !parent.is_dir() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "父目录不存在")); }
     tokio::fs::create_dir(&target).await.map_err(|e| { tracing::error!(error = %e, "mkdir failed"); internal(trace) })?;
     audit_action(&state, &headers, &ctx, "files.mkdir", "file", Some(&target_rel), json!({"dataset_id": body.dataset_id})).await;
     Ok((StatusCode::CREATED, Json(json!({"path": target_rel, "kind": "directory"}))))
@@ -230,7 +230,7 @@ pub async fn upload_file(
     if target.exists() && !overwrite { return Err(ApiError::conflict(trace, "目标文件已存在，追加 overwrite=true 可覆盖")); }
     if target.is_dir() { return Err(ApiError::conflict(trace, "目标是目录")); }
     let parent = target.parent().ok_or_else(|| bad_request(trace, "目标路径非法"))?;
-    if !parent.is_dir() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "父目录不存在")); }
+    if !parent.is_dir() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "父目录不存在")); }
     let tmp = parent.join(format!(".linas-upload-{}", Uuid::new_v4()));
     let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| { tracing::error!(error = %e, "create upload temp failed"); internal(trace) })?;
     let mut stream = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
@@ -283,7 +283,7 @@ fn parse_range(raw: &str, len: u64) -> Option<(u64, u64)> {
 }
 
 async fn stream_file(path: PathBuf, headers: &HeaderMap, filename: &str, inline: bool, trace: &str) -> ApiResult<Response> {
-    let mut file = tokio::fs::File::open(&path).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "文件不存在"))?;
+    let mut file = tokio::fs::File::open(&path).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "文件不存在"))?;
     let meta = file.metadata().await.map_err(|_| internal(trace))?;
     if meta.is_dir() { return Err(bad_request(trace, "目标是目录，不能直接下载")); }
     let len = meta.len();
@@ -346,7 +346,7 @@ pub async fn delete_path(State(state): State<AppState>, Extension(req): Extensio
     require_write_rights(&ctx, trace, readonly)?;
     crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let target = safe_join(&root, &rel)?;
-    let meta = std::fs::symlink_metadata(&target).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "路径不存在"))?;
+    let meta = std::fs::symlink_metadata(&target).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "路径不存在"))?;
     let trash = root.join(TRASH_DIR);
     std::fs::create_dir_all(&trash).map_err(|_| internal(trace))?;
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o700)); }
@@ -375,7 +375,7 @@ pub async fn move_path(State(state): State<AppState>, Extension(req): Extension<
     require_write_rights(&ctx, trace, readonly)?;
     crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let source = safe_join(&root, &from_rel)?; let target = safe_join(&root, &to_rel)?;
-    if !source.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "源路径不存在")); }
+    if !source.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "源路径不存在")); }
     if target.exists() && !body.overwrite { return Err(ApiError::conflict(trace, "目标已存在")); }
     if target.parent().is_none_or(|p| !p.is_dir()) { return Err(bad_request(trace, "目标父目录不存在")); }
     if target.exists() {
@@ -415,7 +415,7 @@ pub async fn copy_path(State(state): State<AppState>, Extension(req): Extension<
     require_write_rights(&ctx, trace, readonly)?;
     crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let source = safe_join(&root, &from_rel)?; let target = safe_join(&root, &to_rel)?;
-    if !source.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "源路径不存在")); }
+    if !source.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "源路径不存在")); }
     if target.exists() && !body.overwrite { return Err(ApiError::conflict(trace, "目标已存在")); }
     if target.exists() {
         if target.is_dir() { tokio::fs::remove_dir_all(&target).await.map_err(|_| internal(trace))?; }
@@ -465,7 +465,7 @@ pub async fn restore_trash(State(state): State<AppState>, Extension(req): Extens
     crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let trash = root.join(TRASH_DIR);
     let meta_path = trash.join(format!("{}.json", body.trash_id));
-    let meta: Value = serde_json::from_str(&std::fs::read_to_string(&meta_path).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "回收站条目不存在"))?).map_err(|_| internal(trace))?;
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(&meta_path).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "回收站条目不存在"))?).map_err(|_| internal(trace))?;
     let original = meta["original_path"].as_str().unwrap_or("").to_string();
     if original.is_empty() { return Err(internal(trace)); }
     let target = safe_join(&root, &original)?;
@@ -625,7 +625,7 @@ pub async fn create_link(State(state): State<AppState>, Extension(req): Extensio
     let (_, root, _) = dataset_info(&state, &body.dataset_id, trace).await?;
     let rel = clean_rel(&body.subpath)?;
     let target = safe_join(&root, &rel)?;
-    if !target.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "分享路径不存在")); }
+    if !target.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享路径不存在")); }
     if let Some(exp) = &body.expires_at { if DateTime::parse_from_rfc3339(exp).is_err() { return Err(ApiError::field(trace, "expires_at", "过期时间必须是 RFC3339 时间")); } }
     if let Some(m) = body.max_downloads && m <= 0 { return Err(ApiError::field(trace, "max_downloads", "最大下载次数必须大于 0")); }
     let password_hash = match body.password.as_deref() {
@@ -665,7 +665,7 @@ pub async fn delete_link(State(state): State<AppState>, Extension(req): Extensio
     require_cap(&ctx, trace, "files.use")?;
     let res = sqlx::query("DELETE FROM share_links WHERE id = ? AND (created_by = ? OR ? = 'owner')").bind(&id).bind(&ctx.user.id).bind(ctx.effective_role.as_str())
         .execute(&state.pool).await.map_err(|_| internal(trace))?;
-    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "分享链接不存在")); }
+    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享链接不存在")); }
     audit_action(&state, &headers, &ctx, "files.link.delete", "share_link", Some(&id), json!({})).await;
     Ok(Json(json!({"deleted": true})))
 }
@@ -675,7 +675,7 @@ struct LinkRow { id: String, dataset_id: String, subpath: String, password_hash:
 async fn resolve_link(state: &AppState, token: &str, trace: &str) -> ApiResult<LinkRow> {
     let row = sqlx::query("SELECT id, dataset_id, subpath, password_hash, expires_at, max_downloads, download_count, allow_upload FROM share_links WHERE token = ?")
         .bind(token).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?
-        .ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "分享链接不存在"))?;
+        .ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享链接不存在"))?;
     let link = LinkRow { id: row_str(&row, "id"), dataset_id: row_str(&row, "dataset_id"), subpath: row_str(&row, "subpath"), password_hash: row_opt_str(&row, "password_hash"), expires_at: row_opt_str(&row, "expires_at"), max_downloads: row.try_get::<Option<i64>, _>("max_downloads").unwrap_or(None), download_count: row.try_get::<i64, _>("download_count").unwrap_or(0), allow_upload: row.try_get::<i64, _>("allow_upload").unwrap_or(0) != 0 };
     if let Some(exp) = &link.expires_at && DateTime::parse_from_rfc3339(exp).map(|d| d.with_timezone(&Utc) <= Utc::now()).unwrap_or(true) {
         return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-LINK-EXPIRED", "分享已过期", "分享链接已过期"));
@@ -705,7 +705,7 @@ pub async fn public_link_info(State(state): State<AppState>, Extension(req): Ext
     let link = resolve_link(&state, &token, trace).await?;
     let (_, root, _) = dataset_info(&state, &link.dataset_id, trace).await?;
     let target = safe_join(&root, &link.subpath)?;
-    let meta = tokio::fs::metadata(&target).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "分享内容不存在"))?;
+    let meta = tokio::fs::metadata(&target).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享内容不存在"))?;
     Ok(Json(json!({"requires_password": link.password_hash.is_some(), "kind": if meta.is_dir() { "directory" } else { "file" }, "name": target.file_name().and_then(|n| n.to_str()).unwrap_or(""), "size": if meta.is_dir() { 0 } else { meta.len() }, "allow_upload": link.allow_upload, "expires_at": link.expires_at})))
 }
 
@@ -715,7 +715,7 @@ pub async fn public_link_download(State(state): State<AppState>, Extension(req):
     check_link_password(&link, &headers, &q, trace)?;
     let (_, root, _) = dataset_info(&state, &link.dataset_id, trace).await?;
     let target = safe_join(&root, &link.subpath)?;
-    let meta = tokio::fs::metadata(&target).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "分享内容不存在"))?;
+    let meta = tokio::fs::metadata(&target).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享内容不存在"))?;
     let res = sqlx::query("UPDATE share_links SET download_count = download_count + 1, updated_at = ? WHERE id = ? AND (max_downloads IS NULL OR download_count < max_downloads)")
         .bind(iso_now()).bind(&link.id).execute(&state.pool).await.map_err(|_| internal(trace))?;
     if res.rows_affected() != 1 { return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-LINK-EXHAUSTED", "分享次数已用尽", "分享链接下载次数已达上限")); }
@@ -812,7 +812,7 @@ pub async fn extract_archive(State(state): State<AppState>, Extension(req): Exte
     let dest_rel = clean_rel(body.dest.as_deref().unwrap_or(""))?;
     let dest_full = safe_join(&root, &dest_rel)?;
     if !archive_full.is_file() {
-        if !archive_full.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "压缩包不存在")); }
+        if !archive_full.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "压缩包不存在")); }
         return Err(bad_request("path", "待解压路径不是文件"));
     }
     if !rel.to_ascii_lowercase().ends_with(".zip") {

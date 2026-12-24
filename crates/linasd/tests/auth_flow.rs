@@ -212,13 +212,39 @@ async fn bootstrap_enrollment_and_problem_json() {
     let first_login = login(&t, OWNER_PASS, false).await;
     assert_eq!(first_login.status, StatusCode::OK, "{}", first_login.body);
     assert_eq!(first_login.body["status"], "active");
-    // 默认安全策略要求管理员（Owner）首次登录后完成 MFA 注册。
-    assert_eq!(first_login.body["mfa_enrollment_required"], true);
-    let cookie = first_login.cookie.expect("cookie");
+    // 默认双因素认证可选：Owner 首次登录即可使用业务接口，不强制注册 MFA。
+    assert_eq!(first_login.body["mfa_enrollment_required"], false);
+    let default_cookie = first_login.cookie.clone().expect("cookie");
     assert_eq!(
         first_login.body["capabilities"].as_array().unwrap().len(),
         16
     );
+    let default_sessions = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/account/sessions",
+        Some(&default_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(default_sessions.status, StatusCode::OK, "{}", default_sessions.body);
+
+    // 管理员显式开启 admin_mfa_required 后，才强制未绑定用户注册 MFA。
+    let enable_admin_mfa = send_with_headers(
+        &t.app,
+        Method::PUT,
+        "/api/v1/settings/auth-policy",
+        Some(&default_cookie),
+        &[("if-match", "\"1\"")],
+        Some(policy_body()),
+    )
+    .await;
+    assert_eq!(enable_admin_mfa.status, StatusCode::OK, "{}", enable_admin_mfa.body);
+
+    let forced_login = login(&t, OWNER_PASS, false).await;
+    assert_eq!(forced_login.status, StatusCode::OK, "{}", forced_login.body);
+    assert_eq!(forced_login.body["mfa_enrollment_required"], true);
+    let cookie = forced_login.cookie.expect("cookie");
 
     let allowed = send(
         &t.app,
@@ -271,8 +297,8 @@ async fn bootstrap_enrollment_and_problem_json() {
     )
     .await;
     assert_eq!(sessions.status, StatusCode::OK);
-    assert_eq!(sessions.body["items"].as_array().unwrap().len(), 1);
-    assert_eq!(sessions.body["items"][0]["current"], true);
+    assert!(sessions.body["items"].as_array().unwrap().len() >= 1);
+    assert!(sessions.body["items"].as_array().unwrap().iter().any(|item| item["current"] == true));
 
     let logout = send(
         &t.app,
@@ -302,7 +328,7 @@ async fn lockout_idle_timeout_and_audit_chain() {
             resp.body
         );
         assert_eq!(resp.body["code"], "LINAS-AUTH-001");
-        assert_eq!(resp.body["detail"], "用户名或口令错误");
+        assert_eq!(resp.body["detail"], "用户名或密码错误");
     }
     let fifth = login(&t, "wrong-password-123", false).await;
     assert_eq!(fifth.status, StatusCode::LOCKED);
@@ -610,9 +636,8 @@ async fn auth_policy_is_optional_and_editable_without_mfa() {
     assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);
     let first = login(&t, OWNER_PASS, false).await;
     assert_eq!(first.status, StatusCode::OK, "{}", first.body);
-    assert_eq!(first.body["mfa_enrollment_required"], true);
+    assert_eq!(first.body["mfa_enrollment_required"], false);
     let cookie = first.cookie.expect("cookie");
-    let _ = enroll_totp(&t, &cookie).await;
 
     let get = send(
         &t.app,
@@ -623,7 +648,26 @@ async fn auth_policy_is_optional_and_editable_without_mfa() {
     )
     .await;
     assert_eq!(get.status, StatusCode::OK, "{}", get.body);
-    assert_eq!(get.body["policy"]["admin_mfa_required"], true);
+    assert_eq!(get.body["policy"]["admin_mfa_required"], false);
+
+    let enabled = send_with_headers(
+        &t.app,
+        Method::PUT,
+        "/api/v1/settings/auth-policy",
+        Some(&cookie),
+        &[("if-match", "\"1\"")],
+        Some(policy_body()),
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.body);
+    assert_eq!(enabled.body["version"], 2);
+    assert_eq!(enabled.body["policy"]["admin_mfa_required"], true);
+
+    // 策略开启后，未绑定 MFA 的当前会话立即被限制到绑定流程；完成自愿绑定后可正常关闭策略。
+    let blocked_after_enable = send(&t.app, Method::GET, "/api/v1/account/sessions", Some(&cookie), None).await;
+    assert_eq!(blocked_after_enable.status, StatusCode::FORBIDDEN);
+    assert_eq!(blocked_after_enable.body["code"], "LINAS-MFA-ENROLL-REQUIRED");
+    let _ = enroll_totp(&t, &cookie).await;
 
     let mut disable = policy_body();
     disable["admin_mfa_required"] = json!(false);
@@ -632,13 +676,85 @@ async fn auth_policy_is_optional_and_editable_without_mfa() {
         Method::PUT,
         "/api/v1/settings/auth-policy",
         Some(&cookie),
-        &[("if-match", "\"1\"")],
+        &[("if-match", "\"2\"")],
         Some(disable),
     )
     .await;
     assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
-    assert_eq!(updated.body["version"], 2);
+    assert_eq!(updated.body["version"], 3);
     assert_eq!(updated.body["policy"]["admin_mfa_required"], false);
+}
+
+#[tokio::test]
+async fn mfa_optional_migration_0041_clears_legacy_admin_force_flags() {
+    let t = boot().await;
+    assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);
+    let first = login(&t, OWNER_PASS, false).await;
+    assert_eq!(first.body["mfa_enrollment_required"], false);
+    let cookie = first.cookie.expect("cookie");
+
+    // 新建管理员账户不再默认写入 mfa_required=1。
+    let created_admin = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&cookie),
+        Some(json!({
+            "username": "bob_admin",
+            "display_name": "Bob Admin",
+            "role": "admin",
+            "password": "Bob-Admin-Pass-2026!"
+        })),
+    )
+    .await;
+    assert_eq!(created_admin.status, StatusCode::CREATED, "{}", created_admin.body);
+    let admin_mfa_flag: i64 = sqlx::query_scalar("SELECT mfa_required FROM users WHERE username = 'bob_admin'")
+        .fetch_one(&t.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(admin_mfa_flag, 0);
+    let admin_login = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({"username": "bob_admin", "password": "Bob-Admin-Pass-2026!", "client_type": "web"})),
+    )
+    .await;
+    assert_eq!(admin_login.status, StatusCode::OK, "{}", admin_login.body);
+    assert_eq!(admin_login.body["status"], "active");
+    assert_eq!(admin_login.body["mfa_enrollment_required"], false);
+
+    // 模拟 0026 遗留的 auth.policy 强制 true 与账户级 mfa_required=1。
+    sqlx::query("UPDATE system_settings SET value = json_set(value, '$.admin_mfa_required', json('true')) WHERE key = 'auth.policy'")
+        .execute(&t.state.pool).await.unwrap();
+    sqlx::query("UPDATE users SET mfa_required = 1 WHERE username = 'bob_admin'")
+        .execute(&t.state.pool).await.unwrap();
+
+    let migration_sql = include_str!("../migrations/0041_optional_mfa_default.sql");
+    let clean_sql = migration_sql.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+    for stmt in clean_sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        sqlx::query(stmt).execute(&t.state.pool).await.unwrap();
+    }
+
+    let policy_json: String = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'auth.policy'")
+        .fetch_one(&t.state.pool).await.unwrap();
+    let stored_policy: serde_json::Value = serde_json::from_str(&policy_json).unwrap();
+    assert_eq!(stored_policy["admin_mfa_required"], false);
+    let flag_after: i64 = sqlx::query_scalar("SELECT mfa_required FROM users WHERE username = 'bob_admin'")
+        .fetch_one(&t.state.pool).await.unwrap();
+    assert_eq!(flag_after, 0);
+
+    // 已绑定 TOTP 且被显式要求保持 MFA 的用户不被迁移清除；重复执行迁移幂等。
+    sqlx::query("UPDATE users SET mfa_required = 1, mfa_methods = '[\"totp\"]' WHERE username = 'bob_admin'")
+        .execute(&t.state.pool).await.unwrap();
+    let clean_sql = migration_sql.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+    for stmt in clean_sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        sqlx::query(stmt).execute(&t.state.pool).await.unwrap();
+    }
+    let bound_flag: i64 = sqlx::query_scalar("SELECT mfa_required FROM users WHERE username = 'bob_admin'")
+        .fetch_one(&t.state.pool).await.unwrap();
+    assert_eq!(bound_flag, 1);
 }
 
 #[tokio::test]
@@ -660,7 +776,7 @@ async fn auth_policy_fixed_fields_version_reverify_and_recent_mfa() {
     assert_eq!(get.status, StatusCode::OK, "{}", get.body);
     assert_eq!(get.body["version"], 1);
     assert_eq!(get.body["policy"]["login_failure_threshold"], 5);
-    assert_eq!(get.body["policy"]["admin_mfa_required"], true);
+    assert_eq!(get.body["policy"]["admin_mfa_required"], false);
     assert_eq!(get.body["policy"]["owner_local_unlock"], true);
     assert_eq!(get.headers.get(header::ETAG).unwrap(), "\"1\"");
 
@@ -687,7 +803,7 @@ async fn auth_policy_fixed_fields_version_reverify_and_recent_mfa() {
     .await;
     assert_eq!(after_denied.body["version"], 1);
     assert_eq!(after_denied.body["policy"]["owner_local_unlock"], true);
-    assert_eq!(after_denied.body["policy"]["admin_mfa_required"], true);
+    assert_eq!(after_denied.body["policy"]["admin_mfa_required"], false);
     let denied_audits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_events WHERE action = 'settings.auth_policy.update' AND outcome = 'denied'",
     )

@@ -104,17 +104,17 @@ const OS_HELP = [
   {cat:'数据', title:'共享文件夹与权限', kw:'共享 文件夹 ACL 权限 配额', body:'共享服务管理 SMB、NFS 与 WebDAV 入口，按用户或组授予数据集访问权限；普通用户仅能看到已授权数据。'},
   {cat:'数据', title:'回收站与版本', kw:'回收站 版本 恢复 删除', body:'删除的文件保留在数据集回收站中；版本历史记录覆盖前内容，恢复后校验字节与 SHA-256 一致性。'},
   {cat:'数据', title:'存储池与快照', kw:'存储池 ZFS 数据集 快照 扩容', body:'存储管理维护 ZFS 存储池、数据集与快照方案；销毁、替换和导出操作要求确认文本。'},
-  {cat:'数据', title:'备份与恢复', kw:'备份 restic 恢复 保留 演练', body:'备份与恢复管理目标、任务、保留策略与恢复预检；空间不足或路径异常会被服务端阻止，运行记录汇总在任务中心。'},
+  {cat:'数据', title:'备份与恢复', kw:'备份 restic 恢复 保留 演练', body:'备份与恢复管理目标、任务、保留策略与恢复前检查；空间不足或路径异常会被服务端阻止，运行记录汇总在任务中心。'},
   {cat:'应用', title:'Docker 与虚拟机', kw:'Docker Compose 虚拟机 KVM 应用仓库', body:'应用容器以无特权最小权限运行；虚拟机提供启动、停止、快照与控制台。原始容器策略关闭时不暴露绕过入口。'},
   {cat:'影音', title:'影视、相册与音乐', kw:'影视 电影 视频 相册 照片 音乐 播放 人脸 去重 片源 DLNA 端口 独立应用', body:'影视、相册、音乐是三个独立应用，各自有独立入口、独立页面与独立端口：影视 https://<主机>:8005/（主入口 /v），相册 https://<主机>:8006/（/p），音乐 https://<主机>:8007/（/music）。影视提供放映厅、继续观看、视频片库与片源/DLNA 管理；相册提供时光轴、相册共享、人物聚类、收藏与重复项；音乐提供歌单、队列与续播同步。三者共用 LINAS 媒体库索引与登录会话，但应用页面与端口彼此隔离；视觉索引只处理照片，可关闭和清除，原图保持不变。'},
   {cat:'网络', title:'网络与防火墙', kw:'网络 接口 防火墙 代理 WireGuard DDNS', body:'网络接口、代理、WireGuard 与防火墙变更进入 120 秒试运行，未确认的配置自动回滚。'},
-  {cat:'账户', title:'锁屏、切换账户与退出', kw:'锁屏 切换账户 退出 登录 口令', body:'用户菜单提供修改口令、锁定屏幕、切换账户与退出登录。桌面空闲后自动锁定；切换账户会关闭当前会话中的全部应用窗口。'}
+  {cat:'账户', title:'锁屏、切换账户与退出', kw:'锁屏 切换账户 退出 登录 密码', body:'用户菜单提供修改密码、锁定屏幕、切换账户与退出登录。桌面空闲后自动锁定；切换账户会关闭当前会话中的全部应用窗口。'}
 ];
 const OS_SHORTCUTS = [
   ['Ctrl + K', '启动器与全局搜索'], ['F1', '帮助与快捷键'], ['Esc', '关闭面板、菜单、启动器或切换器'],
   ['Alt + Tab', '窗口切换器'], ['Ctrl + Alt + L', '锁定桌面'], ['标题栏拖动', '移动窗口；左右边缘吸附半屏'],
-  ['标题栏双击', '放大或还原窗口'], ['窗口边缘', '调整窗口尺寸（最小 360 × 480）'], ['桌面上下文菜单', '快捷方式、壁纸、小组件与布局'],
-  ['快捷方式上下文菜单', '打开、固定 Dock、移除'], ['Dock 上下文菜单', '打开、关闭窗口、解除固定']
+  ['标题栏双击', '放大或还原窗口'], ['窗口边缘', '调整窗口尺寸（最小 360 × 480）'], ['桌面右键菜单', '快捷方式、壁纸、小组件与布局'],
+  ['快捷方式右键菜单', '打开、固定 Dock、移除'], ['Dock 右键菜单', '打开、关闭窗口、解除固定']
 ];
 
 const OSK = {
@@ -307,7 +307,7 @@ function renderDesktopShell() {
         <div class="os-avatar">${esc(osInitials())}</div>
         <h2>${esc(ME?.user?.display_name || ME?.user?.username || 'LINAS')}</h2>
         <p>${esc(osRoleText())} · 桌面已锁定</p>
-        <input id="os-lock-pass" type="password" autocomplete="current-password" placeholder="口令" aria-label="口令">
+        <input id="os-lock-pass" type="password" autocomplete="current-password" placeholder="密码" aria-label="密码">
         <div class="os-lock-actions"><button class="os-btn" onclick="osSwitchAccount()">切换账户</button><button class="os-btn primary" onclick="osUnlock()">解锁</button></div>
       </div>
     </div>
@@ -1078,7 +1078,7 @@ window.osRenderControl = () => {
     </div>
     <div class="os-panel-section"><div class="os-panel-label">会话与电源</div>
       <div class="os-control-tiles">
-        <button class="os-control-tile" onclick="osLock()"><span class="tile-icon">${osIcon('i-lock')}</span><span><b>锁定屏幕</b><span>重新验证口令</span></span></button>
+        <button class="os-control-tile" onclick="osLock()"><span class="tile-icon">${osIcon('i-lock')}</span><span><b>锁定屏幕</b><span>重新验证密码</span></span></button>
         <button class="os-control-tile" onclick="osSwitchAccount()"><span class="tile-icon">${osIcon('i-users')}</span><span><b>切换账户</b><span>回到登录页</span></span></button>
       </div>
       ${(osCan(['system.manage']) && osIsOwner()) ? `<div class="os-power-grid" style="margin-top:8px">
@@ -1199,7 +1199,7 @@ window.osRenderUserPanel = () => {
     <div class="os-session-row"><div class="os-avatar">${esc(osInitials())}</div><div><div class="os-account-name">${esc(ME?.user?.display_name || ME?.user?.username || '')}</div><div class="os-account-role">${esc(ME?.user?.username || '')} · ${esc(osRoleText())}</div></div></div>
     <div class="os-panel-section"><div class="os-power-grid">
       <button class="os-btn" onclick="osTogglePanel();osOpen('account')">${osIcon('i-user')}个人账户</button>
-      <button class="os-btn" onclick="osTogglePanel();osShowChangePassword()">${osIcon('i-key')}修改口令</button>
+      <button class="os-btn" onclick="osTogglePanel();osShowChangePassword()">${osIcon('i-key')}修改密码</button>
       <button class="os-btn" onclick="osTogglePanel();osOpen('help')">${osIcon('i-help-circle')}帮助</button>
       <button class="os-btn" onclick="osLock()">${osIcon('i-lock')}锁定屏幕</button>
       <button class="os-btn" onclick="osTogglePanel();osOpen('settings')">${osIcon('i-settings')}系统设置</button>
@@ -1578,7 +1578,7 @@ function osRenderHelp() {
   } else if (OSK.helpTab === 'shortcuts') {
     content = `<div class="os-kv" style="grid-template-columns:150px 1fr">${OS_SHORTCUTS.map(([k,v]) => `<div class="k"><span class="code">${esc(k)}</span></div><div>${esc(v)}</div>`).join('')}</div>`;
   } else {
-    content = `<div class="os-help-item"><h3>问题定位卡</h3><div class="os-kv"><div class="k">诊断编号</div><div><input id="os-diag-id" readonly value="${esc(osDiagId())}" style="max-width:360px"></div><div class="k">当前页面</div><div>${esc(OSK.active ? (osApp(OSK.active)?.name || OSK.active) : '桌面')}</div><div class="k">系统版本</div><div>${esc(window._LINAS_SETUP?.version || '0.1.0')}</div><div class="k">主机</div><div>${esc(window._LINAS_SETUP?.hostname || location.hostname)}</div><div class="k">最近 trace</div><div class="code">${esc(window.__LINAS_LAST_TRACE || '无错误 trace')}</div></div><p style="margin-top:12px">诊断编号只包含版本、时间、页面和错误码哈希，不包含口令或令牌。导出完整诊断包需要服务端脱敏处理，链接有效期 24 小时。</p><div class="form-actions" style="justify-content:flex-start"><button class="os-btn primary" onclick="osCopyDiag()">复制诊断编号</button><button class="os-btn" id="os-export-diag-btn" onclick="osExportDiag()">导出脱敏诊断包</button></div></div>
+    content = `<div class="os-help-item"><h3>问题定位卡</h3><div class="os-kv"><div class="k">诊断编号</div><div><input id="os-diag-id" readonly value="${esc(osDiagId())}" style="max-width:360px"></div><div class="k">当前页面</div><div>${esc(OSK.active ? (osApp(OSK.active)?.name || OSK.active) : '桌面')}</div><div class="k">系统版本</div><div>${esc(window._LINAS_SETUP?.version || '0.1.0')}</div><div class="k">主机</div><div>${esc(window._LINAS_SETUP?.hostname || location.hostname)}</div><div class="k">最近 trace</div><div class="code">${esc(window.__LINAS_LAST_TRACE || '无错误 trace')}</div></div><p style="margin-top:12px">诊断编号只包含版本、时间、页面和错误码哈希，不包含密码或令牌。导出完整诊断包需要服务端脱敏处理，链接有效期 24 小时。</p><div class="form-actions" style="justify-content:flex-start"><button class="os-btn primary" onclick="osCopyDiag()">复制诊断编号</button><button class="os-btn" id="os-export-diag-btn" onclick="osExportDiag()">导出脱敏诊断包</button></div></div>
     <div class="os-help-item"><h3>常见错误码</h3><p><span class="code">LINAS-AUTH-002</span> 验证码错误或已使用；<span class="code">LINAS-AUTH-003</span> 账户暂时锁定；<span class="code">LINAS-AUTHZ-001</span> 当前账户没有该操作权限；<span class="code">LINAS-STATE-001</span> 对象状态已变化，需重新读取；<span class="code">LINAS-OFFLINE</span> 离线模式阻止联网操作。</p></div>`;
   }
   return `<div class="os-native-head"><div><h2>参考与问题定位</h2><p>快捷键、功能索引与诊断信息。</p></div><button class="os-btn" onclick="osOpen('help')">桌面帮助</button></div>
@@ -1665,12 +1665,12 @@ async function osLock() {
 }
 window.osLock = osLock; window.desktopLock = osLock;
 window.osUnlock = async () => {
-  const inp = $('#os-lock-pass'); const pw = inp?.value || ''; if (!pw) { osToast('口令不能为空', 'err'); return; }
+  const inp = $('#os-lock-pass'); const pw = inp?.value || ''; if (!pw) { osToast('密码不能为空', 'err'); return; }
   const btn = $('#os-lock .os-btn.primary'); if (btn) { btn.disabled = true; btn.textContent = '正在验证…'; }
   try {
     await api('/auth/reverify', {method:'POST', body:{password:pw}});
     inp.value = ''; OSK.locked = false; $('#os-lock')?.classList.add('hidden'); OSK.lastInput = Date.now(); osToast('已解锁', 'ok');
-  } catch (e) { osToast(e.message || '账户或凭据不正确', 'err'); inp.select?.(); }
+  } catch (e) { osToast(e.message || '用户名或密码错误', 'err'); inp.select?.(); }
   finally { if (btn) { btn.disabled = false; btn.textContent = '解锁'; } }
 };
 window.desktopUnlock = osUnlock;
@@ -1697,12 +1697,12 @@ window.osConfirmPower = async (action, expected) => {
   try { await api('/system/power', {method:'POST', body:{action, confirm:text}}); osCloseModal(); osToast(`${action === 'reboot' ? '重启' : '关机'}指令已下发`, 'ok'); } catch (e) { osToast(e.message, 'err'); }
 };
 window.desktopPower = osPower;
-window.osShowChangePassword = () => osModal('修改口令', `<p>修改后当前会话保持有效，下次登录使用新口令。</p><label>当前口令</label><input id="os-pw-cur" type="password" autocomplete="current-password"><label>新口令</label><input id="os-pw-new" type="password" autocomplete="new-password" placeholder="至少 12 位，含大小写、数字与符号"><label>确认新口令</label><input id="os-pw-new2" type="password" autocomplete="new-password"><div class="form-actions"><button class="os-btn" onclick="osCloseModal()">取消</button><button class="os-btn primary" onclick="osSubmitPassword()">保存新口令</button></div>`);
+window.osShowChangePassword = () => osModal('修改密码', `<p>修改后当前会话保持有效，下次登录使用新密码。</p><label>当前密码</label><input id="os-pw-cur" type="password" autocomplete="current-password"><label>新密码</label><input id="os-pw-new" type="password" autocomplete="new-password" placeholder="至少 12 位，含大小写、数字与符号"><label>确认新密码</label><input id="os-pw-new2" type="password" autocomplete="new-password"><div class="form-actions"><button class="os-btn" onclick="osCloseModal()">取消</button><button class="os-btn primary" onclick="osSubmitPassword()">保存新密码</button></div>`);
 window.osSubmitPassword = async () => {
   const cur = $('#os-pw-cur')?.value || '', nw = $('#os-pw-new')?.value || '', nw2 = $('#os-pw-new2')?.value || '';
-  if (!cur || !nw) { osToast('当前口令与新口令不能为空', 'err'); return; }
-  if (nw !== nw2) { osToast('两次输入的新口令不一致', 'err'); return; }
-  try { await api('/account/password', {method:'POST', body:{current_password:cur, new_password:nw}}); osCloseModal(); osToast('口令已修改', 'ok'); } catch (e) { osToast(e.message, 'err'); }
+  if (!cur || !nw) { osToast('当前密码与新密码不能为空', 'err'); return; }
+  if (nw !== nw2) { osToast('两次输入的新密码不一致', 'err'); return; }
+  try { await api('/account/password', {method:'POST', body:{current_password:cur, new_password:nw}}); osCloseModal(); osToast('密码已修改', 'ok'); } catch (e) { osToast(e.message, 'err'); }
 };
 function osIdleTick() { if (OSK.locked || document.hidden) return; if (Date.now() - OSK.lastInput > 10 * 60 * 1000) osLock(); }
 

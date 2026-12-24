@@ -126,8 +126,8 @@ impl ApiError {
             trace_id,
             StatusCode::NOT_FOUND,
             "LINAS-NOT-FOUND",
-            "对象不存在",
-            "请求的对象不存在或不可见",
+            "目标不存在",
+            "请求的资源不存在或无权限查看",
         )
     }
 

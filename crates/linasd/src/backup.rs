@@ -22,7 +22,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 fn mask_config(kind: &str, config: &Value) -> Value {
     let mut out = config.clone();
@@ -387,8 +387,8 @@ pub struct RestoreReq { pub snapshot: String, pub dataset_id: String, #[serde(de
 pub async fn restore_job(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<RestoreReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "backup.manage")?;
     let _ = (&state, &body, &headers, &id);
-    // 旧同步恢复接口绕过了预检、空间预留、恢复前快照与属主映射，已停用；必须走 precheck -> restore-jobs 流程。
-    return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-PRECHECK", "恢复流程已升级", "请先调用恢复预检接口 /api/v1/backup/jobs/{id}/restore/precheck 获取 precheck_token，再提交 /restore-jobs 创建可审计的恢复作业"));
+    // 旧同步恢复接口绕过了预检查、空间预留、恢复前快照与属主映射，已停用；必须走 precheck -> restore-jobs 流程。
+    return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-PRECHECK", "恢复流程已升级", "请先调用恢复前检查接口 /api/v1/backup/jobs/{id}/restore/precheck 获取 precheck_token，再提交 /restore-jobs 创建可审计的恢复作业"));
     if body.snapshot.is_empty() || body.snapshot.len() > 128 || !body.snapshot.chars().all(|c| c.is_ascii_hexdigit()) { return Err(ApiError::field(trace, "snapshot", "快照 ID 必须是十六进制字符串")); }
     let job = sqlx::query("SELECT target_id FROM backup_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份任务"))?;
     let target = sqlx::query("SELECT id, name, kind, config_json, password_enc FROM backup_targets WHERE id = ?").bind(row_str(&job, "target_id")).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "备份目标"))?;
@@ -917,7 +917,7 @@ fn restore_target_digest(root: &std::path::Path) -> String {
     use std::os::unix::fs::MetadataExt;
     h.update(&md.mtime().to_le_bytes()); h.update(&md.mtime_nsec().to_le_bytes()); h.update(&md.len().to_le_bytes());
     if md.is_dir() {
-        // 目录根 mtime 不能反映子目录内文件的新增，递归摘要一并覆盖；条目上限避免超大目录预检时间失控
+        // 目录根 mtime 不能反映子目录内文件的新增，递归摘要一并覆盖；条目上限避免超大目录预检查时间失控
         let mut budget = 50_000usize;
         let _ = hash_dir_meta(root, root, &mut h, &mut budget);
         if budget == 0 { h.update(b"truncated"); } else { h.update(b"full"); }
@@ -1034,7 +1034,7 @@ async fn compute_restore_precheck(state: &AppState, trace: &str, job_id: &str, s
     let digest = restore_target_digest(&dest_root);
     let enough = free_bytes >= required_bytes;
     let same_filesystem_warning = rt.local_dir.as_ref().and_then(|repo| { use std::os::unix::fs::MetadataExt; let a = std::fs::metadata(repo).ok()?.dev(); let b = std::fs::metadata(&mount_path).ok()?.dev(); Some(a == b) }).unwrap_or(false);
-    let same_filesystem_note = if same_filesystem_warning { Some("备份仓库与恢复目标位于同一文件系统：恢复期间仓库与目标共享空间，请确保预检预留空间充足") } else { None };
+    let same_filesystem_note = if same_filesystem_warning { Some("备份仓库与恢复目标位于同一文件系统：恢复期间仓库与目标共享空间，请确保检查预估空间充足") } else { None };
     let precheck = json!({
         "job_id": job_id, "snapshot": snapshot, "dataset_id": dataset_id, "dataset_mount": mount, "target_subpath": target_subpath,
         "include": clean_include, "conflict_policy": conflict_policy,
@@ -1087,27 +1087,27 @@ async fn spawn_restore_worker(state: AppState, restore_id: String) {
 pub async fn create_restore_job(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<CreateRestoreReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0; require_cap(&ctx, trace, "backup.manage")?;
     purge_expired_prechecks();
-    if body.precheck_token.trim().len() != 48 || !body.precheck_token.chars().all(|c| c.is_ascii_hexdigit()) { return Err(ApiError::new(trace, StatusCode::PRECONDITION_REQUIRED, "LINAS-RESTORE-PRECHECK", "需要先完成恢复预检", "恢复前必须执行预检并提交有效的 precheck_token")); }
+    if body.precheck_token.trim().len() != 48 || !body.precheck_token.chars().all(|c| c.is_ascii_hexdigit()) { return Err(ApiError::new(trace, StatusCode::PRECONDITION_REQUIRED, "LINAS-RESTORE-PRECHECK", "需要先完成恢复前检查", "恢复前必须执行预检查并提交有效的 precheck_token")); }
     let entry = {
         let mut map = restore_prechecks().lock().map_err(|_| internal(trace))?;
         match map.get(&body.precheck_token) {
             Some(e) if e.expires_at > chrono::Utc::now() => Some((e.job_id.clone(), e.snapshot.clone(), e.dataset_id.clone(), e.target_subpath.clone(), e.include.clone(), e.conflict_policy.clone(), e.verify_checksum, e.digest.clone(), e.required_bytes)),
-            Some(_) => { map.remove(&body.precheck_token); return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-RESTORE-EXPIRED", "预检已过期", "预检结果超过 10 分钟有效期，请重新预检")); }
+            Some(_) => { map.remove(&body.precheck_token); return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-RESTORE-EXPIRED", "检查结果已过期", "检查结果超过 10 分钟有效期，请重新检查")); }
             None => None,
         }
     };
     let Some((p_job, p_snap, p_ds, p_sub, p_inc, p_policy, p_verify, p_digest, p_need)) = entry else {
-        return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-RESTORE-EXPIRED", "预检已过期", "预检结果不存在或已使用，请重新预检"));
+        return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-RESTORE-EXPIRED", "检查结果已过期", "检查结果不存在或已使用，请重新检查"));
     };
     if p_job != id || p_snap != body.snapshot || p_ds != body.dataset_id || p_verify != body.verify_checksum
         || p_inc != body.include || p_policy != body.conflict_policy
         || { let s = body.target_subpath.trim(); let normalized = if s.is_empty() { String::new() } else { s.trim_matches('/').to_string() }; normalized != p_sub } {
-        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-PARAM-CHANGED", "恢复参数与预检不一致", "预检后修改了恢复参数，请重新预检"));
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-PARAM-CHANGED", "恢复参数与预检查不一致", "预检查后修改了恢复参数，请重新检查"));
     }
     if body.current_password.is_empty() || ctx.user.password_hash.as_deref().map(|h| !crate::crypto::verify_password(&body.current_password, h)).unwrap_or(true) {
-        return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-REAUTH-FAILED", "身份复核失败", "高影响恢复操作需要输入当前账户口令复核"));
+        return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-REAUTH-FAILED", "身份复核失败", "高影响恢复操作需要输入当前账户密码复核"));
     }
-    // 目标是否在预检后被修改
+    // 目标是否在预检查后被修改
     let (mount, readonly, locked): (String, i64, i64) = sqlx::query_as("SELECT mount_path, readonly, locked FROM storage_datasets WHERE id = ?").bind(&body.dataset_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "数据集"))?;
     if readonly != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-READONLY", "目标数据集只读", "目标数据集处于只读状态，无法恢复")); }
     if locked != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-LOCKED", "目标数据集已加密锁定", "请先解锁目标数据集后再恢复")); }
@@ -1118,7 +1118,7 @@ pub async fn create_restore_job(State(state): State<AppState>, Extension(req): E
     let current_digest = restore_target_digest(&dest_root);
     if current_digest != p_digest {
         if let Ok(mut map) = restore_prechecks().lock() { map.remove(&body.precheck_token); }
-        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-TARGET-CHANGED", "目标在预检后已变化", "恢复目标目录在预检后发生了变更（文件或目录已改动），请重新预检"));
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-TARGET-CHANGED", "目标在预检查后已变化", "恢复目标目录在预检查后发生了变更（文件或目录已改动），请重新检查"));
     }
     let free_bytes = restore_free_bytes(&mount_path);
     if free_bytes < p_need {
@@ -1153,7 +1153,7 @@ pub async fn create_restore_job(State(state): State<AppState>, Extension(req): E
         let _ = sqlx::query("UPDATE backup_restore_jobs SET status = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE id = ?")
             .bind("启用协议只读保护期间目标目录发生了变化").bind(&now).bind(&now).bind(&restore_id).execute(&state.pool).await;
         let _ = crate::shares::sync_restore_protection(&state, trace).await;
-        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-TARGET-CHANGED", "目标在预检后已变化", "启用协议只读保护期间目标目录发生了变化，请等待写入结束后重新预检"));
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-RESTORE-TARGET-CHANGED", "目标在预检查后已变化", "启用协议只读保护期间目标目录发生了变化，请等待写入结束后重新检查"));
     }
     spawn_restore_worker(state.clone(), restore_id.clone()).await;
     audit_action(&state, &headers, &ctx, "backup.restore.create", "backup_restore_job", Some(&restore_id), json!({"job_id": id, "snapshot": body.snapshot, "dataset_id": body.dataset_id, "target_subpath": p_sub, "conflict_policy": p_policy, "pre_restore_snapshot": pre_snapshot})).await;
@@ -1228,7 +1228,7 @@ impl RestoreOwnerMap {
             let name = c"user.linas.orig_owner";
             let _ = unsafe { libc::setxattr(cpath.as_ptr(), name.as_ptr(), val.as_ptr() as *const libc::c_void, val.len(), 0) };
         }
-        // 清理悬空 ACL 主体：源 ACL 引用了本机不存在的 UID/GID 时移除对应条目
+        // 清理无效用户的 ACL 规则：源 ACL 引用了本机不存在的 UID/GID 时移除对应条目
         let out = std::process::Command::new("getfacl").args(["--numeric", "--omit-header", "-p"]).arg(path).output();
         let Ok(out) = out else { return; };
         if !out.status.success() { return; }
@@ -1371,7 +1371,7 @@ async fn execute_restore_job_inner(state: AppState, restore_id: &str) {
     let status = if failed_files > 0 { "failed" } else { "success" };
     let mut error = if space_exhausted { format!("目标空间不足，恢复已停止（已恢复 {restored_files} 个文件保留在目标目录，失败 {failed_files} 个；剩余文件未处理，请释放空间后使用重试）") } else if failed_files > 0 { format!("{failed_files} 个文件恢复失败，已恢复文件保留在目标目录") } else { String::new() };
     if owner_map.remapped > 0 { error.push_str(&format!("；{} 个文件的原属主不存在，已归属 Owner/manage 并记录 user.linas.orig_owner", owner_map.remapped)); }
-    if owner_map.acl_stripped > 0 { error.push_str(&format!("；已移除 {} 条悬空 ACL 主体", owner_map.acl_stripped)); }
+    if owner_map.acl_stripped > 0 { error.push_str(&format!("；已移除 {} 条无效用户的 ACL 规则", owner_map.acl_stripped)); }
     let _ = sqlx::query("UPDATE backup_restore_jobs SET status = ?, restored_files = ?, restored_bytes = ?, skipped_files = ?, failed_files = ?, failed_json = ?, error = ?, owner_remapped = ?, acl_stripped = ?, finished_at = ?, updated_at = ? WHERE id = ?")
         .bind(status).bind(restored_files).bind(restored_bytes).bind(skipped_files).bind(failed_files).bind(json!(&failed_list[..failed_list.len().min(200)]).to_string()).bind(error).bind(owner_map.remapped).bind(owner_map.acl_stripped).bind(&now).bind(&now).bind(restore_id).execute(&state.pool).await;
 }

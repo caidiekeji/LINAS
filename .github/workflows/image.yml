@@ -1,60 +1,132 @@
-name: Build LINAS Image
+name: LINAS Image
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: linas-image-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+env:
+  DEBIAN_FRONTEND: noninteractive
 
 jobs:
   minimal-image:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
 
       - name: Install host build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            e2fsprogs gzip xz-utils curl dpkg-dev python3 python3-pefile python3-cryptography
+            mtools dosfstools e2fsprogs parted xz-utils openssl
 
-      - name: Install Python image tooling
-        run: python3 -m pip install --no-cache-dir pefile cryptography
+      - name: Prepare runtime package signing key
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.LINAS_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPDATE_SIGNING_KEY}" ]; then
+            echo "Missing GitHub Actions secret LINAS_UPDATE_SIGNING_KEY" >&2
+            exit 1
+          fi
+          printf '%s\n' "${UPDATE_SIGNING_KEY}" > image/keys/update.key
+          chmod 0600 image/keys/update.key
+          openssl pkey -in image/keys/update.key -pubout 2>/dev/null | diff -u image/keys/update.pub -
 
-      - name: Prepare Debian package cache and ZFS modules
+      - name: Prepare Debian package cache, ZFS modules, and K3s
         run: bash image/prepare-ci-cache.sh
 
-      - name: Build minimal 8 GiB image
-        run: python3 image/build.py --profile minimal --layout compact --size-gib 8
+      - name: Build signed offline runtime package repository
+        run: python3 image/build_runtime_packages.py
 
-      - name: Verify image artifacts
+      - name: Build 8 GiB minimal image and UEFI installer ISO
+        run: python3 image/build.py --profile minimal --layout compact --size-gib 8 --iso
+
+      - name: Verify image checksums and ISO structure
         run: |
-          ls -lh image/out
+          set -euo pipefail
           cd image/out
           sha256sum -c linas-0.1.0-amd64-minimal-8g.img.gz.sha256
-          cat linas-0.1.0-amd64-minimal-8g.manifest.txt
+          sha256sum -c linas-0.1.0-amd64-installer.iso.sha256
+          python3 - <<'PY'
+          from pathlib import Path
+          iso = Path("linas-0.1.0-amd64-installer.iso")
+          size = iso.stat().st_size
+          assert size < 2147483648, f"ISO {size} exceeds GitHub Release 2 GiB asset limit"
+          with iso.open("rb") as f:
+              f.seek(16 * 2048)
+              pvd = f.read(2048)
+              assert pvd[0] == 1 and pvd[1:6] == b"CD001", "invalid ISO9660 PVD"
+              f.seek(17 * 2048)
+              boot = f.read(2048)
+              assert boot[0] == 0 and b"EL TORITO SPECIFICATION" in boot[1:64], "missing El Torito boot record"
+          print(f"ISO verified: {size} bytes")
+          PY
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload minimal disk image artifact
+        uses: actions/upload-artifact@v4
         with:
           name: linas-0.1.0-amd64-minimal-8g
           path: |
             image/out/linas-0.1.0-amd64-minimal-8g.img.gz
             image/out/linas-0.1.0-amd64-minimal-8g.img.gz.sha256
-            image/out/linas-0.1.0-amd64-minimal-8g.img.sha256
             image/out/linas-0.1.0-amd64-minimal-8g.manifest.txt
           if-no-files-found: error
+
+      - name: Upload installer ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linas-0.1.0-amd64-installer-iso
+          path: |
+            image/out/linas-0.1.0-amd64-installer.iso
+            image/out/linas-0.1.0-amd64-installer.iso.sha256
+          if-no-files-found: error
+
+      - name: Publish images to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd image/out
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="LINAS ${TAG} 安装镜像"
+            FLAGS="--verify-tag"
+          else
+            TAG="latest"
+            TITLE="LINAS 最新构建安装镜像（latest）"
+            FLAGS="--prerelease"
+          fi
+          NOTES="$(mktemp)"
+          {
+            echo "## LINAS 镜像与安装介质"
+            echo
+            echo "- 提交：\`${GITHUB_SHA}\`"
+            echo "- \`linas-0.1.0-amd64-installer.iso\`：UEFI 安装 ISO（支持虚拟光驱、U 盘 DD 或 ISO 模式写入；目标盘 ≥ 7.25 GiB，关闭 Secure Boot）。"
+            echo "- \`linas-0.1.0-amd64-minimal-8g.img.gz\`：8 GiB 压缩系统镜像，可直接写入整盘启动。"
+            echo
+            echo "### SHA-256"
+            echo '```'
+            cat linas-0.1.0-amd64-installer.iso.sha256 linas-0.1.0-amd64-minimal-8g.img.gz.sha256
+            echo '```'
+          } > "$NOTES"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES" ${FLAGS}
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${FLAGS}
+          fi
+          gh release upload "$TAG" --clobber \
+            linas-0.1.0-amd64-installer.iso \
+            linas-0.1.0-amd64-installer.iso.sha256 \
+            linas-0.1.0-amd64-minimal-8g.img.gz \
+            linas-0.1.0-amd64-minimal-8g.img.gz.sha256 \
+            linas-0.1.0-amd64-minimal-8g.manifest.txt

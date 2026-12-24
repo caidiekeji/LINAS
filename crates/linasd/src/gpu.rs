@@ -11,7 +11,7 @@ use crate::{AppState, error::{ApiError, ApiResult}, nas_common::{NasJson, audit_
 use std::collections::HashMap;
 
 fn internal(t: &str) -> ApiError { ApiError::internal(t) }
-fn nf(t: &str, what: &str) -> ApiError { ApiError::new(t, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(t: &str, what: &str) -> ApiError { ApiError::new(t, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 fn conflict_gpu(t: &str, code: &str, title: &str, detail: impl Into<String>) -> ApiError { ApiError::new(t, StatusCode::CONFLICT, code, title, detail.into()) }
 fn read_trim(path: &Path) -> String { std::fs::read_to_string(path).map(|s| s.trim().to_string()).unwrap_or_default() }
 

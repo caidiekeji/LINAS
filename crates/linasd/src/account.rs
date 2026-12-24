@@ -981,7 +981,7 @@ pub async fn regenerate_recovery_codes(
     let Json(body) = payload.map_err(|_| ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段"))?;
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
     if hash.is_empty() || !crate::crypto::verify_password(&body.current_password, hash) {
-        return Err(ApiError::forbidden(trace_id, "LINAS-AUTH-001", "当前口令不正确"));
+        return Err(ApiError::forbidden(trace_id, "LINAS-AUTH-001", "当前密码不正确"));
     }
     let mut codes = Vec::with_capacity(10);
     let mut hashes = Vec::with_capacity(10);

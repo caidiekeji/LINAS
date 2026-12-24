@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::{AppState, error::{ApiError, ApiResult}, nas_common::{NasJson, audit_action, bad_cmd_error, get_setting, iso_now, new_id, priv_exec, priv_write_file, put_setting, require_cap, row_opt_str, row_str, valid_name}, request_id::RequestId};
 
 fn internal(t:&str)->ApiError{ApiError::internal(t)}
-fn nf(t:&str,what:&str)->ApiError{ApiError::new(t,axum::http::StatusCode::NOT_FOUND,"LINAS-NOT-FOUND","对象不存在",format!("{what}不存在"))}
+fn nf(t:&str,what:&str)->ApiError{ApiError::new(t,axum::http::StatusCode::NOT_FOUND,"LINAS-NOT-FOUND","目标不存在",format!("{what}不存在"))}
 fn owner_required(t:&str)->ApiError{ApiError::new(t,axum::http::StatusCode::FORBIDDEN,"LINAS-OWNER-REQUIRED","仅所有者可执行","该操作仅 Owner 可执行")}
 fn sha_hex(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
 fn default_true()->bool{true}
@@ -520,7 +520,7 @@ fn soap_action(control_url:&str,service:&str,action:&str,body:&str)->String{
     format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"urn:schemas-upnp-org:service:{service}:1\">{body}</u:{action}></s:Body></s:Envelope>")
 }
 async fn soap_post(control:&str,service:&str,action:&str,body:&str)->Result<String,String>{
-    let rest=control.strip_prefix("http://").ok_or("仅支持 http 控制端点")?; let (hostport,path)=match rest.find('/') {Some(i)=>(&rest[..i],&rest[i..]),None=>(rest,"/")};
+    let rest=control.strip_prefix("http://").ok_or("控制接口地址仅支持 HTTP")?; let (hostport,path)=match rest.find('/') {Some(i)=>(&rest[..i],&rest[i..]),None=>(rest,"/")};
     let addr=if hostport.contains(':'){hostport.to_string()}else{format!("{hostport}:80")};
     let mut stream=tokio::time::timeout(Duration::from_secs(5),tokio::net::TcpStream::connect(&addr)).await.map_err(|_|"连接渲染器超时".to_string())?.map_err(|e|e.to_string())?;
     let payload=soap_action(control,service,action,body);
@@ -556,7 +556,7 @@ pub async fn start_cast(State(state): State<AppState>, Extension(req): Extension
         return Err(ApiError::new(t,StatusCode::FORBIDDEN,"LINAS-DLNA-GROUP","当前账户不在 DLNA 允许的用户组中","请联系管理员在 DLNA 配置中允许你所在的用户组"));
     }
     let r=sqlx::query("SELECT name,location,control_url FROM dlna_renderers WHERE id=?").bind(&b.renderer_id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"DLNA 渲染器"))?;
-    if row_str(&r,"control_url").is_empty(){return Err(ApiError::new(t,axum::http::StatusCode::UNPROCESSABLE_ENTITY,"LINAS-DLNA-NO-CONTROL","渲染器缺少控制端点","重新发现渲染器后再试"));}
+    if row_str(&r,"control_url").is_empty(){return Err(ApiError::new(t,axum::http::StatusCode::UNPROCESSABLE_ENTITY,"LINAS-DLNA-NO-CONTROL","渲染器缺少控制接口地址","重新发现渲染器后再试"));}
     if b.media_path.trim().is_empty()||b.media_path.contains("..")||b.media_path.contains('\0')||b.media_path.len()>1024{return Err(ApiError::field(t,"media_path","媒体路径不合法"));}
     let canonical=allowed_media_path(&state,&b.media_path,t).await?; let media_path=canonical.to_string_lossy().to_string();
     let renderer_ip=row_str(&r,"location").split("://").nth(1).and_then(|s|s.split('/').next()).and_then(|s|s.split(':').next()).unwrap_or("0.0.0.0").to_string();
@@ -582,7 +582,7 @@ async fn refresh_cast(state:&AppState,id:&str){
     let rid=sess["renderer_id"].as_str().unwrap_or("").to_string();
     let row=sqlx::query("SELECT control_url FROM dlna_renderers WHERE id=?").bind(&rid).fetch_optional(&state.pool).await.ok().flatten();
     let ctrl=row.as_ref().map(|r|row_str(r,"control_url")).unwrap_or_default();
-    let result=if ctrl.is_empty(){Err("缺少控制端点".to_string())}else{match tokio::time::timeout(Duration::from_secs(2),query_transport(&ctrl)).await{Ok(r)=>r,Err(_)=>Err("状态查询超时（2 秒）".to_string())}};
+    let result=if ctrl.is_empty(){Err("缺少控制接口地址".to_string())}else{match tokio::time::timeout(Duration::from_secs(2),query_transport(&ctrl)).await{Ok(r)=>r,Err(_)=>Err("状态查询超时（2 秒）".to_string())}};
     match result {
         Ok((st,pos,dur))=>{
             let _=sqlx::query("UPDATE dlna_renderers SET last_seen_at=? WHERE id=?").bind(iso_now()).bind(&rid).execute(&state.pool).await;

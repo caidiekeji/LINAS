@@ -15,7 +15,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "配置项不存在") }
+fn nf(trace: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "配置项不存在") }
 
 async fn setting(state: &AppState, key: &str) -> Value {
     let raw: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = ?").bind(key).fetch_optional(&state.pool).await.unwrap_or(None);

@@ -14,7 +14,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "仓库或应用不存在") }
+fn nf(trace: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "仓库或应用不存在") }
 
 fn fingerprint(pem: &str) -> String {
     let mut h = Sha256::new();

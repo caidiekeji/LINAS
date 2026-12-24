@@ -11,7 +11,7 @@ use crate::{AppState, error::{ApiError, ApiResult}, nas_common::{NasJson, audit_
 
 fn default_true()->bool{true}
 fn internal(t:&str)->ApiError{ApiError::internal(t)}
-fn nf(t:&str,what:&str)->ApiError{ApiError::new(t,StatusCode::NOT_FOUND,"LINAS-NOT-FOUND","对象不存在",format!("{what}不存在"))}
+fn nf(t:&str,what:&str)->ApiError{ApiError::new(t,StatusCode::NOT_FOUND,"LINAS-NOT-FOUND","目标不存在",format!("{what}不存在"))}
 
 // ---------- A-90 WebSocket monitor ----------
 async fn ws_live_metrics(state:&AppState)->Value{
@@ -820,7 +820,7 @@ pub async fn emergency_reset_owner_password(State(state): State<AppState>, Exten
     sqlx::query("UPDATE users SET password_hash=?,must_change_password=1,temp_password_expires_at=?,totp_secret_enc=NULL,totp_pending_secret_enc=NULL,totp_pending_expires_at=NULL,totp_last_step=NULL,mfa_required=0,mfa_methods='[]',failed_login_count=0,locked_until=NULL,version=version+1,updated_at=? WHERE id=?").bind(&hash).bind(&exp).bind(&now).bind(&uid).execute(&mut *tx).await.map_err(|_|internal(t))?;
     sqlx::query("UPDATE sessions SET state='revoked',updated_at=? WHERE user_id=?").bind(&now).bind(&uid).execute(&mut *tx).await.map_err(|_|internal(t))?;
     sqlx::query("DELETE FROM webauthn_credentials WHERE user_id=?").bind(&uid).execute(&mut *tx).await.ok();
-    let _=sqlx::query("INSERT INTO audit_events (id,ts,actor_type,actor_id,source_ip,user_agent,action,resource_type,resource_id,outcome,reason,metadata,prev_hash,hash,hmac) VALUES (?,?,'local_console',?,'127.0.0.1','recovery-mode','auth.owner.password.reset','user',?,'success','恢复模式重置 Owner 口令','{}','','','')").bind(new_id()).bind(&now).bind(&username).bind(&uid).execute(&mut *tx).await;
+    let _=sqlx::query("INSERT INTO audit_events (id,ts,actor_type,actor_id,source_ip,user_agent,action,resource_type,resource_id,outcome,reason,metadata,prev_hash,hash,hmac) VALUES (?,?,'local_console',?,'127.0.0.1','recovery-mode','auth.owner.password.reset','user',?,'success','恢复模式重置 Owner 密码','{}','','','')").bind(new_id()).bind(&now).bind(&username).bind(&uid).execute(&mut *tx).await;
     tx.commit().await.map_err(|_|internal(t))?;
     Ok(Json(json!({"reset":true,"username":username,"must_change_password":true,"temp_password_expires_at":exp,"sessions_revoked":true,"mfa_reset":true})))
 }

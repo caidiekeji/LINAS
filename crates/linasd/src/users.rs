@@ -635,7 +635,7 @@ pub async fn reset_user_password(
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-OWNER-REQUIRED",
-            "不能通过该接口重置 Owner 口令",
+            "不能通过该接口重置 Owner 密码",
         ));
     }
     let _ = can_manage_target(&state, &ctx, &target, false, trace_id).await?;
@@ -643,7 +643,7 @@ pub async fn reset_user_password(
         return Err(ApiError::field(
             trace_id,
             "auth_source",
-            "目录用户口令请在目录服务器修改，不能本地重置",
+            "目录用户密码请在目录服务器修改，不能本地重置",
         ));
     }
     let temp_password = generate_temp_password();
@@ -1037,7 +1037,7 @@ pub async fn create_user(
     let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal(trace_id))?;
     let must_change = if provided_password.is_some() { 0 } else { 1 };
     let inserted = sqlx::query("INSERT INTO users (id, username, display_name, role, auth_source, status, uid, gid, mfa_required, mfa_methods, password_hash, password_changed_at, must_change_password, temp_password_expires_at, quota_bytes, home_dataset_id, version, created_at, updated_at) VALUES (?, ?, ?, ?, 'local', 'active', ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, 1, ?, ?)")
-        .bind(&id).bind(uname).bind(body.display_name.trim()).bind(role.as_str()).bind(uid).bind(gid).bind(if role.rank() >= Role::Admin.rank() { 1 } else { 0 }).bind(&password_hash).bind(&now_iso).bind(must_change).bind(expires.as_deref()).bind(quota_bytes).bind(home_ds_id).bind(&now_iso).bind(&now_iso)
+        .bind(&id).bind(uname).bind(body.display_name.trim()).bind(role.as_str()).bind(uid).bind(gid).bind(0).bind(&password_hash).bind(&now_iso).bind(must_change).bind(expires.as_deref()).bind(quota_bytes).bind(home_ds_id).bind(&now_iso).bind(&now_iso)
         .execute(&mut *tx).await;
     if let Err(e) = inserted { let _ = tx.rollback().await; if let Some(h) = &home { let _ = crate::nas_common::priv_exec(&state, "zfs", &["destroy".into(), "-r".into(), format!("{}/{}", selected_pool_name.as_deref().unwrap_or(""), h.2)], None, trace_id).await; } tracing::error!(error = %e, "insert user failed"); return Err(ApiError::conflict(trace_id, "创建用户失败，用户名或 UID 冲突")); }
     if let Some(h) = &home {
@@ -1082,7 +1082,7 @@ pub async fn delete_user(
     }
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
     if hash.is_empty() || !verify_password(&body.admin_password, hash) {
-        return Err(ApiError::forbidden(trace_id, "LINAS-AUTH-001", "管理员口令不正确"));
+        return Err(ApiError::forbidden(trace_id, "LINAS-AUTH-001", "管理员密码不正确"));
     }
     let _guard = state.audit_lock.lock().await;
     let target_row = sqlx::query(

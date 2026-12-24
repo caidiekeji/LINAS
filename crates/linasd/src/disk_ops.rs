@@ -14,7 +14,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 fn valid_disk_name(disk: &str) -> bool {
     let prefix = ["sd", "vd", "hd", "xvd"].iter().find(|p| disk.starts_with(**p)).copied();
@@ -173,8 +173,8 @@ pub async fn start_erase(State(state): State<AppState>, Extension(req): Extensio
     if body.method == "trim" && kind == "hdd" { return Err(ApiError::field(trace, "method", "TRIM 仅适用于 SSD/NVMe，机械硬盘请选择全盘写零")); }
     let owner = sqlx::query("SELECT password_hash, status FROM users WHERE id = ?").bind(&ctx.user.id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::auth_error(trace, "LINAS-AUTH-001", "当前用户不存在"))?;
     let hash = row_str(&owner, "password_hash");
-    if hash.is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DISK-PASSWORD", "需要本地口令确认", "当前账户未设置本地口令，无法确认擦除")); }
-    if !crate::crypto::verify_password(&body.password, &hash) { return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "口令错误")); }
+    if hash.is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DISK-PASSWORD", "需要本地密码确认", "当前账户未设置本地密码，无法确认擦除")); }
+    if !crate::crypto::verify_password(&body.password, &hash) { return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "密码错误")); }
     let id = new_id(); let now = iso_now(); let size = info["size_bytes"].as_u64().unwrap_or(0) as i64;
     let can_cancel = matches!(body.method.as_str(), "overwrite" | "trim");
     sqlx::query("INSERT INTO disk_erase_jobs (id, disk, serial, method, state, can_cancel, progress_pct, bytes_written, started_by, started_at, created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', ?, 0, 0, ?, ?, ?, ?)")
@@ -276,7 +276,7 @@ pub async fn retire_pool_member(State(state): State<AppState>, Extension(req): E
     if is_member { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-POOL-MEMBER-ATTACHED", "成员盘仍在使用中", "仅允许退役已 detach 的成员盘；请先在存储池替换/移除该磁盘")); }
     let user = sqlx::query("SELECT password_hash FROM users WHERE id = ?").bind(&ctx.user.id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::auth_error(trace, "LINAS-AUTH-001", "当前用户不存在"))?;
     let hash = row_str(&user, "password_hash");
-    if hash.is_empty() || !crate::crypto::verify_password(&body.password, &hash) { return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "口令错误")); }
+    if hash.is_empty() || !crate::crypto::verify_password(&body.password, &hash) { return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "密码错误")); }
     let info = disk_info(&disk).ok_or_else(|| nf(trace, "磁盘"))?;
     let id = new_id(); let now = iso_now();
     sqlx::query("INSERT INTO disk_retire_requests (id, pool_id, disk, state, message, requested_by, created_at, updated_at) VALUES (?, ?, ?, 'retired', ?, ?, ?, ?)")

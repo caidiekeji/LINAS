@@ -127,7 +127,7 @@ async fn nas_core_api_smoke() {
     assert_eq!(active_snaps,3);
     let meta:String=sqlx::query_scalar("SELECT meta_json FROM config_backups WHERE kind='update' AND status!='deleted' LIMIT 1").fetch_one(&t.state.pool).await.unwrap();
     assert!(meta.contains("\"include_sensitive\":false"));
-    // 手动更新回滚回灌非敏感快照：恢复非敏感配置，同时必须保留当前口令哈希等敏感列。
+    // 手动更新回滚回灌非敏感快照：恢复非敏感配置，同时必须保留当前密码哈希等敏感列。
     let pw_before:Option<String>=sqlx::query_scalar("SELECT password_hash FROM users WHERE username='alice'").fetch_one(&t.state.pool).await.unwrap();
     assert!(pw_before.as_deref().unwrap_or("").len()>10);
     sqlx::query("UPDATE users SET display_name='Changed After Snapshot' WHERE username='alice'").execute(&t.state.pool).await.unwrap();
@@ -135,7 +135,7 @@ async fn nas_core_api_smoke() {
     let restored=linasd::config_backup::restore_update_snapshot(&t.state,&latest_snap).await.unwrap();
     assert_eq!(restored["snapshot_id"],latest_snap); assert_eq!(restored["sensitive_columns_preserved"],true);
     let pw_after:Option<String>=sqlx::query_scalar("SELECT password_hash FROM users WHERE username='alice'").fetch_one(&t.state.pool).await.unwrap();
-    assert_eq!(pw_before,pw_after,"非敏感配置快照回灌不得清空用户口令哈希");
+    assert_eq!(pw_before,pw_after,"非敏感配置快照回灌不得清空用户密码哈希");
     let display:String=sqlx::query_scalar("SELECT display_name FROM users WHERE username='alice'").fetch_one(&t.state.pool).await.unwrap();
     assert_eq!(display,"Alice Owner");
     let temp:Option<String>=sqlx::query_scalar("SELECT value FROM system_settings WHERE key='smoke.temp'").fetch_optional(&t.state.pool).await.unwrap();

@@ -58,19 +58,30 @@
   };
   window.pgChangePassword = () => run(async () => {
     const cur = val('pg-cur-pass'), nw = val('pg-new-pass');
-    if (!cur || !nw) throw new Error('请填写当前口令与新口令');
-    if (nw !== val('pg-new-pass2')) throw new Error('两次输入的新口令不一致');
+    if (!cur || !nw) throw new Error('请填写当前密码与新密码');
+    if (nw !== val('pg-new-pass2')) throw new Error('两次输入的新密码不一致');
     await api('/account/password', { method:'POST', body:{ current_password: cur, new_password: nw } });
-    toast('口令已修改', 'ok'); closeModal();
+    toast('密码已修改', 'ok'); closeModal();
   });
   window.pgSaveProfile = (version) => run(async () => {
     const res = await fetch('/api/v1/account/profile', { method:'PATCH', credentials:'same-origin', headers:{'Content-Type':'application/json','If-Match':String(version)}, body:JSON.stringify({display_name:val('pg-display')}) });
     const d = await res.json().catch(()=>({})); if (!res.ok) throw new Error(errText(d));
     toast('资料已保存', 'ok'); if (ME && ME.user) ME.user.display_name = val('pg-display'); pgReload();
   });
+  window.pgStartTotpEnable = () => run(async () => {
+    const r = await api('/auth/mfa/totp/setup', { method:'POST' });
+    modal('开启双因素认证', `<p class="sub">在身份验证器 App（如 Microsoft Authenticator、Google Authenticator）中选择“手动输入密钥”，填入下方密钥后输入 6 位验证码。</p><div class="card"><div class="sub">验证器密钥</div><div class="code" style="font-size:18px;letter-spacing:1px;word-break:break-all;margin:6px 0">${esc(r.secret.replace(/(.{4})/g,'$1 ').trim())}</div><details><summary class="sub" style="cursor:pointer">查看配置链接（otpauth://）</summary><div class="code" style="word-break:break-all;margin-top:6px">${esc(r.otpauth_uri)}</div></details></div><label>身份验证器显示的 6 位验证码</label><input id="pg-enroll-code" inputmode="numeric" autocomplete="one-time-code" placeholder="例如 123456"><div class="form-actions"><button class="btn primary" onclick="pgFinishTotpEnable()">验证并开启</button></div>`);
+  });
+  window.pgFinishTotpEnable = () => run(async () => {
+    const code = val('pg-enroll-code'); if (!code) throw new Error('请输入 6 位验证码');
+    const r = await api('/auth/mfa/totp/enable', { method:'POST', body:{ code } });
+    ME = await api('/auth/me');
+    modal('双因素认证已开启', `<p class="sub">10 个一次性恢复码仅显示这一次，请立即离线保存。</p><pre class="log">${esc((r.recovery_codes || []).join('\n'))}</pre><div class="form-actions"><button class="btn primary" onclick="closeModal();pgReload()">我已保存恢复码</button></div>`);
+  });
+
   window.pgDisableTotp = () => run(async () => {
     await api('/account/mfa/totp/disable', { method:'POST', body:{ current_password: val('pg-totp-pass') || null, code: val('pg-totp-code') || null } });
-    toast('TOTP 已停用', 'ok'); pgReload();
+    ME = await api('/auth/me'); toast('TOTP 已停用', 'ok'); pgReload();
   });
 
   async function pgRender(id) {
@@ -100,11 +111,15 @@
     }},
     { label:'通行密钥与 MFA', render: async el => {
       const pk = await S('/account/passkeys',{items:[]}); const mfa = { methods: (ME?.user?.mfa_methods || []), totp_enabled: !!ME?.user?.totp_enabled, passkey_count: R(pk).length };
-      el.innerHTML = `<div class="card"><div class="toolbar"><h3>通行密钥（WebAuthn）</h3><button class="btn sm primary" onclick="pgPasskeyRegister()">注册新通行密钥</button></div>${table(['名称','添加时间','最近使用','操作'],R(pk).map(k=>[E(k.name||'-'),fmtDate(k.created_at),k.last_used_at?fmtDate(k.last_used_at):'从未',B('移除','pgAct(\'POST\',\'/account/passkeys/'+encodeURIComponent(k.id)+'/remove\',{},\'移除该通行密钥？\',\'已移除\')','sm danger')]),'尚未注册通行密钥')}${PRE('MFA 状态原始返回',mfa)}</div>
-        <div class="card" style="margin-top:14px"><h3>TOTP 动态口令</h3><p class="sub">已启用时可在注册新设备或恢复配置前重验；停用需要当前口令与 6 位动态码。</p><div class="form-row"><div><label>当前账户口令</label><input id="pg-totp-pass" type="password" autocomplete="current-password"></div><div><label>6 位动态码</label><input id="pg-totp-code" inputmode="numeric" autocomplete="one-time-code"></div></div><div class="form-actions"><button class="btn danger" onclick="pgDisableTotp()">停用 TOTP</button></div></div>`;
+      const hasTotp = (ME?.user?.mfa_methods || []).includes('totp');
+      const totpCard = hasTotp
+        ? `<div class="card" style="margin-top:14px"><div class="toolbar"><h3>TOTP 动态验证码</h3><span class="tag ok">已开启</span></div><p class="sub">停用后下次登录将不再要求输入动态验证码。停用需要当前密码或 6 位动态码。</p><div class="form-row"><div><label>当前密码</label><input id="pg-totp-pass" type="password" autocomplete="current-password"></div><div><label>6 位动态码</label><input id="pg-totp-code" inputmode="numeric" autocomplete="one-time-code"></div></div><div class="form-actions"><button class="btn danger" onclick="pgDisableTotp()">停用 TOTP</button></div></div>`
+        : `<div class="card" style="margin-top:14px"><div class="toolbar"><h3>TOTP 双因素认证</h3><span class="tag">未开启（可选）</span></div><p class="sub">开启后，每次登录除密码外还需输入身份验证器 App 的 6 位验证码。系统默认不强制开启。</p><div class="form-actions"><button class="btn primary" onclick="pgStartTotpEnable()">开启双因素认证</button></div></div>`;
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>通行密钥（WebAuthn）</h3><button class="btn sm primary" onclick="pgPasskeyRegister()">注册新通行密钥</button></div>${table(['名称','添加时间','最近使用','操作'],R(pk).map(k=>[E(k.name||'-'),fmtDate(k.created_at),k.last_used_at?fmtDate(k.last_used_at):'从未',B('移除','pgAct(\'POST\',\'/account/passkeys/'+encodeURIComponent(k.id)+'/remove\',{},\'移除该通行密钥？\',\'已移除\')','sm danger')]),'尚未注册通行密钥')}${PRE('MFA 状态详情',mfa)}</div>
+        ${totpCard}`;
     }},
-    { label:'口令与恢复码', render: async el => {
-      el.innerHTML = `<div class="card"><h3>修改登录口令</h3><div class="form-row"><div><label>当前口令</label><input id="pg-cur-pass" type="password" autocomplete="current-password"></div><div><label>新口令</label><input id="pg-new-pass" type="password" autocomplete="new-password"></div><div><label>确认新口令</label><input id="pg-new-pass2" type="password" autocomplete="new-password"></div></div><div class="form-actions"><button class="btn primary" onclick="pgChangePassword()">修改口令</button></div></div>
+    { label:'密码与恢复码', render: async el => {
+      el.innerHTML = `<div class="card"><h3>修改登录密码</h3><div class="form-row"><div><label>当前密码</label><input id="pg-cur-pass" type="password" autocomplete="current-password"></div><div><label>新密码</label><input id="pg-new-pass" type="password" autocomplete="new-password"></div><div><label>确认新密码</label><input id="pg-new-pass2" type="password" autocomplete="new-password"></div></div><div class="form-actions"><button class="btn primary" onclick="pgChangePassword()">修改密码</button></div></div>
         <div class="card" style="margin-top:14px"><h3>恢复码</h3><p class="sub">恢复码仅展示一次，请离线保存。重新生成会立即使旧恢复码失效。</p><button class="btn danger" onclick="pgRegenerateRecovery()">重新生成恢复码</button></div>`;
     }},
     { label:'用量与活动', render: async el => {
@@ -114,7 +129,7 @@
   ]);
 
   window.pgRegenerateRecovery = () => {
-    const pw = prompt('输入当前账户口令以重新生成恢复码'); if (pw === null) return;
+    const pw = prompt('输入当前账户密码以重新生成恢复码'); if (pw === null) return;
     run(async () => { const r = await api('/account/recovery-codes/regenerate', { method:'POST', body:{ current_password: pw } }); modal('新恢复码', `<p class="sub">请立即离线保存，关闭后不再显示。</p><pre class="code" style="white-space:pre-wrap">${esc((r.codes || r.recovery_codes || []).join('\n') || JSON.stringify(r,null,2))}</pre>`); });
   };
 
@@ -122,7 +137,7 @@
   define('users', '用户与群组', '用户、群组、成员与角色分别管理；创建用户和群组不会混在同一张表单里。', [
     { label:'用户', render: async el => {
       const [u, g] = await Promise.all([S('/users?page_size=200',{items:[]}), S('/groups',{items:[]})]);
-      const rows = R(u).map(x=>[E(x.username),E(x.display_name||'-'),tag(x.role||'user',x.role==='owner'?'warn':'info'),x.enabled===false?tag('停用','warn'):tag('启用','ok'),x.quota_bytes?fmtBytes(x.quota_bytes):'不限',fmtDate(x.created_at),`<div class="row-actions">${B(x.enabled===false?'启用':'停用','pgAct(\'POST\',\'/users/'+encodeURIComponent(x.id)+(x.enabled===false?'/enable':'/disable')+'\',{},\'确认切换该用户状态？\',\'状态已更新\')')}${B('重置口令','pgResetUser('+js(String(x.id))+')')}${B('强制下线','pgAct(\'POST\',\'/users/'+encodeURIComponent(x.id)+'/revoke-sessions\',{},\'强制该用户全部会话下线？\',\'已下线\')')}${B('删除','pgAct(\'DELETE\',\'/users/'+encodeURIComponent(x.id)+'\',null,\'删除该用户？\',\'已删除\')','sm danger')}</div>`]);
+      const rows = R(u).map(x=>[E(x.username),E(x.display_name||'-'),tag(x.role||'user',x.role==='owner'?'warn':'info'),x.enabled===false?tag('停用','warn'):tag('启用','ok'),x.quota_bytes?fmtBytes(x.quota_bytes):'不限',fmtDate(x.created_at),`<div class="row-actions">${B(x.enabled===false?'启用':'停用','pgAct(\'POST\',\'/users/'+encodeURIComponent(x.id)+(x.enabled===false?'/enable':'/disable')+'\',{},\'确认切换该用户状态？\',\'状态已更新\')')}${B('重置密码','pgResetUser('+js(String(x.id))+')')}${B('强制下线','pgAct(\'POST\',\'/users/'+encodeURIComponent(x.id)+'/revoke-sessions\',{},\'强制该用户全部会话下线？\',\'已下线\')')}${B('删除','pgAct(\'DELETE\',\'/users/'+encodeURIComponent(x.id)+'\',null,\'删除该用户？\',\'已删除\')','sm danger')}</div>`]);
       el.innerHTML = `<div class="card"><div class="toolbar"><h3>创建用户</h3><button class="btn sm primary" onclick="pgCreateUser()">新建用户</button></div>${table(['用户名','显示名','角色','状态','配额','创建时间','操作'],rows,'暂无用户')}</div>${PRE('群组概览',g)}`;
     }},
     { label:'群组与成员', render: async el => {
@@ -132,9 +147,9 @@
     }}
   ]);
   window.pgCreateUser = () => {
-    modal('新建用户', `<div class="form-row"><div><label>用户名</label><input id="pg-u-name" autocomplete="off"></div><div><label>显示名称</label><input id="pg-u-display"></div><div><label>角色</label><select id="pg-u-role"><option value="user">普通用户</option><option value="admin">管理员</option><option value="operator">运维</option></select></div><div><label>初始口令（留空由系统邀请）</label><input id="pg-u-pass" type="password" autocomplete="new-password"></div><div><label>配额（字节，留空不限）</label><input id="pg-u-quota" type="number"></div></div><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const q=val('pg-u-quota'); await api('/users',{method:'POST',body:{username:val('pg-u-name'),display_name:val('pg-u-display'),role:val('pg-u-role'),password:val('pg-u-pass')||null,quota_bytes:q?Number(q):null,create_home:true}}); closeModal(); toast('用户已创建','ok'); pgReload(); })">创建</button></div>`);
+    modal('新建用户', `<div class="form-row"><div><label>用户名</label><input id="pg-u-name" autocomplete="off"></div><div><label>显示名称</label><input id="pg-u-display"></div><div><label>角色</label><select id="pg-u-role"><option value="user">普通用户</option><option value="admin">管理员</option><option value="operator">运维</option></select></div><div><label>初始密码（留空由系统邀请）</label><input id="pg-u-pass" type="password" autocomplete="new-password"></div><div><label>配额（字节，留空不限）</label><input id="pg-u-quota" type="number"></div></div><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const q=val('pg-u-quota'); await api('/users',{method:'POST',body:{username:val('pg-u-name'),display_name:val('pg-u-display'),role:val('pg-u-role'),password:val('pg-u-pass')||null,quota_bytes:q?Number(q):null,create_home:true}}); closeModal(); toast('用户已创建','ok'); pgReload(); })">创建</button></div>`);
   };
-  window.pgResetUser = id => { if (!confirm('为该用户生成新的临时口令？旧口令立即失效，用户下次登录必须修改。')) return; run(async()=>{ const r = await api('/users/'+encodeURIComponent(id)+'/reset-password',{method:'POST'}); modal('临时口令已重置', `<p class="sub">仅显示一次，请通过安全渠道交给用户。</p><pre class="code" style="white-space:pre-wrap">${J({temp_password:r.temp_password||r.password||r})}</pre>`); }); };
+  window.pgResetUser = id => { if (!confirm('为该用户生成新的临时密码？旧密码立即失效，用户下次登录必须修改。')) return; run(async()=>{ const r = await api('/users/'+encodeURIComponent(id)+'/reset-password',{method:'POST'}); modal('临时密码已重置', `<p class="sub">仅显示一次，请通过安全渠道交给用户。</p><pre class="code" style="white-space:pre-wrap">${J({temp_password:r.temp_password||r.password||r})}</pre>`); }); };
   window.pgGroupMembers = async (id,name) => {
     const [g, users] = await Promise.all([S('/groups/'+encodeURIComponent(id)), S('/users?page_size=200',{items:[]})]);
     const all = R(users).map(u=>`<option value="${E(u.id)}">${E(u.display_name||u.username)}（${E(u.username)}）</option>`).join('');
@@ -321,15 +336,15 @@
   window.pgMakeDiag = () => run(async()=>{ const res = await fetch('/api/v1/system/diagnostics',{method:'POST',credentials:'same-origin'}); if(!res.ok){ const d=await res.json().catch(()=>({})); throw new Error(errText(d)); } const blob=await res.blob(); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='linas-diagnostics.tar.gz'; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),4000); toast('诊断包已生成并开始下载','ok'); pgReload(); });
 
   // ================= 系统更新与生命周期 =================
-  define('ops', '系统更新与运行模式', '更新检查、预检/应用/确认/回滚、自动更新与系统模式按单功能分页。', [
+  define('ops', '系统更新与运行模式', '更新检查、前置检查/应用/确认/回滚、自动更新与系统模式按单功能分页。', [
     { label:'更新状态与检查', render: async el => {
       const [st, auto] = await Promise.all([S('/updates/status'), S('/updates/auto')]);
       el.innerHTML = `<div class="card"><div class="toolbar"><h3>当前系统版本</h3>${B('检查更新','pgAct(\'POST\',\'/updates/check\',{},\'立即检查可用更新？\',\'检查完成\')')}${B('确认新版本','pgAct(\'POST\',\'/updates/confirm\',{},\'确认当前新系统槽位健康并完成更新？\',\'新版本已确认\')')}${B('刷新状态','pgReload()')}</div>${KV(st)}${PRE('更新状态原始数据',st)}</div><div class="card" style="margin-top:14px"><div class="toolbar"><h3>自动更新策略</h3>${B('编辑自动更新','pgJsonModal(\'自动更新策略\',\'/updates/auto\',\'PUT\',auto)')}</div><pre class="code" style="white-space:pre-wrap">${J(auto)}</pre></div>`;
     }},
-    { label:'更新预检与应用', render: async el => {
+    { label:'更新前检查与应用', render: async el => {
       const [active, pre] = await Promise.all([S('/updates/install-jobs/active', {}), Promise.resolve({})]);
-      el.innerHTML = `<div class="card"><h3>预检安装包</h3><div class="form-row"><div><label>更新包目录（/system-data/updates/… 或 /mnt/…）</label><input id="pg-up-dir" placeholder="/system-data/updates/1.2.3"></div><div><label>当前账户口令</label><input id="pg-up-pass" type="password" autocomplete="current-password"></div></div><div class="form-actions"><button class="btn primary" onclick="pgPreflightUpdate()">执行预检</button></div></div>
-        <div class="card" style="margin-top:14px"><h3>应用更新</h3><p class="sub">应用更新会写入非活动系统槽并重启切换；需先通过预检，确认文本为 APPLY UPDATE。</p><div class="form-row"><div><label>更新包目录（可空，使用预检目录）</label><input id="pg-ua-dir" placeholder="/system-data/updates/..."></div><div><label>预检令牌</label><input id="pg-ua-token" autocomplete="off"></div><div><label>确认文本（APPLY UPDATE）</label><input id="pg-ua-confirm" autocomplete="off"></div></div><div class="form-actions"><button class="btn danger" onclick="pgApplyUpdate()">应用更新</button></div></div>
+      el.innerHTML = `<div class="card"><h3>检查更新包</h3><div class="form-row"><div><label>更新包目录（/system-data/updates/… 或 /mnt/…）</label><input id="pg-up-dir" placeholder="/system-data/updates/1.2.3"></div><div><label>当前账户密码</label><input id="pg-up-pass" type="password" autocomplete="current-password"></div></div><div class="form-actions"><button class="btn primary" onclick="pgPreflightUpdate()">执行检查</button></div></div>
+        <div class="card" style="margin-top:14px"><h3>应用更新</h3><p class="sub">应用更新会写入非活动系统槽并重启切换；需先通过前置检查，确认文本为 APPLY UPDATE。</p><div class="form-row"><div><label>更新包目录（可空，使用检查目录）</label><input id="pg-ua-dir" placeholder="/system-data/updates/..."></div><div><label>检查令牌</label><input id="pg-ua-token" autocomplete="off"></div><div><label>确认文本（APPLY UPDATE）</label><input id="pg-ua-confirm" autocomplete="off"></div></div><div class="form-actions"><button class="btn danger" onclick="pgApplyUpdate()">应用更新</button></div></div>
         <div class="card" style="margin-top:14px"><h3>活动安装任务与回滚</h3><div class="toolbar"><button class="btn sm" onclick="pgAct('POST','/updates/install-jobs/active/cancel',{},'取消正在进行的安装写槽？','已请求取消')">取消活动安装</button><button class="btn sm danger" onclick="pgAct('POST','/updates/rollback',{confirm:prompt('回滚到上一系统槽，输入 ROLLBACK 确认')||''},null,'回滚请求已提交')">回滚上一版本</button></div><pre class="code" style="white-space:pre-wrap">${J(active)}</pre></div>`;
     }},
     { label:'系统模式与离线', render: async el => {
@@ -342,12 +357,71 @@
       <div class="card" style="margin-top:14px"><div class="toolbar"><h3>区域与语言</h3><button class="btn sm" onclick="pgJsonModal('修改区域与语言','/settings/locale','PUT')">编辑</button></div><pre class="code" style="white-space:pre-wrap">${J(loc)}</pre></div>
       <div class="card" style="margin-top:14px"><div class="toolbar"><h3>时区与系统时间</h3><button class="btn sm" onclick="pgJsonModal('修改时区','/settings/timezone','PUT')">修改时区</button><button class="btn sm" onclick="pgJsonModal('设置系统时间','/system/time','PUT')">设置时间</button><button class="btn sm" onclick="pgAct('POST','/system/ntp/sync',{},\'立即与 NTP 服务器同步时间？\',\'时间已同步\')">立即 NTP 同步</button></div>${KV(tz)}</div>
       <div class="card" style="margin-top:14px"><div class="toolbar"><h3>NTP 服务</h3><button class="btn sm" onclick="pgJsonModal('修改 NTP 配置','/settings/ntp','PUT')">编辑 NTP</button></div><pre class="code" style="white-space:pre-wrap">${J(ntp)}</pre></div>
-      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>认证策略</h3><button class="btn sm" onclick="pgJsonModal('修改认证策略','/settings/auth-policy','PUT')">编辑认证策略</button></div><pre class="code" style="white-space:pre-wrap">${J(auth)}</pre></div>`;
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>双因素认证与登录策略</h3><button class="btn sm" onclick="pgEditAuthPolicyJson()">高级参数 JSON</button></div>
+        <p class="sub">双因素认证默认关闭，各角色按需勾选；开启后对应角色的用户下次登录会被要求绑定身份验证器；若当前账户尚未绑定，保存后需先完成绑定。</p>
+        <div style="display:grid;gap:10px;margin:10px 0 14px">
+          <label style="display:flex;align-items:center;gap:8px"><input id="pg-ap-admin" type="checkbox" style="width:auto" ${(auth.policy?.admin_mfa_required)?'checked':''}><span>强制 Owner / 管理员开启双因素认证（默认关闭）</span></label>
+          <label style="display:flex;align-items:center;gap:8px"><input id="pg-ap-operator" type="checkbox" style="width:auto" ${(auth.policy?.operator_mfa_required)?'checked':''}><span>强制运维角色开启双因素认证（默认关闭）</span></label>
+          <label style="display:flex;align-items:center;gap:8px"><input id="pg-ap-user" type="checkbox" style="width:auto" ${(auth.policy?.user_mfa_required)?'checked':''}><span>强制普通用户开启双因素认证（默认关闭）</span></label>
+          <label style="display:flex;align-items:center;gap:8px"><input id="pg-ap-passkey" type="checkbox" style="width:auto" ${(auth.policy?.passkey_enabled ?? true)?'checked':''}><span>允许使用通行密钥（Passkey / WebAuthn）登录</span></label>
+        </div>
+        <div class="form-actions"><button class="btn primary" onclick="pgSaveMfaPolicy()">保存认证策略</button></div>
+        ${PRE('认证策略详情（含版本号）', auth)}</div>`;
     }}
   ]);
+  window.pgSaveMfaPolicy = () => run(async () => {
+    const cur = await api('/settings/auth-policy');
+    const body = { ...cur.policy,
+      admin_mfa_required: chk('pg-ap-admin'),
+      operator_mfa_required: chk('pg-ap-operator'),
+      user_mfa_required: chk('pg-ap-user'),
+      passkey_enabled: chk('pg-ap-passkey') };
+    await pgPutAuthPolicy(body, cur.version || 1);
+    toast('认证策略已保存', 'ok');
+    ME = await api('/auth/me').catch(() => ME);
+    if (ME?.mfa_enrollment_required) {
+      toast('已开启管理员强制双因素认证，请先绑定身份验证器', 'warn');
+      return enterApp();
+    }
+    pgReload();
+  });
+  window.pgEditAuthPolicyJson = async () => {
+    try {
+      const cur = await api('/settings/auth-policy');
+      modal('修改认证策略（高级参数）', `<p class="sub">保存时会带上当前版本号（version ${cur.version}）做并发冲突校验。</p><textarea id="pg-ap-json" rows="16" spellcheck="false">${J(cur.policy)}</textarea><div class="form-actions"><button class="btn primary" onclick="pgSaveAuthPolicyJson(${cur.version || 1})">保存</button></div>`);
+    } catch (e) { showErr(e); }
+  };
+  window.pgSaveAuthPolicyJson = (version) => run(async () => {
+    let body; try { body = JSON.parse($('#pg-ap-json').value || '{}'); } catch (_) { throw new Error('必须是合法 JSON'); }
+    await pgPutAuthPolicy(body, version);
+    closeModal(); toast('认证策略已保存', 'ok');
+    ME = await api('/auth/me').catch(() => ME);
+    if (ME?.mfa_enrollment_required) return enterApp();
+    pgReload();
+  });
+  window.pgPutAuthPolicy = async (body, version) => {
+    try {
+      return await api('/settings/auth-policy', { method:'PUT', headers:{ 'If-Match':`"${version}"` }, body });
+    } catch (e) {
+      if (!e.data?.reverify_required) throw e;
+      return new Promise((resolve, reject) => {
+        modal('验证当前身份后保存', `<p class="sub">开启或调整认证策略属于安全敏感操作，请输入当前账户密码（已绑定身份验证器也可填 6 位动态码）完成二次验证。</p><label>当前密码</label><input id="ap-re-pw" type="password" autocomplete="current-password"><label>或 6 位动态验证码</label><input id="ap-re-code" inputmode="numeric" autocomplete="one-time-code" placeholder="留空则使用密码验证"><div class="form-actions"><button class="btn primary" id="ap-re-ok">验证并保存</button></div>`);
+        $('#ap-re-ok').onclick = async () => {
+          const pw = $('#ap-re-pw').value, code = $('#ap-re-code').value.trim();
+          if (!pw && !code) return toast('请输入当前密码或动态验证码', 'err');
+          const btn = $('#ap-re-ok'); btn.disabled = true; btn.textContent = '正在验证…';
+          try {
+            await api('/auth/reverify', { method:'POST', body: pw ? { password: pw } : { code } });
+            const r = await api('/settings/auth-policy', { method:'PUT', headers:{ 'If-Match':`"${version}"` }, body });
+            closeModal(); resolve(r);
+          } catch (err) { btn.disabled = false; btn.textContent = '验证并保存'; showErr(err); }
+        };
+      });
+    }
+  };
   window.pgPreflightUpdate = () => run(async()=>{
     const r = await api('/updates/preflight',{method:'POST',body:{bundle_dir:val('pg-up-dir'),current_password:val('pg-up-pass')}});
-    modal('更新预检结果', `<pre class="code" style="white-space:pre-wrap;max-height:50vh;overflow:auto">${J(r)}</pre><p class="sub">预检令牌仅短期有效；应用更新时需带上 preflight_token。请复制上方 token。</p>`);
+    modal('更新前检查结果', `<pre class="code" style="white-space:pre-wrap;max-height:50vh;overflow:auto">${J(r)}</pre><p class="sub">检查令牌仅短期有效；应用更新时需带上 preflight_token。请复制上方 token。</p>`);
   });
   window.pgApplyUpdate = () => run(async()=>{
     const dir = val('pg-ua-dir') || null;
@@ -479,7 +553,7 @@
   window.addPoolCache = pool => run(async()=>{ const disk=$('#pc-disk')?.value, tier=$('#pc-tier')?.value; if(!disk) throw new Error('请选择 SSD 磁盘'); await api('/storage/ssd-cache/'+encodeURIComponent(pool),{method:'POST',body:{disk,tier}}); closeModal(); toast('缓存设备已添加','ok'); if(typeof loadStorage==='function') await loadStorage({force:true}); });
   window.showNewFileRequest = () => run(async()=>{
     const ds = R(await api('/files/datasets').catch(()=>({items:[]})));
-    modal('新建文件收集请求', `<div class="form-row"><div><label>数据集</label><select id="pg-fr-ds">${ds.map(d=>`<option value="${E(d.id)}">${E(d.name)}</option>`).join('')}</select></div><div><label>收件目录（可空）</label><input id="pg-fr-sub" placeholder="uploads/2026"></div><div><label>标题</label><input id="pg-fr-title" placeholder="请上传活动照片"></div></div><label>说明（可空）</label><textarea id="pg-fr-desc" rows="2"></textarea><div class="form-row"><div><label>有效期（天 1–90）</label><input id="pg-fr-days" type="number" value="7" min="1" max="90"></div><div><label>最多文件数</label><input id="pg-fr-max" type="number" value="100" min="1" max="10000"></div><div><label>最大总容量（MiB）</label><input id="pg-fr-total" type="number" value="1024" min="1"></div><div><label>单文件上限（MiB，可空）</label><input id="pg-fr-one" type="number" min="1"></div></div><label>访问口令（可空）</label><input id="pg-fr-pass" type="password" autocomplete="new-password"><label>允许扩展名（逗号分隔，可空）</label><input id="pg-fr-exts" placeholder="jpg,png,pdf"><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const one=val('pg-fr-one'); const r=await api('/file-requests',{method:'POST',body:{dataset_id:val('pg-fr-ds'),subpath:val('pg-fr-sub'),title:val('pg-fr-title'),description:val('pg-fr-desc'),password:val('pg-fr-pass')||null,expires_in_days:Number(val('pg-fr-days')||7),max_files:Number(val('pg-fr-max')||100),max_total_bytes:Number(val('pg-fr-total')||1024)*1024*1024,max_file_bytes:one?Number(one)*1024*1024:null,allowed_extensions:val('pg-fr-exts').split(',').map(x=>x.trim()).filter(Boolean)}}); closeModal(); toast('文件请求已创建','ok'); FILE.view='requests'; renderFileArea(); })">创建</button></div>`);
+    modal('新建文件收集请求', `<div class="form-row"><div><label>数据集</label><select id="pg-fr-ds">${ds.map(d=>`<option value="${E(d.id)}">${E(d.name)}</option>`).join('')}</select></div><div><label>收件目录（可空）</label><input id="pg-fr-sub" placeholder="uploads/2026"></div><div><label>标题</label><input id="pg-fr-title" placeholder="请上传活动照片"></div></div><label>说明（可空）</label><textarea id="pg-fr-desc" rows="2"></textarea><div class="form-row"><div><label>有效期（天 1–90）</label><input id="pg-fr-days" type="number" value="7" min="1" max="90"></div><div><label>最多文件数</label><input id="pg-fr-max" type="number" value="100" min="1" max="10000"></div><div><label>最大总容量（MiB）</label><input id="pg-fr-total" type="number" value="1024" min="1"></div><div><label>单文件上限（MiB，可空）</label><input id="pg-fr-one" type="number" min="1"></div></div><label>访问密码（可空）</label><input id="pg-fr-pass" type="password" autocomplete="new-password"><label>允许扩展名（逗号分隔，可空）</label><input id="pg-fr-exts" placeholder="jpg,png,pdf"><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const one=val('pg-fr-one'); const r=await api('/file-requests',{method:'POST',body:{dataset_id:val('pg-fr-ds'),subpath:val('pg-fr-sub'),title:val('pg-fr-title'),description:val('pg-fr-desc'),password:val('pg-fr-pass')||null,expires_in_days:Number(val('pg-fr-days')||7),max_files:Number(val('pg-fr-max')||100),max_total_bytes:Number(val('pg-fr-total')||1024)*1024*1024,max_file_bytes:one?Number(one)*1024*1024:null,allowed_extensions:val('pg-fr-exts').split(',').map(x=>x.trim()).filter(Boolean)}}); closeModal(); toast('文件请求已创建','ok'); FILE.view='requests'; renderFileArea(); })">创建</button></div>`);
   });
   window.copyFileRequestUrl = slug => { const u = location.origin + '/r/' + encodeURIComponent(slug); if (navigator.clipboard) navigator.clipboard.writeText(u).then(()=>toast('公开上传链接已复制','ok')).catch(()=>prompt('复制公开上传链接',u)); else prompt('复制公开上传链接',u); };
   window.revokeFileRequest = id => { if (!confirm('撤销该文件收集请求？撤销后公开链接立即失效。')) return; run(async()=>{ await api('/file-requests/'+encodeURIComponent(id)+'/revoke',{method:'POST',body:{}}); toast('请求已撤销','ok'); renderFileArea(); }); };

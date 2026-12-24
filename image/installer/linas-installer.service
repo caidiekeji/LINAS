@@ -5,9 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=LINAS_INSTALL_SOURCE=/run/linas-live/iso/INSTALL
-ExecStartPre=/bin/mkdir -p /run/linas-live/iso
-ExecStartPre=/bin/mount -t iso9660 -o ro /dev/sr0 /run/linas-live/iso
+Environment=LINAS_INSTALL_SOURCE=/mnt/linas-iso/INSTALL
+ExecStartPre=/opt/linas-installer/mount-source.sh
 ExecStart=/usr/bin/python3 /opt/linas-installer/installer.py --web 0.0.0.0:8080
 Restart=on-failure
 RestartSec=3

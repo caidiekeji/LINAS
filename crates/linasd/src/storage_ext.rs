@@ -17,7 +17,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 async fn encrypted_row(state: &AppState, id: &str, trace: &str) -> ApiResult<(String, String, String, String, Option<String>)> {
     let r = sqlx::query("SELECT d.id, d.pool_id, d.name, d.mount_path, d.encryption_key_enc FROM storage_datasets d WHERE d.id = ?").bind(id)
@@ -43,11 +43,11 @@ pub async fn unlock_dataset(State(state): State<AppState>, Extension(req): Exten
         let raw = sealed.as_deref().ok_or_else(|| ApiError::field(trace, "passphrase", "该数据集不是加密数据集"))?;
         String::from_utf8(state.master_key.open(raw).map_err(|_| internal(trace))?).map_err(|_| internal(trace))?
     };
-    if passphrase.is_empty() { return Err(ApiError::field(trace, "passphrase", "恢复口令不能为空")); }
+    if passphrase.is_empty() { return Err(ApiError::field(trace, "passphrase", "恢复密码不能为空")); }
     let key_path = write_key(&state, &id, &passphrase, trace).await?;
     let _ = priv_exec(&state, "zfs", &["set".into(), format!("keylocation=file://{key_path}"), zfs_name.clone()], None, trace).await;
     let load = priv_exec(&state, "zfs", &["load-key".into(), zfs_name.clone()], None, trace).await?;
-    if !load.ok { let _ = tokio::fs::remove_file(&key_path).await; return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-STORAGE-KEY", "加密数据集口令错误", load.stderr.trim().chars().take(200).collect::<String>())); }
+    if !load.ok { let _ = tokio::fs::remove_file(&key_path).await; return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-STORAGE-KEY", "加密数据集密码错误", load.stderr.trim().chars().take(200).collect::<String>())); }
     let mount = priv_exec(&state, "zfs", &["mount".into(), zfs_name.clone()], None, trace).await?;
     if !mount.ok { return Err(bad_cmd_error(trace, "挂载数据集", &mount)); }
     let _ = priv_exec(&state, "chown", &["985:985".into(), pool_mount(&state, &id, trace).await.unwrap_or_default()], None, trace).await;

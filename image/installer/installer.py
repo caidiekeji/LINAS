@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 SECTOR = 512
 MIB = 1024 * 1024
 GIB = 1024 * MIB
-SOURCE_DIR = Path(os.environ.get("LINAS_INSTALL_SOURCE", "/run/linas-live/iso/INSTALL"))
+SOURCE_DIR = Path(os.environ.get("LINAS_INSTALL_SOURCE", "/mnt/linas-iso/INSTALL"))
 LIVE_ROOT_SOURCE = "/opt/linas-installer"
 INSTALL_DIR = Path(LIVE_ROOT_SOURCE)
 # compact 布局固定占约 6.75 GiB，再加约 512 MiB 最小数据分区；这样标称 8GB（约 7.45 GiB）的盘也能安装。

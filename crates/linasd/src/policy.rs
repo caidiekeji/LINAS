@@ -33,7 +33,7 @@ impl AuthPolicy {
             login_failure_threshold: 5,
             lock_minutes: 30,
             owner_local_unlock: true,
-            admin_mfa_required: true,
+            admin_mfa_required: false,
             operator_mfa_required: false,
             user_mfa_required: false,
             passkey_enabled: true,

@@ -23,7 +23,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "SSO 提供商不存在") }
+fn nf(trace: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "SSO 提供商不存在") }
 fn bad_gateway(trace: &str, detail: String) -> ApiError { ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-SSO-UPSTREAM", "身份提供商通信失败", detail) }
 
 async fn curl_json(url: &str, trace: &str) -> ApiResult<Value> {
@@ -53,7 +53,7 @@ async fn curl_token(token_endpoint: &str, fields: &[(&str, String)], trace: &str
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(bad_gateway(trace, format!("令牌交换失败：{}", err.chars().take(240).collect::<String>())));
     }
-    serde_json::from_slice(&out.stdout).map_err(|_| bad_gateway(trace, "令牌端点返回了无效 JSON".into()))
+    serde_json::from_slice(&out.stdout).map_err(|_| bad_gateway(trace, "令牌接口返回了无效 JSON".into()))
 }
 
 fn valid_issuer(raw: &str) -> bool {
@@ -325,12 +325,12 @@ async fn callback_inner(state: &AppState, trace: &str, headers: &HeaderMap, q: &
     let state_hash = Sha256::digest(state_token.as_bytes());
     let row = sqlx::query("SELECT id, provider_id, nonce, code_verifier, redirect_uri, expires_at, used_at FROM sso_states WHERE state_hash = ?").bind(state_hash.as_slice())
         .fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-SSO-STATE", "SSO 状态无效", "state 不存在或已被清理"))?;
-    if row_opt_str(&row, "used_at").is_some() { return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-SSO-STATE", "SSO 状态已使用", "state 已被消费")); }
+    if row_opt_str(&row, "used_at").is_some() { return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-SSO-STATE", "SSO 状态已使用", "登录状态已被使用，请重新登录")); }
     let expires_raw = row_str(&row, "expires_at");
     let expires = chrono::DateTime::parse_from_rfc3339(&expires_raw).map_err(|_| internal(trace))?.with_timezone(&Utc);
     if Utc::now() > expires { return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-SSO-STATE", "SSO 登录已超时", "请重新发起登录")); }
     let consumed = sqlx::query("UPDATE sso_states SET used_at = ? WHERE id = ? AND used_at IS NULL").bind(iso_now()).bind(row_str(&row, "id")).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    if consumed.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-SSO-STATE", "SSO 状态已使用", "state 并发消费")); }
+    if consumed.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-SSO-STATE", "SSO 状态已使用", "登录状态并发使用冲突，请重新登录")); }
     let provider_id = row_str(&row, "provider_id");
     let prow = sqlx::query("SELECT id, name, issuer, client_id, client_secret_enc, auto_provision, allowed_domains, enabled FROM sso_providers WHERE id = ?").bind(&provider_id)
         .fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace))?;

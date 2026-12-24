@@ -633,14 +633,14 @@ pub fn ensure_enrolled(ctx: &AuthContext, trace_id: &str) -> ApiResult<()> {
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-AUTHZ-001",
-            "需先修改临时口令",
+            "需先修改临时密码",
         ));
     }
     if ctx.mfa_enroll_required {
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-MFA-ENROLL-REQUIRED",
-            "首次登录需先完成 MFA 设置",
+            "当前安全策略要求先完成双因素认证绑定",
         ));
     }
     Ok(())
@@ -1343,7 +1343,7 @@ pub async fn login(
         return Err(ApiError::field(
             trace_id,
             "password",
-            "口令不能为空且长度不超过 128",
+            "密码不能为空且长度不超过 128",
         ));
     }
     let device_name: String = body
@@ -1380,7 +1380,7 @@ pub async fn login(
         return Err(ApiError::auth_error(
             trace_id,
             "LINAS-AUTH-001",
-            "用户名或口令错误",
+            "用户名或密码错误",
         ));
     };
     if user.status != "active" {
@@ -1458,7 +1458,7 @@ pub async fn login(
         return Err(ApiError::auth_error(
             trace_id,
             "LINAS-AUTH-001",
-            "用户名或口令错误",
+            "用户名或密码错误",
         ));
     }
 
@@ -1480,8 +1480,8 @@ pub async fn login(
             trace_id,
             StatusCode::GONE,
             "LINAS-EXPIRED",
-            "临时口令已过期",
-            "临时口令已超过 24 小时有效期，请联系管理员重置口令",
+            "临时密码已过期",
+            "临时密码已超过 24 小时有效期，请联系管理员重置密码",
         ));
     }
 
@@ -1896,7 +1896,7 @@ pub async fn change_password(
     let trace_id = &req_id.0;
     let Json(body) = payload.map_err(|_| extraction_failure(trace_id))?;
     if ctx.user.auth_source == "directory" {
-        return Err(ApiError::new(trace_id, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DIRECTORY-PASSWORD", "目录账户不能在本机修改口令", "请在目录服务器修改口令；MFA 仍可在本机管理"));
+        return Err(ApiError::new(trace_id, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DIRECTORY-PASSWORD", "目录账户不能在本机修改密码", "请在目录服务器修改密码；MFA 仍可在本机管理"));
     }
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
     if hash.is_empty() || !verify_password(&body.current_password, hash) {
@@ -1905,14 +1905,14 @@ pub async fn change_password(
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-AUTH-001",
-            "当前口令不正确",
+            "当前密码不正确",
         ));
     }
     if body.new_password == body.current_password {
         return Err(ApiError::field(
             trace_id,
             "new_password",
-            "新口令不得与当前口令相同",
+            "新密码不得与当前密码相同",
         ));
     }
     if let Err(reason) = validate_password(
@@ -2172,7 +2172,7 @@ pub async fn totp_setup(
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-AUTHZ-001",
-            "需先修改临时口令",
+            "需先修改临时密码",
         ));
     }
     if !ctx.user.mfa_methods.is_empty() && ctx.user.totp_secret_enc.is_some() {
@@ -2249,7 +2249,7 @@ pub async fn totp_enable(
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-AUTHZ-001",
-            "需先修改临时口令",
+            "需先修改临时密码",
         ));
     }
     let (Some(pending_sealed), Some(pending_expiry)) = (
@@ -2419,14 +2419,14 @@ pub async fn regenerate_recovery_codes(
     ensure_enrolled(&ctx, trace_id)?;
     let Json(body) = payload.map_err(|_| extraction_failure(trace_id))?;
     if ctx.user.auth_source == "directory" {
-        return Err(ApiError::new(trace_id, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DIRECTORY-PASSWORD", "目录账户不能在本机修改口令", "请在目录服务器修改口令；MFA 仍可在本机管理"));
+        return Err(ApiError::new(trace_id, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DIRECTORY-PASSWORD", "目录账户不能在本机修改密码", "请在目录服务器修改密码；MFA 仍可在本机管理"));
     }
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
     if hash.is_empty() || !verify_password(&body.current_password, hash) {
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-AUTH-001",
-            "当前口令不正确",
+            "当前密码不正确",
         ));
     }
     let mut codes = Vec::with_capacity(10);
@@ -2595,7 +2595,7 @@ async fn record_reverify_failure(
             StatusCode::UNAUTHORIZED,
             "LINAS-AUTH-002",
             "认证失败",
-            "重验失败次数过多，请重新登录",
+            "二次验证失败次数过多，请重新登录",
         );
     }
     if password_error {
@@ -2604,7 +2604,7 @@ async fn record_reverify_failure(
             StatusCode::FORBIDDEN,
             "LINAS-AUTH-001",
             "认证失败",
-            format!("当前口令错误，还可尝试 {} 次", 3 - attempts),
+            format!("当前密码错误，还可尝试 {} 次", 3 - attempts),
         )
     } else {
         ApiError::auth_error(

@@ -10,7 +10,7 @@ use sqlx::Row;
 use crate::{AppState, error::{ApiError, ApiResult}, nas_common::{NasJson, audit_action, clean_relative, iso_now, new_id, require_cap, row_str}, request_id::RequestId};
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "记录不存在") }
+fn nf(trace: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "记录不存在") }
 
 async fn dataset_info(state: &AppState, id: &str, trace: &str) -> ApiResult<(PathBuf, bool)> {
     let row = sqlx::query("SELECT mount_path, readonly FROM storage_datasets WHERE id = ?").bind(id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace))?;

@@ -809,13 +809,13 @@
   };
   window.doDeleteDataset=id=>deleteDataset(id,(ST.overview?.datasets||[]).find(d=>d.id===id)?.zfs_name||'');
   window.lockDataset=(id,name)=>{
-    stConfirm({title:'锁定数据集',body:`<p class="st-sub">锁定 <b>${esc(name)}</b> 后将卸载数据集并卸载加密密钥，需要恢复口令或密封密钥才能再次解锁。</p>`,confirmLabel:'锁定',onConfirm:async()=>{
+    stConfirm({title:'锁定数据集',body:`<p class="st-sub">锁定 <b>${esc(name)}</b> 后将卸载数据集并卸载加密密钥，需要恢复密码或密封密钥才能再次解锁。</p>`,confirmLabel:'锁定',onConfirm:async()=>{
       await api('/storage/datasets/'+encodeURIComponent(id)+'/lock',{method:'POST'});
       closeModal(); toast('数据集已锁定','ok'); await loadStorage({force:true});
     }});
   };
   window.unlockDataset=id=>{
-    modal('解锁数据集',`<p class="st-sub">输入恢复口令；留空则使用已保存的密封密钥。</p><label for="st-unlock-pass">恢复口令</label><input id="st-unlock-pass" type="password" autocomplete="off"><div class="form-actions"><button type="button" class="btn" onclick="closeModal()">取消</button><button type="button" class="btn primary" id="st-unlock-run">解锁</button></div>`);
+    modal('解锁数据集',`<p class="st-sub">输入恢复密码；留空则使用已保存的密封密钥。</p><label for="st-unlock-pass">恢复密码</label><input id="st-unlock-pass" type="password" autocomplete="off"><div class="form-actions"><button type="button" class="btn" onclick="closeModal()">取消</button><button type="button" class="btn primary" id="st-unlock-run">解锁</button></div>`);
     const run=async()=>{ const btn=$('#st-unlock-run'); btn.disabled=true; btn.textContent='解锁中…'; try{ await api('/storage/datasets/'+encodeURIComponent(id)+'/unlock',{method:'POST',body:{passphrase:$('#st-unlock-pass').value||null}}); closeModal(); toast('数据集已解锁','ok'); await loadStorage({force:true}); }catch(e){ btn.disabled=false; btn.textContent='解锁'; showErr(e); } };
     $('#st-unlock-run').onclick=run;
     setTimeout(()=>$('#st-unlock-pass')?.focus(),30);
@@ -868,7 +868,7 @@
     const zfsOnly=fs==='zfs';
     const compOpts=fs==='zfs'?['lz4','zstd','gzip','off']:fs==='btrfs'?['zstd','lzo','zlib','off']:['off'];
     const compDefault=fs==='zfs'?'lz4':fs==='btrfs'?'zstd':'off';
-    modal('创建数据集',`${poolField}${prefix}<label for="cd-name">数据集名称${parentName?'（子路径）':''}</label><input id="cd-name" placeholder="documents" autocomplete="off"><div class="form-row"><div><label for="cd-quota">配额 ${fs==='ext4'?'（ext4 不支持）':'GB（0 不限）'}</label><input id="cd-quota" type="number" min="0" step="1" ${fs==='ext4'?'disabled':''}></div>${zfsOnly?`<div><label for="cd-reservation">保障预留 GB（0 不预留）</label><input id="cd-reservation" type="number" min="0" step="1"></div><div><label for="cd-refquota">引用配额 refquota GB（0 不限）</label><input id="cd-refquota" type="number" min="0" step="1"></div>`:''}<div><label for="cd-comp">压缩</label><select id="cd-comp">${compOpts.map(x=>`<option ${x===compDefault?'selected':''}>${x}</option>`).join('')}</select></div>${zfsOnly?'<div><label for="cd-rec">recordsize</label><select id="cd-rec"><option>128K</option><option>1M</option><option>64K</option></select></div>':''}</div>${zfsOnly?'<label class="st-check-line"><input type="checkbox" id="cd-enc"> 启用 ZFS 原生加密（AES-256-GCM）</label><div id="cd-pass-wrap" class="hidden"><label for="cd-pass">恢复口令（至少 8 位，务必离线保存）</label><input id="cd-pass" type="password" autocomplete="new-password"></div><label class="st-check-line"><input type="checkbox" id="cd-dedup"> 启用 ZFS 数据集去重（dedup=on）</label>':''}<label for="cd-comment">备注</label><input id="cd-comment"><div class="form-actions"><button type="button" class="btn primary" onclick="doCreateDataset()">创建</button></div>`);
+    modal('创建数据集',`${poolField}${prefix}<label for="cd-name">数据集名称${parentName?'（子路径）':''}</label><input id="cd-name" placeholder="documents" autocomplete="off"><div class="form-row"><div><label for="cd-quota">配额 ${fs==='ext4'?'（ext4 不支持）':'GB（0 不限）'}</label><input id="cd-quota" type="number" min="0" step="1" ${fs==='ext4'?'disabled':''}></div>${zfsOnly?`<div><label for="cd-reservation">保障预留 GB（0 不预留）</label><input id="cd-reservation" type="number" min="0" step="1"></div><div><label for="cd-refquota">引用配额 refquota GB（0 不限）</label><input id="cd-refquota" type="number" min="0" step="1"></div>`:''}<div><label for="cd-comp">压缩</label><select id="cd-comp">${compOpts.map(x=>`<option ${x===compDefault?'selected':''}>${x}</option>`).join('')}</select></div>${zfsOnly?'<div><label for="cd-rec">recordsize</label><select id="cd-rec"><option>128K</option><option>1M</option><option>64K</option></select></div>':''}</div>${zfsOnly?'<label class="st-check-line"><input type="checkbox" id="cd-enc"> 启用 ZFS 原生加密（AES-256-GCM）</label><div id="cd-pass-wrap" class="hidden"><label for="cd-pass">恢复密码（至少 8 位，务必离线保存）</label><input id="cd-pass" type="password" autocomplete="new-password"></div><label class="st-check-line"><input type="checkbox" id="cd-dedup"> 启用 ZFS 数据集去重（dedup=on）</label>':''}<label for="cd-comment">备注</label><input id="cd-comment"><div class="form-actions"><button type="button" class="btn primary" onclick="doCreateDataset()">创建</button></div>`);
     if($('#cd-enc')) $('#cd-enc').onchange=e=>$('#cd-pass-wrap').classList.toggle('hidden',!e.target.checked);
   };
   window.doCreateDataset=async()=>{
@@ -877,7 +877,7 @@
     const encrypted=checked('cd-enc'), parent=field('cd-parent'), child=field('cd-name').trim();
     const name=parent?`${parent}/${child}`:child;
     if(!child) return toast('填写数据集名称','err');
-    if(encrypted && ($('#cd-pass')?.value||'').length<8) return toast('恢复口令至少 8 位','err');
+    if(encrypted && ($('#cd-pass')?.value||'').length<8) return toast('恢复密码至少 8 位','err');
     const body={pool:poolName,name,quota_bytes:quotaGB>0?quotaGB*1073741824:null,compression:field('cd-comp'),comment:field('cd-comment')};
     if(fs==='zfs'){ Object.assign(body,{reservation_bytes:resGB>0?resGB*1073741824:null,refquota_bytes:refGB>0?refGB*1073741824:null,recordsize:field('cd-rec'),encrypted,passphrase:encrypted?$('#cd-pass').value:null,dedup:checked('cd-dedup')}); }
     try{ await api('/storage/datasets',{method:'POST',body}); closeModal(); toast(encrypted?'加密数据集已创建 · 默认锁定':'数据集已创建','ok'); await loadStorage({force:true}); }catch(e){showErr(e)}

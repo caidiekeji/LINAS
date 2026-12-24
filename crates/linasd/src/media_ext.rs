@@ -14,7 +14,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 fn popcount(mut v: u64) -> u32 { let mut n = 0; while v != 0 { v &= v - 1; n += 1; } n }
 
@@ -175,7 +175,7 @@ pub async fn share_album(State(state): State<AppState>, Extension(req): Extensio
     if owner != ctx.user.id && ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅相册所有者可共享")); }
     if !matches!(body.subject_type.as_str(), "user" | "group") || !matches!(body.permission.as_str(), "view" | "edit") { return Err(ApiError::field(trace, "subject_type", "subject_type 支持 user/group，permission 支持 view/edit")); }
     let exists: i64 = if body.subject_type == "user" { sqlx::query_scalar("SELECT COUNT(1) FROM users WHERE id = ? AND status = 'active'").bind(&body.subject_id).fetch_one(&state.pool).await.unwrap_or(0) } else { sqlx::query_scalar("SELECT COUNT(1) FROM groups WHERE id = ?").bind(&body.subject_id).fetch_one(&state.pool).await.unwrap_or(0) };
-    if exists == 0 { return Err(ApiError::field(trace, "subject_id", "共享对象不存在或已停用")); }
+    if exists == 0 { return Err(ApiError::field(trace, "subject_id", "共享内容不存在或已停用")); }
     let sid = new_id(); let now = iso_now();
     sqlx::query("INSERT INTO media_album_shares (id, album_id, subject_type, subject_id, permission, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(album_id, subject_type, subject_id) DO UPDATE SET permission = excluded.permission, updated_at = excluded.updated_at")
         .bind(&sid).bind(&id).bind(&body.subject_type).bind(&body.subject_id).bind(&body.permission).bind(&ctx.user.id).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;

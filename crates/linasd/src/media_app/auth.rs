@@ -263,7 +263,7 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, ExtensionR
         .bind(&username).fetch_optional(&state.pool).await.map_err(|error| { tracing::error!(error = %error, "load app login user failed"); ApiError::internal(&trace) })?;
     let Some(row) = row else {
         let _ = verify_blocking(req.password.clone(), dummy_hash().to_string()).await;
-        return Err(ApiError::unauthorized(&trace, "用户名或口令错误"));
+        return Err(ApiError::unauthorized(&trace, "用户名或密码错误"));
     };
     let user = row_user(&row);
     if user.status != "active" {
@@ -271,7 +271,7 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, ExtensionR
     }
     if let Some(locked_until) = row.get::<Option<String>, _>("locked_until") {
         if !is_expired(&locked_until) {
-            return Err(ApiError::new(&trace, StatusCode::TOO_MANY_REQUESTS, "LINAS-APP-AUTH-004", "登录尝试过多", "口令错误次数过多，请稍后再试"));
+            return Err(ApiError::new(&trace, StatusCode::TOO_MANY_REQUESTS, "LINAS-APP-AUTH-004", "登录尝试过多", "密码错误次数过多，请稍后再试"));
         }
     }
     let hash: String = row.get("password_hash");
@@ -282,7 +282,7 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, ExtensionR
         let _ = sqlx::query("UPDATE users SET failed_login_count = ?, locked_until = ?, updated_at = ? WHERE id = ?")
             .bind(failed).bind(&locked_until).bind(iso_now()).bind(&user.id).execute(&state.pool).await;
         tracing::warn!(app = state.config.kind.key(), username = %username, failed_attempts = failed, "app login failed");
-        return Err(ApiError::unauthorized(&trace, "用户名或口令错误"));
+        return Err(ApiError::unauthorized(&trace, "用户名或密码错误"));
     }
     let now = iso_now();
     let token = random_token(32);
@@ -349,7 +349,7 @@ pub async fn change_password(State(state): State<AppState>, ctx: AuthContext, Ex
         .map_err(|error| { tracing::error!(error = %error, "load app user password failed"); ApiError::internal(&trace) })?;
     let hash: String = row.get("password_hash");
     if !verify_blocking(req.current_password, hash).await {
-        return Err(ApiError::field(&trace, "current_password", "当前口令不正确"));
+        return Err(ApiError::field(&trace, "current_password", "当前密码不正确"));
     }
     validate_password(&req.new_password, &ctx.user.username, &ctx.user.display_name, &state.config.hostname).map_err(|e| ApiError::field(&trace, "new_password", e))?;
     let new_hash = hash_blocking(req.new_password).await.map_err(|error| { tracing::error!(error = %error, "hash app password failed"); ApiError::internal(&trace) })?;

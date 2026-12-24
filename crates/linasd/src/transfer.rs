@@ -16,7 +16,7 @@ const UPLOAD_TTL: i64 = 900;
 const RESERVATION_TTL: i64 = 86400;
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 fn clean_rel(path: &str, trace: &str) -> ApiResult<String> {
     let p = clean_relative(path).map_err(|e| ApiError::field(trace, "path", e))?;

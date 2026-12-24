@@ -227,9 +227,9 @@ fn valid_bundle_path(dir: &str) -> bool { !dir.is_empty() && (dir.starts_with("/
 pub struct PreflightReq { pub bundle_dir: String, pub current_password: String }
 pub async fn preflight(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<PreflightReq>) -> ApiResult<Json<Value>> {
     let t = &req.0; require_cap(&ctx, t, "system.manage")?;
-    if !matches!(ctx.effective_role, crate::auth::Role::Admin | crate::auth::Role::Owner) { return Err(ApiError::forbidden(t, "LINAS-AUTHZ-001", "仅管理员或所有者可执行更新预检")); }
+    if !matches!(ctx.effective_role, crate::auth::Role::Admin | crate::auth::Role::Owner) { return Err(ApiError::forbidden(t, "LINAS-AUTHZ-001", "仅管理员或所有者可执行更新前检查")); }
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
-    if hash.is_empty() || !crate::crypto::verify_password(&body.current_password, hash) { return Err(ApiError::new(t, StatusCode::FORBIDDEN, "LINAS-REAUTH-FAILED", "当前口令验证失败", "执行系统更新前必须输入当前账户口令确认")); }
+    if hash.is_empty() || !crate::crypto::verify_password(&body.current_password, hash) { return Err(ApiError::new(t, StatusCode::FORBIDDEN, "LINAS-REAUTH-FAILED", "当前密码验证失败", "执行系统更新前必须输入当前账户密码确认")); }
     let dir = body.bundle_dir.trim().trim_end_matches('/').to_string();
     if !valid_bundle_path(&dir) { return Err(ApiError::field(t, "bundle_dir", "更新包目录必须位于 /system-data/updates/ 或 /mnt/")); }
     let mut checks: Vec<Value> = Vec::new(); let mut blockers: Vec<String> = Vec::new();
@@ -300,9 +300,9 @@ pub async fn preflight(State(state): State<AppState>, Extension(req): Extension<
             loop { let n = file.read(&mut buf)?; if n == 0 { break; } hasher.update(&buf[..n]); }
             Ok(hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect())
         }).await.unwrap_or(Err(std::io::Error::other("hash task failed")));
-        match actual { Ok(v) if v.eq_ignore_ascii_case(&expected) => check("载荷 SHA-256", true, "根镜像 SHA-256 与 manifest 一致".into(), &mut blockers, &mut checks), Ok(_) => check("载荷 SHA-256", false, "根镜像 SHA-256 与 manifest 不一致".into(), &mut blockers, &mut checks), Err(_) => check("载荷 SHA-256", false, "无法读取根镜像计算 SHA-256".into(), &mut blockers, &mut checks) }
+        match actual { Ok(v) if v.eq_ignore_ascii_case(&expected) => check("更新包内容 SHA-256", true, "根镜像 SHA-256 与 manifest 一致".into(), &mut blockers, &mut checks), Ok(_) => check("更新包内容 SHA-256", false, "根镜像 SHA-256 与 manifest 不一致".into(), &mut blockers, &mut checks), Err(_) => check("更新包内容 SHA-256", false, "无法读取根镜像计算 SHA-256".into(), &mut blockers, &mut checks) }
     }
-    if !blockers.is_empty() { return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-PREFLIGHT", "更新预检未通过", blockers.join("；"))); }
+    if !blockers.is_empty() { return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-PREFLIGHT", "更新前检查未通过", blockers.join("；"))); }
     let running_vms: Vec<String> = sqlx::query_scalar("SELECT name FROM vms WHERE state IN ('running','paused')").fetch_all(&state.pool).await.unwrap_or_default();
     let running_apps: Vec<String> = sqlx::query_scalar("SELECT name FROM apps WHERE enabled=1").fetch_all(&state.pool).await.unwrap_or_default();
     let token = new_id(); let expires_ms = chrono::Utc::now().timestamp_millis() + 10 * 60 * 1000;
@@ -311,7 +311,7 @@ pub async fn preflight(State(state): State<AppState>, Extension(req): Extension<
     Ok(Json(json!({
         "preflight_token": token, "expires_in_seconds": 600, "version": version, "from_version": current_version(), "bundle_dir": dir,
         "target_slot": target_slot, "requires_reboot": true, "stop_apps": running_apps, "stop_vms": running_vms, "estimated_downtime_seconds": 180,
-        "checks": checks, "signature_valid": signature_valid, "note": "预检已完成验签与载荷 SHA-256 校验；安装时仍会再次校验"
+        "checks": checks, "signature_valid": signature_valid, "note": "预检查已完成验签与更新包内容 SHA-256 校验；安装时仍会再次校验"
     })))
 }
 
@@ -344,14 +344,14 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
     if body.skip_config_snapshot && ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅所有者可跳过更新前配置快照")); }
     if !body.internal_bypass {
         let token = body.preflight_token.as_deref().unwrap_or("").trim();
-        if token.is_empty() { return Err(ApiError::new(trace, StatusCode::PRECONDITION_REQUIRED, "LINAS-UPDATE-PREFLIGHT-REQUIRED", "需要先完成更新预检", "请先调用更新预检并凭预检 token 在 10 分钟内确认安装")); }
+        if token.is_empty() { return Err(ApiError::new(trace, StatusCode::PRECONDITION_REQUIRED, "LINAS-UPDATE-PREFLIGHT-REQUIRED", "需要先完成更新前检查", "请先调用更新前检查并凭预检查 token 在 10 分钟内确认安装")); }
         let entry = { let mut p = lock_m(&PREFLIGHTS); p.remove(token) };
-        let entry = entry.ok_or_else(|| ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-PREFLIGHT-TOKEN", "更新预检 token 无效或已使用", "请重新执行预检"))?;
-        if entry.expires_ms <= chrono::Utc::now().timestamp_millis() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-PREFLIGHT-TOKEN", "更新预检已过期", "预检 token 有效期为 10 分钟，请重新执行预检")); }
-        if entry.user_id != ctx.user.id { return Err(ApiError::forbidden(trace, "LINAS-UPDATE-PREFLIGHT-TOKEN", "更新预检 token 不属于当前用户")); }
+        let entry = entry.ok_or_else(|| ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-PREFLIGHT-TOKEN", "更新前检查 token 无效或已使用", "请重新执行检查"))?;
+        if entry.expires_ms <= chrono::Utc::now().timestamp_millis() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-PREFLIGHT-TOKEN", "更新前检查已过期", "预检查 token 有效期为 10 分钟，请重新执行检查")); }
+        if entry.user_id != ctx.user.id { return Err(ApiError::forbidden(trace, "LINAS-UPDATE-PREFLIGHT-TOKEN", "更新前检查 token 不属于当前用户")); }
         let submitted = body.bundle_dir.as_deref().unwrap_or("").trim().trim_end_matches('/');
-        if submitted != entry.bundle_dir { return Err(ApiError::field(trace, "bundle_dir", "安装包路径与预检时的路径不一致，请重新预检")); }
-        if !entry.version.is_empty() && body.version.as_deref().is_some_and(|v| !v.is_empty() && v != entry.version) { return Err(ApiError::field(trace, "version", "版本与预检结果不一致")); }
+        if submitted != entry.bundle_dir { return Err(ApiError::field(trace, "bundle_dir", "安装包路径与预检查时的路径不一致，请重新检查")); }
+        if !entry.version.is_empty() && body.version.as_deref().is_some_and(|v| !v.is_empty() && v != entry.version) { return Err(ApiError::field(trace, "version", "版本与检查结果不一致")); }
     }
     let pubkey = "/etc/linas/update.pub";
     if !Path::new(pubkey).is_file() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-NO-KEY", "更新通道未配置签名公钥", "缺少 /etc/linas/update.pub，拒绝安装未签名更新")); }

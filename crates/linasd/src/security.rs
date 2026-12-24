@@ -34,13 +34,13 @@ impl Drop for DiagBusyGuard { fn drop(&mut self) { DIAG_BUSY.store(false, Orderi
 fn diag_redact_checked(text: &str, trace: &str) -> ApiResult<String> {
     let redacted = redact_diagnostic_text(text);
     if redacted.contains("PRIVATE KEY-----") || redacted.to_ascii_lowercase().contains("password=secret") {
-        return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-DIAG-SANITIZE", "敏感内容清洗失败", "诊断包检测到未脱敏的密钥或口令，已中止生成"));
+        return Err(ApiError::new(trace, StatusCode::INTERNAL_SERVER_ERROR, "LINAS-DIAG-SANITIZE", "敏感内容清洗失败", "诊断包检测到未脱敏的密钥或密码，已中止生成"));
     }
     Ok(redacted)
 }
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 // ---------- API tokens ----------
 

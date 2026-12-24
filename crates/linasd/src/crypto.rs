@@ -124,7 +124,7 @@ pub fn hash_password(password: &str) -> Result<String, String> {
     argon2()
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
-        .map_err(|_| "口令哈希失败".to_string())
+        .map_err(|_| "密码哈希失败".to_string())
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {
@@ -210,17 +210,17 @@ pub fn validate_password(
 ) -> Result<(), String> {
     let count = password.chars().count();
     if !(10..=128).contains(&count) {
-        return Err("口令长度必须为 10–128 个字符".into());
+        return Err("密码长度必须为 10–128 个字符".into());
     }
     let lower = password.to_lowercase();
     if lower == username.to_lowercase()
         || lower == display_name.to_lowercase()
         || lower == hostname.to_lowercase()
     {
-        return Err("口令不得等于用户名、显示名或主机名".into());
+        return Err("密码不得等于用户名、显示名或主机名".into());
     }
     if weak_passwords().contains(lower.as_str()) {
-        return Err("口令位于常见弱口令列表中，请更换".into());
+        return Err("密码位于常见弱密码列表中，请更换".into());
     }
     Ok(())
 }

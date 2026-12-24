@@ -20,7 +20,7 @@ use crate::{
 
 type HmacSha256 = Hmac<Sha256>;
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 
 
@@ -636,7 +636,7 @@ pub async fn baseline(State(state): State<AppState>, Extension(req): Extension<R
     checks.push(json!({"id": "snapshot_policies", "title": "至少配置一个启用的快照策略", "status": snap_policies > 0, "detail": format!("{snap_policies} 个启用快照策略")}));
     let docker_conf = tokio::fs::read_to_string("/etc/docker/daemon.json").await.unwrap_or_default();
     let live_restore = docker_conf.contains("live-restore") && !docker_conf.contains("\"live-restore\": false") && !docker_conf.contains("\"live-restore\":false");
-    checks.push(json!({"id": "docker_live_restore", "title": "容器守护进程启用 live-restore", "status": live_restore, "detail": if live_restore { "live-restore 已启用" } else { "未检测到 live-restore 配置" }}));
+    checks.push(json!({"id": "docker_live_restore", "title": "容器后台服务启用 live-restore", "status": live_restore, "detail": if live_restore { "live-restore 已启用" } else { "未检测到 live-restore 配置" }}));
     let redirect = tokio::fs::read_to_string("/etc/nginx/linas/https-redirect.inc").await.unwrap_or_default();
     checks.push(json!({"id": "https_redirect", "title": "HTTP 自动跳转 HTTPS 已启用", "status": !redirect.trim().is_empty(), "detail": "/etc/nginx/linas/https-redirect.inc"}));
     let tls_key_ok = tokio::fs::metadata("/etc/nginx/tls/linas.key").await.is_ok();
@@ -1129,8 +1129,8 @@ pub async fn retire_disk(State(state): State<AppState>, Extension(req): Extensio
     if !matches!(body.method.as_str(), "overwrite" | "sed-crypto") { return Err(ApiError::field(trace, "method", "擦除方式只允许 overwrite 或 sed-crypto")); }
     if body.confirm != format!("RETIRE {disk}") { return Err(ApiError::field(trace, "confirm", format!("确认文本必须为 RETIRE {disk}"))); }
     let owner = sqlx::query("SELECT auth_source, status, password_hash FROM users WHERE id = ?").bind(&ctx.user.id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace))?.ok_or_else(|| ApiError::auth_error(trace, "LINAS-AUTH-001", "当前用户不存在"))?;
-    if row_str(&owner, "auth_source") != "local" || row_str(&owner, "status") != "active" || row_str(&owner, "password_hash").is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RETIRE-PASSWORD", "需要本地 Owner 口令确认", "目录账户或未设置口令的账户不能执行介质退役")); }
-    if !crate::crypto::verify_password(&body.password, &row_str(&owner, "password_hash")) { return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "Owner 口令错误")); }
+    if row_str(&owner, "auth_source") != "local" || row_str(&owner, "status") != "active" || row_str(&owner, "password_hash").is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-RETIRE-PASSWORD", "需要本地 Owner 密码确认", "目录账户或未设置密码的账户不能执行介质退役")); }
+    if !crate::crypto::verify_password(&body.password, &row_str(&owner, "password_hash")) { return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "Owner 密码错误")); }
     if !tokio::fs::metadata(format!("/sys/block/{disk}")).await.is_ok() { return Err(ApiError::field(trace, "disk", "目标磁盘不存在")); }
     let serial = tokio::fs::read_to_string(format!("/sys/block/{disk}/device/serial")).await.or_else(|_| std::fs::read_to_string(format!("/sys/block/{disk}/serial"))).unwrap_or_default().trim().chars().take(128).collect::<String>();
     let lsblk = crate::nas_common::priv_exec(&state, "lsblk", &["-J".into(), "-b".into(), "-o".into(), "NAME,SIZE,TYPE,MOUNTPOINTS,FSTYPE".into(), "--".into(), format!("/dev/{disk}")], None, trace).await?;

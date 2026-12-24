@@ -432,7 +432,7 @@ pub async fn delete_firewall_rule(State(state): State<AppState>, Extension(req):
     let trace = &req.0;
     require_cap(&ctx, trace, "network.manage")?;
     let res = sqlx::query("DELETE FROM firewall_rules WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "防火墙规则不存在")); }
+    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "防火墙规则不存在")); }
     apply_firewall(&state, trace).await?;
     audit_action(&state, &headers, &ctx, "network.firewall.delete", "firewall_rule", Some(&id), json!({})).await;
     Ok(Json(json!({"deleted": true, "id": id})))
@@ -461,7 +461,7 @@ fn validate_firewall_fields(name: &str, family: &str, action: &str, protocol: &s
 
 pub async fn update_firewall_rule(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<FirewallPatch>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
-    let row = sqlx::query("SELECT name, family, action, protocol, port_start, port_end, source, enabled, priority FROM firewall_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "防火墙规则不存在"))?;
+    let row = sqlx::query("SELECT name, family, action, protocol, port_start, port_end, source, enabled, priority FROM firewall_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "防火墙规则不存在"))?;
     let name = body.name.unwrap_or_else(|| row_str(&row, "name"));
     let family = body.family.unwrap_or_else(|| row_str(&row, "family"));
     let action = body.action.unwrap_or_else(|| row_str(&row, "action"));
@@ -550,7 +550,7 @@ pub async fn delete_forward(State(state): State<AppState>, Extension(req): Exten
     let trace = &req.0;
     require_cap(&ctx, trace, "network.manage")?;
     let res = sqlx::query("DELETE FROM port_forwards WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "端口转发规则不存在")); }
+    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "端口转发规则不存在")); }
     apply_firewall(&state, trace).await?;
     audit_action(&state, &headers, &ctx, "network.forward.delete", "port_forward", Some(&id), json!({})).await;
     Ok(Json(json!({"deleted": true, "id": id})))
@@ -682,7 +682,7 @@ pub struct ProxyPatch {
 
 pub async fn update_proxy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<ProxyPatch>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
-    let row = sqlx::query("SELECT hostname, upstream, tls, enabled, active, access_cidrs_json, custom_headers_json FROM proxy_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "反向代理规则不存在"))?;
+    let row = sqlx::query("SELECT hostname, upstream, tls, enabled, active, access_cidrs_json, custom_headers_json FROM proxy_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "反向代理规则不存在"))?;
     let hostname = body.hostname.map(|h| h.trim().to_ascii_lowercase()).unwrap_or_else(|| row_str(&row, "hostname"));
     if !valid_hostname(&hostname) { return Err(ApiError::field(trace, "hostname", "主机名必须是合法域名")); }
     let upstream = validate_upstream(body.upstream.as_deref().unwrap_or(&row_str(&row, "upstream"))).map_err(|e| ApiError::field(trace, "upstream", e))?;
@@ -706,7 +706,7 @@ pub async fn update_proxy(State(state): State<AppState>, Extension(req): Extensi
 
 pub async fn test_proxy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
-    let row = sqlx::query("SELECT hostname, upstream FROM proxy_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "反向代理规则不存在"))?;
+    let row = sqlx::query("SELECT hostname, upstream FROM proxy_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "反向代理规则不存在"))?;
     let host = row_str(&row, "hostname"); let upstream = row_str(&row, "upstream");
     let probe_url = format!("{upstream}/");
     let out = priv_exec(&state, "curl", &["-sS".into(), "-o".into(), "/dev/null".into(), "-w".into(), "%{http_code}".into(), "--max-time".into(), "5".into(), "--resolve".into(), format!("{host}:443:127.0.0.1"), probe_url.clone()], None, trace).await;
@@ -731,7 +731,7 @@ pub async fn test_proxy(State(state): State<AppState>, Extension(req): Extension
 pub async fn activate_proxy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
     let res = sqlx::query("UPDATE proxy_rules SET enabled = 1, active = 1, updated_at = ? WHERE id = ?").bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "反向代理规则不存在")); }
+    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "反向代理规则不存在")); }
     apply_proxies(&state, trace).await?;
     audit_action(&state, &headers, &ctx, "network.proxy.activate", "proxy_rule", Some(&id), json!({})).await;
     Ok(Json(json!({"id": id, "active": true})))
@@ -740,7 +740,7 @@ pub async fn activate_proxy(State(state): State<AppState>, Extension(req): Exten
 pub async fn deactivate_proxy(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
     let res = sqlx::query("UPDATE proxy_rules SET active = 0, updated_at = ? WHERE id = ?").bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "反向代理规则不存在")); }
+    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "反向代理规则不存在")); }
     apply_proxies(&state, trace).await?;
     audit_action(&state, &headers, &ctx, "network.proxy.deactivate", "proxy_rule", Some(&id), json!({})).await;
     Ok(Json(json!({"id": id, "active": false})))
@@ -750,7 +750,7 @@ pub async fn delete_proxy(State(state): State<AppState>, Extension(req): Extensi
     let trace = &req.0;
     require_cap(&ctx, trace, "network.manage")?;
     let res = sqlx::query("DELETE FROM proxy_rules WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "反向代理规则不存在")); }
+    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "反向代理规则不存在")); }
     apply_proxies(&state, trace).await?;
     audit_action(&state, &headers, &ctx, "network.proxy.delete", "proxy_rule", Some(&id), json!({})).await;
     Ok(Json(json!({"deleted": true, "id": id})))
@@ -933,7 +933,7 @@ pub async fn webdav_auth(State(state): State<AppState>, Extension(req): Extensio
     let Some(user) = user else { return unauthorized(); };
     if user.try_get::<String, _>("status").unwrap_or_default() != "active" { return unauthorized(); }
     let user_id = user.try_get::<String, _>("id").unwrap_or_default();
-    // WebDAV 只接受“用户名 + API Token（files.use）”，不传输账户口令。
+    // WebDAV 只接受“用户名 + API Token（files.use）”，不传输账户密码。
     let policy = match crate::policy::load(&state.pool).await { Ok(p) => p, Err(_) => return ApiError::internal(trace).into_response() };
     if !policy.api_token_enabled { return (StatusCode::FORBIDDEN, "管理员已禁用 API 令牌").into_response(); }
     let token_hash = crate::crypto::sha256(password.as_bytes());
@@ -1319,7 +1319,7 @@ pub async fn wifi_connect(State(state): State<AppState>, Extension(req): Extensi
     if !matches!(body.security.as_str(), "WPA2" | "WPA3" | "WPA2-WPA3") { return Err(ApiError::field(trace, "security", "安全类型允许 WPA2、WPA3 或 WPA2-WPA3")); }
     let pw_len = body.password.len();
     let is_hex64 = pw_len == 64 && body.password.chars().all(|c| c.is_ascii_hexdigit());
-    if !is_hex64 && !(8..=63).contains(&pw_len) || body.password.chars().any(|c| !c.is_ascii() || c.is_control()) { return Err(ApiError::field(trace, "password", "Wi-Fi 口令必须为 8–63 位 ASCII 或 64 位十六进制")); }
+    if !is_hex64 && !(8..=63).contains(&pw_len) || body.password.chars().any(|c| !c.is_ascii() || c.is_control()) { return Err(ApiError::field(trace, "password", "Wi-Fi 密码必须为 8–63 位 ASCII 或 64 位十六进制")); }
     let snapshot = snapshot_network(&state, trace).await?;
     let escaped_ssid = body.ssid.replace('\\', "\\\\").replace('"', "\\\"");
     let escaped_psk = body.password.replace('\\', "\\\\").replace('"', "\\\"");

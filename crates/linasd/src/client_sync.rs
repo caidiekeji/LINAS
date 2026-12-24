@@ -25,7 +25,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 fn validate_local_path(raw: &str, trace: &str) -> ApiResult<String> {
     let p = raw.trim();
@@ -641,7 +641,7 @@ fn generic_target_script_lines(target_kind: &str, config: &Value, password: &str
         _ => return Err("不支持的备份目标类型".into()),
     }
     env.push(format!("RESTIC_PASSWORD={password}"));
-    if env.iter().any(|line| line.contains('\n') || line.contains('\r') || line.contains('\0')) { return Err("仓库配置或口令包含非法换行字符".into()); }
+    if env.iter().any(|line| line.contains('\n') || line.contains('\r') || line.contains('\0')) { return Err("仓库配置或密码包含非法换行字符".into()); }
     let _ = shell;
     Ok((env, repo_args, pre))
 }
@@ -716,7 +716,7 @@ pub async fn compliance(State(state): State<AppState>, Extension(req): Extension
         json!({"key": "copies", "title": "至少 3 份数据副本", "ok": copies >= 3, "detail": format!("当前检测到 {copies} 份具备成功记录或已启用的副本（备份目标 {successful_targets}，云同步 {cloud_jobs}，复制任务 {replication_on}）")}),
         json!({"key": "media", "title": "至少 2 种不同介质/位置", "ok": media_classes.len() >= 2, "detail": format!("当前介质/位置类型：{}", if media_classes.is_empty() { "无".to_string() } else { media_classes.iter().cloned().collect::<Vec<_>>().join("、") })}),
         json!({"key": "offsite", "title": "至少 1 份异地副本", "ok": remote_copy, "detail": if remote_copy { "已检测到成功的远端备份目标、云同步或异地复制" } else { "尚无成功的远端备份目标（S3/SFTP/WebDAV）、云同步或异地复制成功记录" }}),
-        json!({"key": "encryption", "title": "备份加密", "ok": successful_targets > 0, "detail": "restic 备份仓库使用加密存储；请妥善保管仓库口令"}),
+        json!({"key": "encryption", "title": "备份加密", "ok": successful_targets > 0, "detail": "restic 备份仓库使用加密存储；请妥善保管仓库密码"}),
         json!({"key": "immutable", "title": "不可变/防勒索保护", "ok": immutable_snapshots > 0, "detail": format!("当前 {immutable_snapshots}/{total_snapshots} 个快照启用了 WORM 不可变保护")}),
         json!({"key": "restore", "title": "具备恢复记录", "ok": successful_targets > 0, "detail": if successful_targets > 0 { "可在数据保护中通过备份目标快照执行恢复" } else { "尚无成功备份，无法验证恢复链路" }}),
     ];

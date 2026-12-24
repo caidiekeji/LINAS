@@ -16,7 +16,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 fn dir_err(trace: &str, code: &str, title: &str, detail: impl Into<String>) -> ApiError {
     ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, code, title, detail)
 }
@@ -201,8 +201,8 @@ pub async fn get_directory(State(state): State<AppState>, Extension(req): Extens
 pub async fn test_directory(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, NasJson(body): NasJson<DirectoryConfigReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
     if !matches!(ctx.effective_role.as_str(), "owner" | "admin") { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "只有管理员可以测试目录连接")); }
-    let password = match body.bind_password.clone() { Some(p) if !p.is_empty() => p, _ => { let Some(row) = load_binding_raw(&state, trace).await? else { return Err(ApiError::field(trace, "bind_password", "必须提供绑定口令")); }; state.master_key.open(&row_str(&row, "bind_password_enc")).ok().and_then(|b| String::from_utf8(b).ok()).ok_or_else(|| internal(trace))? } };
-    if password.len() > 512 { return Err(ApiError::field(trace, "bind_password", "口令过长")); }
+    let password = match body.bind_password.clone() { Some(p) if !p.is_empty() => p, _ => { let Some(row) = load_binding_raw(&state, trace).await? else { return Err(ApiError::field(trace, "bind_password", "必须提供绑定密码")); }; state.master_key.open(&row_str(&row, "bind_password_enc")).ok().and_then(|b| String::from_utf8(b).ok()).ok_or_else(|| internal(trace))? } };
+    if password.len() > 512 { return Err(ApiError::field(trace, "bind_password", "密码过长")); }
     let ca_pem = match &body.ca_pem { Some(p) => p.clone(), None => { let row = load_binding_raw(&state, trace).await?; match row { Some(r) if row_str(&r, "ca_pem_path").starts_with("/etc/linas/") => tokio::fs::read_to_string(row_str(&r, "ca_pem_path")).await.unwrap_or_default(), _ => String::new() } } };
     if ca_pem.len() > 256 * 1024 { return Err(ApiError::field(trace, "ca_pem", "CA 证书文件过大")); }
     let cfg = DirCfg::from_req(&body, password, ca_pem).map_err(|mut e| { e.detail = format!("{}：{}", e.title, e.detail); e })?;
@@ -227,7 +227,7 @@ pub async fn save_directory(State(state): State<AppState>, Extension(req): Exten
     if !matches!(ctx.effective_role.as_str(), "owner" | "admin") { return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "只有管理员可以配置目录绑定")); }
     if body.role_mappings.as_ref().is_some_and(|m| !m.is_empty()) && ctx.effective_role.as_str() != "owner" { return Err(ApiError::forbidden(trace, "LINAS-OWNER-REQUIRED", "只有所有者可以配置目录组角色映射")); }
     let existing = load_binding_raw(&state, trace).await?;
-    let password = match body.bind_password.clone() { Some(p) if !p.is_empty() => p, _ => { let Some(row) = &existing else { return Err(ApiError::field(trace, "bind_password", "必须提供绑定口令")); }; state.master_key.open(&row_str(row, "bind_password_enc")).ok().and_then(|b| String::from_utf8(b).ok()).ok_or_else(|| internal(trace))? } };
+    let password = match body.bind_password.clone() { Some(p) if !p.is_empty() => p, _ => { let Some(row) = &existing else { return Err(ApiError::field(trace, "bind_password", "必须提供绑定密码")); }; state.master_key.open(&row_str(row, "bind_password_enc")).ok().and_then(|b| String::from_utf8(b).ok()).ok_or_else(|| internal(trace))? } };
     let ca_pem = match &body.ca_pem { Some(p) if !p.trim().is_empty() => p.clone(), _ => match &existing { Some(r) if row_str(r, "ca_pem_path").starts_with("/etc/linas/") => tokio::fs::read_to_string(row_str(r, "ca_pem_path")).await.unwrap_or_default(), _ => String::new() } };
     let cfg = DirCfg::from_req(&body, password.clone(), ca_pem.clone()).map_err(|mut e| { e.detail = format!("{}：{}", e.title, e.detail); e })?;
     let digest = cfg_digest(&cfg);
@@ -447,10 +447,10 @@ pub async fn authenticate_directory(state: &AppState, username: &str, password: 
         }
     };
     let entry = entries.into_iter().find(|e| attrs_get(e, &cfg.username_attr).is_some_and(|u| u.eq_ignore_ascii_case(username)));
-    let Some(entry) = entry else { let _ = ldap.unbind().await; return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "用户名或口令错误")); };
+    let Some(entry) = entry else { let _ = ldap.unbind().await; return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "用户名或密码错误")); };
     let bind_res = ldap.simple_bind(&entry.dn, password).await;
     let _ = ldap.unbind().await;
-    match bind_res { Ok(r) => { if r.rc != 0 { return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "用户名或口令错误")); } }, Err(_) => return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "用户名或口令错误")), }
+    match bind_res { Ok(r) => { if r.rc != 0 { return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "用户名或密码错误")); } }, Err(_) => return Err(ApiError::auth_error(trace, "LINAS-AUTH-001", "用户名或密码错误")), }
     let external_id = attrs_get(&entry, "entryUUID").or_else(|| attrs_get(&entry, "objectGUID")).unwrap_or_else(|| entry.dn.to_lowercase());
     let display_name = attrs_get(&entry, &cfg.display_name_attr).unwrap_or_else(|| username.to_string());
     let mapped: Option<(String,)> = sqlx::query_as("SELECT user_id FROM directory_users WHERE binding_id = ? AND (external_id = ? OR username = ?)").bind(&id).bind(&external_id).bind(username).fetch_optional(&state.pool).await.unwrap_or(None);
@@ -470,7 +470,7 @@ pub async fn authenticate_directory(state: &AppState, username: &str, password: 
             .bind(&id).bind(&external_id).bind(&uid).bind(username).bind(&display_name).bind(&entry.dn).bind(&now).execute(&state.pool).await.ok();
         uid
     };
-    let user = crate::auth::load_user_by_id(&state.pool, &uid).await.map_err(|_| dberr(trace))?.ok_or_else(|| ApiError::auth_error(trace, "LINAS-AUTH-001", "用户名或口令错误"))?;
+    let user = crate::auth::load_user_by_id(&state.pool, &uid).await.map_err(|_| dberr(trace))?.ok_or_else(|| ApiError::auth_error(trace, "LINAS-AUTH-001", "用户名或密码错误"))?;
     let now = iso_now(); let _ = sqlx::query("UPDATE directory_bindings SET status = 'connected', last_error = NULL, updated_at = ? WHERE id = ?").bind(&now).bind(&id).execute(&state.pool).await;
     Ok(Some(user))
 }

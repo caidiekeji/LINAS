@@ -23,7 +23,7 @@ use crate::{
 const ZFS_BINARY_PRESENT: &str = "zfs";
 
 fn not_found(trace_id: &str, what: &str) -> ApiError {
-    ApiError::new(trace_id, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在"))
+    ApiError::new(trace_id, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在"))
 }
 
 fn conflict(trace_id: &str, detail: impl Into<String>) -> ApiError {
@@ -1345,7 +1345,7 @@ pub async fn create_dataset(
     let id = new_id();
     let key_path = format!("/run/linas/zfs-key-{id}.key");
     let (key_enc, mut locked) = if body.encrypted {
-        let pass = body.passphrase.clone().filter(|v| v.len() >= 8).ok_or_else(|| ApiError::field(trace, "passphrase", "加密数据集必须提供至少 8 位恢复口令"))?;
+        let pass = body.passphrase.clone().filter(|v| v.len() >= 8).ok_or_else(|| ApiError::field(trace, "passphrase", "加密数据集必须提供至少 8 位恢复密码"))?;
         let sealed = state.master_key.seal(pass.as_bytes()).map_err(|_| ApiError::internal(trace))?;
         (Some(sealed), true)
     } else { (None, false) };
@@ -1643,14 +1643,14 @@ pub async fn release_snapshot(State(state): State<AppState>, Extension(req): Ext
     if !hold && !immutable { return Err(conflict(trace, "该快照未设置保护")); }
     let full = format!("{}@{}", sc.zfs, sc.name);
     if hold {
-        if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::new(trace, StatusCode::FORBIDDEN, "LINAS-OWNER-REQUIRED", "仅所有者可提前解除", "提前解除保护快照需要 Owner 账户完成口令与 MFA 验证")); }
+        if ctx.effective_role != crate::auth::Role::Owner { return Err(ApiError::new(trace, StatusCode::FORBIDDEN, "LINAS-OWNER-REQUIRED", "仅所有者可提前解除", "提前解除保护快照需要 Owner 账户完成密码与 MFA 验证")); }
         if body.confirm != "RELEASE" { return Err(ApiError::field(trace, "confirm", "确认文本必须为 RELEASE")); }
         let reason = body.reason.trim();
         if reason.chars().count() < 4 { return Err(ApiError::field(trace, "reason", "提前解除原因至少 4 个字符")); }
-        if body.current_password.is_empty() { return Err(ApiError::field(trace, "current_password", "请输入当前账户口令")); }
+        if body.current_password.is_empty() { return Err(ApiError::field(trace, "current_password", "请输入当前账户密码")); }
         let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?").bind(&ctx.user.id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
         if !hash.as_deref().map(|h| crate::crypto::verify_password(&body.current_password, h)).unwrap_or(false) {
-            return Err(ApiError::field(trace, "current_password", "当前账户口令不正确"));
+            return Err(ApiError::field(trace, "current_password", "当前账户密码不正确"));
         }
         if !ctx.user.mfa_methods.is_empty() {
             let fresh = ctx.session.mfa_verified_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| Utc::now().signed_duration_since(d.with_timezone(&Utc)) <= ChronoDuration::minutes(5)).unwrap_or(false);
@@ -1670,7 +1670,7 @@ pub async fn release_snapshot(State(state): State<AppState>, Extension(req): Ext
                     }
                 }
             }
-            if !mfa_ok { return Err(ApiError::new(trace, StatusCode::FORBIDDEN, "LINAS-MFA-REQUIRED", "需要 MFA 验证", "请输入当前 TOTP 动态码，或先调用 /auth/reverify 完成 MFA 重验")); }
+            if !mfa_ok { return Err(ApiError::new(trace, StatusCode::FORBIDDEN, "LINAS-MFA-REQUIRED", "需要 MFA 验证", "请输入当前 TOTP 动态码，或先调用 /auth/reverify 完成 MFA 二次验证")); }
         }
         let now = iso_now();
         sqlx::query("UPDATE storage_snapshots SET hold = 0, hold_until = NULL, updated_at = ? WHERE id = ?").bind(&now).bind(&sc.id).execute(&state.pool).await.map_err(|_| ApiError::internal(trace))?;

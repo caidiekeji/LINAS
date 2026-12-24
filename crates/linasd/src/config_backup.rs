@@ -18,13 +18,13 @@ use sqlx::Row;
 use crate::{AppState, error::{ApiError, ApiResult}, nas_common::{NasJson, audit_action, iso_now, new_id, priv_exec, require_cap, row_opt_str, row_str}, request_id::RequestId};
 
 fn internal(t: &str) -> ApiError { ApiError::internal(t) }
-fn nf(t: &str, what: &str) -> ApiError { ApiError::new(t, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(t: &str, what: &str) -> ApiError { ApiError::new(t, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 fn owner_required(t: &str) -> ApiError { ApiError::new(t, StatusCode::FORBIDDEN, "LINAS-OWNER-REQUIRED", "仅所有者可执行", "该操作仅 Owner 可执行") }
 fn check_owner(ctx: &crate::auth::AuthContext, t: &str) -> ApiResult<()> { if ctx.effective_role != crate::auth::Role::Owner { return Err(owner_required(t)); } Ok(()) }
 fn verify_current_password(ctx: &crate::auth::AuthContext, password: &str, t: &str) -> ApiResult<()> {
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
     if hash.is_empty() || !crate::crypto::verify_password(password, hash) {
-        return Err(ApiError::new(t, StatusCode::UNAUTHORIZED, "LINAS-REAUTH-FAILED", "身份复核失败", "当前账户口令不正确"));
+        return Err(ApiError::new(t, StatusCode::UNAUTHORIZED, "LINAS-REAUTH-FAILED", "身份复核失败", "当前账户密码不正确"));
     }
     Ok(())
 }
@@ -68,11 +68,11 @@ fn decrypt_envelope(v: &Value, pass: &str) -> Result<Vec<u8>, String> {
     if legacy {
         // 兼容旧版导出的配置包（debian 升级前备份）
         let cipher = ChaCha20Poly1305::new((&key).into());
-        cipher.decrypt(nonce.as_slice().into(), Payload { msg: &ct, aad: b"linas-config-v1" }).map_err(|_| "口令错误或备份文件已被篡改".to_string())
+        cipher.decrypt(nonce.as_slice().into(), Payload { msg: &ct, aad: b"linas-config-v1" }).map_err(|_| "密码错误或备份文件已被篡改".to_string())
     } else {
         let cipher = <Aes256Gcm as AesKeyInit>::new((&key).into());
         let n: [u8; 12] = nonce.as_slice().try_into().map_err(|_| "nonce 长度无效")?;
-        AesAead::decrypt(&cipher, (&n).into(), AesPayload { msg: &ct, aad: b"linas-config-v2" }).map_err(|_| "口令错误或备份文件已被篡改".to_string())
+        AesAead::decrypt(&cipher, (&n).into(), AesPayload { msg: &ct, aad: b"linas-config-v2" }).map_err(|_| "密码错误或备份文件已被篡改".to_string())
     }
 }
 
@@ -115,7 +115,7 @@ pub async fn export_config(State(state): State<AppState>, Extension(req): Extens
     let name = body.name.trim();
     if name.is_empty() || name.chars().count() > 64 { return Err(ApiError::field(t, "name", "名称长度必须为 1–64")); }
     verify_current_password(&ctx, &body.current_password, t)?;
-    if body.include_sensitive { check_owner(&ctx, t)?; let p = body.passphrase.as_deref().unwrap_or(""); if p.chars().count() < 12 { return Err(ApiError::field(t, "passphrase", "含敏感项的备份口令至少 12 位")); } }
+    if body.include_sensitive { check_owner(&ctx, t)?; let p = body.passphrase.as_deref().unwrap_or(""); if p.chars().count() < 12 { return Err(ApiError::field(t, "passphrase", "含敏感项的备份密码至少 12 位")); } }
     let (doc, omitted) = build_export(&state, body.include_sensitive).await.map_err(|_| internal(t))?;
     let plain = serde_json::to_vec(&doc).map_err(|_| internal(t))?;
     if plain.len() > 100 * 1024 * 1024 { return Err(ApiError::new(t, StatusCode::PAYLOAD_TOO_LARGE, "LINAS-CONFIG-TOO-LARGE", "配置备份过大", "配置备份超过 100 MiB")); }
@@ -203,7 +203,7 @@ fn decode_backup(content_base64: &str, passphrase: Option<&str>) -> Result<(Valu
     if bytes.len() > 100 * 1024 * 1024 { return Err("导入文件超过 100 MiB".into()); }
     let outer: Value = serde_json::from_slice(&bytes).map_err(|_| "导入文件不是有效的 JSON 配置备份".to_string())?;
     if outer["format"] == "linas-config-envelope" {
-        let pass = passphrase.ok_or_else(|| "该备份已加密，请输入导出时设置的口令".to_string())?;
+        let pass = passphrase.ok_or_else(|| "该备份已加密，请输入导出时设置的密码".to_string())?;
         let plain = decrypt_envelope(&outer, pass)?;
         let v: Value = serde_json::from_slice(&plain).map_err(|_| "解密后的备份格式无效".to_string())?;
         Ok((v, true))
@@ -216,7 +216,7 @@ fn validate_doc(doc: &Value) -> Result<(), String> {
     for (name, _) in tables { if !TABLES.contains(&name.as_str()) { return Err(format!("备份包含不允许导入的表：{name}")); } }
     Ok(())
 }
-/// 预检阶段只在内存中保留解密后的配置文档（10 分钟过期），不把明文写入磁盘。
+/// 预检查阶段只在内存中保留解密后的配置文档（10 分钟过期），不把明文写入磁盘。
 #[derive(Clone)]
 struct PendingImport { expires: Instant, doc: Value, filename: String, sha256: String, include_sensitive: bool }
 fn pending_imports() -> &'static Mutex<HashMap<String, PendingImport>> {
@@ -224,7 +224,7 @@ fn pending_imports() -> &'static Mutex<HashMap<String, PendingImport>> {
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn pending_get(id: &str) -> Option<PendingImport> {
-    // 读取不消费：仅在应用成功后移除，失败回滚后仍可在预检有效期内重新应用。
+    // 读取不消费：仅在应用成功后移除，失败回滚后仍可在预检查有效期内重新应用。
     let mut m = pending_imports().lock().unwrap();
     let now = Instant::now();
     m.retain(|_, v| v.expires > now);
@@ -263,12 +263,12 @@ async fn system_audit(state: &AppState, action: &str, resource_type: &str, resou
     }
 }
 
-/// 导入配置属于高影响系统级操作：已启用 MFA 的 Owner 必须在最近 5 分钟内完成 MFA 重验（/auth/reverify 或登录时验证）。
+/// 导入配置属于高影响系统级操作：已启用 MFA 的 Owner 必须在最近 5 分钟内完成 MFA 二次验证（/auth/reverify 或登录时验证）。
 fn require_recent_mfa(ctx: &crate::auth::AuthContext, t: &str) -> ApiResult<()> {
     if ctx.user.mfa_methods.is_empty() { return Ok(()); }
     let at = ctx.session.mfa_verified_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
     let fresh = at.map(|v| chrono::Utc::now().signed_duration_since(v) <= chrono::Duration::minutes(5)).unwrap_or(false);
-    if !fresh { return Err(ApiError::new(t, StatusCode::FORBIDDEN, "LINAS-MFA-REQUIRED", "需要重新验证 MFA", "从文件导入系统配置前请先完成 MFA 重验（调用 /api/v1/auth/reverify 输入动态验证码）")); }
+    if !fresh { return Err(ApiError::new(t, StatusCode::FORBIDDEN, "LINAS-MFA-REQUIRED", "需要重新验证 MFA", "从文件导入系统配置前请先完成 MFA 二次验证（调用 /api/v1/auth/reverify 输入动态验证码）")); }
     Ok(())
 }
 
@@ -325,7 +325,7 @@ pub async fn release_restore_protection(State(state): State<AppState>, Extension
     if body.confirm != "RELEASE PROTECTION" { return Err(ApiError::field(t,"confirm","请输入 RELEASE PROTECTION 确认")); }
     let r=sqlx::query("SELECT state, preflight_json FROM config_restore_jobs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(t))?.ok_or_else(|| nf(t,"恢复任务"))?;
     if row_str(&r,"state")!="preflight" { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-CONFIG-STATE", "恢复任务状态不允许释放保护", format!("当前状态：{}", row_str(&r,"state")))); }
-    if !pending_peek(&id) { let _=sqlx::query("UPDATE config_restore_jobs SET state = 'expired' WHERE id = ? AND state = 'preflight'").bind(&id).execute(&state.pool).await; return Err(ApiError::new(t, StatusCode::GONE, "LINAS-CONFIG-EXPIRED", "预检已过期", "预检结果仅在 10 分钟内有效，请重新上传并预检")); }
+    if !pending_peek(&id) { let _=sqlx::query("UPDATE config_restore_jobs SET state = 'expired' WHERE id = ? AND state = 'preflight'").bind(&id).execute(&state.pool).await; return Err(ApiError::new(t, StatusCode::GONE, "LINAS-CONFIG-EXPIRED", "检查结果已过期", "检查结果仅在 10 分钟内有效，请重新上传并检查")); }
     let blockers=has_blockers(&state).await; if !blockers.is_empty() { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-CONFIG-BLOCKED", "存在运行中任务，暂不能释放保护", blockers.join("；"))); }
     sqlx::query("UPDATE config_restore_jobs SET state = 'protection_pending', protection_released = 1 WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(t))?;
     audit_action(&state,&headers,&ctx,"backup.config.protection.release","config_restore_job",Some(&id),json!({"blockers":blockers})).await;
@@ -352,7 +352,7 @@ async fn insert_doc_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, doc: &Value
         let missing: Vec<String> = actual_cols.iter().filter(|c| !cols.contains(c)).cloned().collect();
         let has_id = actual_cols.iter().any(|c| c=="id") && cols.iter().any(|c| c=="id");
         if !includes_sensitive && has_id && !missing.is_empty() {
-            // 非敏感快照未包含口令/密钥等列：按主键原地更新备份中存在的行，缺失列保持现状；
+            // 非敏感快照未包含密码/密钥等列：按主键原地更新备份中存在的行，缺失列保持现状；
             // 备份中不存在的行再删除，避免 DELETE+INSERT 把敏感字段清空。
             let set_sql = format!("UPDATE {table} SET {} WHERE id = ?", cols.iter().filter(|c| c.as_str()!="id").map(|c| format!("\"{c}\" = ?")).collect::<Vec<_>>().join(", "));
             let insert_sql = format!("INSERT OR REPLACE INTO {table} ({}) VALUES ({})", cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(","), vec!["?"; cols.len()].join(","));
@@ -430,7 +430,7 @@ pub async fn apply_restore(State(state): State<AppState>, Extension(req): Extens
     if row_str(&r,"state")!="protection_pending" || r.try_get::<i64,_>("protection_released").unwrap_or(0)==0 { return Err(ApiError::new(t, StatusCode::CONFLICT,"LINAS-CONFIG-PROTECTION","尚未释放恢复前保护","请先完成保护释放")); }
     let Some(pending) = pending_get(&id) else {
         sqlx::query("UPDATE config_restore_jobs SET state = 'expired' WHERE id = ? AND state = 'protection_pending'").bind(&id).execute(&state.pool).await.ok();
-        return Err(ApiError::new(t, StatusCode::GONE, "LINAS-CONFIG-EXPIRED", "预检已过期", "预检结果仅在 10 分钟内有效，请重新上传并预检（未写入任何配置）"));
+        return Err(ApiError::new(t, StatusCode::GONE, "LINAS-CONFIG-EXPIRED", "检查结果已过期", "检查结果仅在 10 分钟内有效，请重新上传并检查（未写入任何配置）"));
     };
     let doc = pending.doc;
     validate_doc(&doc).map_err(|e| ApiError::new(t,StatusCode::UNPROCESSABLE_ENTITY,"LINAS-CONFIG-INVALID","配置备份无效",e))?;
@@ -513,12 +513,12 @@ pub async fn confirm_restore(State(state): State<AppState>, Extension(req): Exte
     Ok(Json(json!({"id":id,"state":"completed","confirmed":true})))
 }
 
-/// 每 30 秒巡检：清理过期预检内存、处理 10 分钟未确认自动回滚、清理临时文件。
+/// 每 30 秒巡检：清理过期预检查内存、处理 10 分钟未确认自动回滚、清理临时文件。
 pub async fn restore_guard_tick(state: &AppState) {
     let now_i = Instant::now();
     pending_imports().lock().unwrap().retain(|_, v| v.expires > now_i);
     let now = chrono::Utc::now();
-    // 预检超时未应用：标记 expired。
+    // 预检查超时未应用：标记 expired。
     let pre_rows = sqlx::query("SELECT id, preflight_json FROM config_restore_jobs WHERE state IN ('preflight','protection_pending')").fetch_all(&state.pool).await.unwrap_or_default();
     for r in pre_rows {
         let id = row_str(&r, "id");

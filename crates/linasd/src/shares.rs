@@ -18,7 +18,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 async fn dataset_mount(state: &AppState, dataset_id: &str, trace: &str) -> ApiResult<String> {
     let mount: Option<String> = sqlx::query_scalar("SELECT mount_path FROM storage_datasets WHERE id = ?").bind(dataset_id)
@@ -183,7 +183,7 @@ pub async fn add_acl(State(state): State<AppState>, Extension(req): Extension<Re
     let protocol: Option<String> = sqlx::query_scalar("SELECT protocol FROM shares WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
     let protocol = protocol.ok_or_else(|| nf(trace, "共享"))?;
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM share_acls WHERE share_id = ? AND subject_type = ? AND subject_id = ?").bind(&id).bind(&body.subject_type).bind(&body.subject_id).fetch_optional(&state.pool).await.unwrap_or(None);
-    if exists.is_some() { return Err(ApiError::conflict(trace, "该主体已存在 ACL")); }
+    if exists.is_some() { return Err(ApiError::conflict(trace, "该授权对象已存在权限规则")); }
     let acl_id = new_id(); let now = iso_now();
     sqlx::query("INSERT INTO share_acls (id, share_id, subject_type, subject_id, permission, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(&acl_id).bind(&id).bind(&body.subject_type).bind(&body.subject_id).bind(&body.permission).bind(&now).bind(&now)

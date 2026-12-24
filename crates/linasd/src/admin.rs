@@ -222,7 +222,7 @@ pub async fn update_auth_policy(
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-POLICY-DENIED",
-            "保存认证策略需在 15 分钟内完成 MFA 重验",
+            "保存认证策略需在 15 分钟内完成 MFA 二次验证",
         )
         .with_extra("reverify_required", true));
     }
@@ -364,6 +364,9 @@ fn changed_policy_fields(before: &AuthPolicy, after: &AuthPolicy) -> Vec<&'stati
     }
     if before.lock_minutes != after.lock_minutes {
         fields.push("lock_minutes");
+    }
+    if before.admin_mfa_required != after.admin_mfa_required {
+        fields.push("admin_mfa_required");
     }
     if before.operator_mfa_required != after.operator_mfa_required {
         fields.push("operator_mfa_required");

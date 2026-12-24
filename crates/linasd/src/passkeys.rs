@@ -62,7 +62,7 @@ fn ensure_can_manage_credentials(ctx: &AuthContext, trace_id: &str) -> ApiResult
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-AUTHZ-001",
-            "需先修改临时口令",
+            "需先修改临时密码",
         ));
     }
     Ok(())
@@ -192,7 +192,7 @@ async fn verify_factor(
                 StatusCode::FORBIDDEN,
                 "LINAS-AUTH-001",
                 "认证失败",
-                "当前口令不正确",
+                "当前密码不正确",
             ));
         }
         return Ok(None);

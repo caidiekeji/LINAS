@@ -13,7 +13,7 @@ use crate::{AppState, error::{ApiError, ApiResult}, nas_common::{NasJson, audit_
 fn default_true()->bool{true}
 fn default_mnt()->String{"/mnt".into()}
 fn internal(t:&str)->ApiError{ApiError::internal(t)}
-fn nf(t:&str,what:&str)->ApiError{ApiError::new(t,StatusCode::NOT_FOUND,"LINAS-NOT-FOUND","对象不存在",format!("{what}不存在"))}
+fn nf(t:&str,what:&str)->ApiError{ApiError::new(t,StatusCode::NOT_FOUND,"LINAS-NOT-FOUND","目标不存在",format!("{what}不存在"))}
 
 fn escape_csv(s:&str)->String{ if s.contains([',','"','\n','\r']) { format!("\"{}\"", s.replace('"',"\"\"")) } else { s.to_string() } }
 fn audit_prev(t:&str)-> &'static str { let _=t; "" }

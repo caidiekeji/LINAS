@@ -83,7 +83,7 @@ async fn webdav_api_token_and_restore_protection() {
     assert_eq!(h.get("x-linas-user").unwrap(), "alice");
     let (s, _, b) = webdav_auth(&t.app, "alice", &token, "/webdav/docs/a.txt", "PUT").await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
-    // 错误 token 或账户口令都不能通过
+    // 错误 token 或账户密码都不能通过
     assert_eq!(webdav_auth(&t.app, "alice", "wrong-token", "/webdav/docs/a.txt", "GET").await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(webdav_auth(&t.app, "alice", "Owner-Strong-Pass-2026", "/webdav/docs/a.txt", "GET").await.0, StatusCode::UNAUTHORIZED);
     // 恢复期间写方法拒绝，读方法仍允许
@@ -119,7 +119,7 @@ async fn immutable_audit_and_onboarding_and_snapshot_hold() {
     assert_eq!(s, StatusCode::GONE);
     assert_eq!(b["code"], "LINAS-ONBOARDING-DONE");
 
-    // 保护快照：hold 后禁止删除，解除需 RELEASE + 原因 + 口令
+    // 保护快照：hold 后禁止删除，解除需 RELEASE + 原因 + 密码
     let now = "2026-12-25T00:00:00Z";
     let mount = t._dir.path().join("dataset"); std::fs::create_dir_all(&mount).unwrap();
     sqlx::query("INSERT INTO storage_pools (id, name, topology, devices_json, mountpoint, status, created_at, updated_at) VALUES ('pool-1','tank','single','[\"/dev/vdb\"]','/mnt/tank','online',?,?)").bind(now).bind(now).execute(&t.state.pool).await.unwrap();

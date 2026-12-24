@@ -28,7 +28,7 @@ use super::{AppKind, AppState, priv_exec, priv_write_file};
 use super::auth::{AuthContext, AppRole, require_cap};
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 fn media_kind(ext: &str) -> Option<(&'static str, &'static str)> {
     match ext.to_ascii_lowercase().as_str() {
@@ -730,7 +730,7 @@ pub async fn share_album(State(state): State<AppState>, Extension(req): Extensio
     let exists: i64 = if body.subject_type == "user" {
         sqlx::query_scalar("SELECT COUNT(1) FROM users WHERE id = ? AND status = 'active'").bind(&body.subject_id).fetch_one(&state.pool).await.unwrap_or(0)
     } else if body.subject_id == "all" || body.subject_id == "全部应用账号" { 1 } else { 0 };
-    if exists == 0 { return Err(ApiError::field(trace, "subject_id", "共享对象不存在或已停用")); }
+    if exists == 0 { return Err(ApiError::field(trace, "subject_id", "共享内容不存在或已停用")); }
     let sid = new_id(); let now = iso_now();
     let subject_id = if body.subject_type == "group" { "all".to_string() } else { body.subject_id.clone() };
     sqlx::query("INSERT INTO media_album_shares (id, album_id, subject_type, subject_id, permission, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(album_id, subject_type, subject_id) DO UPDATE SET permission = excluded.permission, updated_at = excluded.updated_at")

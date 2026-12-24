@@ -1335,12 +1335,18 @@ def build_installer_initrd(dest: Path) -> tuple[Path, list[str]]:
             continue
         mod, deps = line.split(":", 1)
         dep_map[mod.strip()] = [d.strip() for d in deps.split() if d.strip()]
-    wanted = ["kernel/drivers/block/loop.ko.xz", "kernel/drivers/cdrom/cdrom.ko.xz",
-              "kernel/fs/isofs/isofs.ko.xz", "kernel/fs/overlayfs/overlay.ko.xz",
-              "kernel/drivers/scsi/sr_mod.ko.xz", "kernel/drivers/scsi/sd_mod.ko.xz",
-              "kernel/drivers/ata/libata.ko.xz", "kernel/drivers/ata/ata_piix.ko.xz",
-              "kernel/drivers/ata/ahci.ko.xz", "kernel/drivers/ata/libahci.ko.xz",
-              "kernel/drivers/scsi/virtio_scsi.ko.xz", "kernel/drivers/block/virtio_blk.ko.xz"]
+    wanted_names = [
+        "loop.ko.xz", "cdrom.ko.xz", "isofs.ko.xz", "overlay.ko.xz",
+        "sr_mod.ko.xz", "sd_mod.ko.xz", "libata.ko.xz", "ata_piix.ko.xz",
+        "ahci.ko.xz", "libahci.ko.xz", "virtio_scsi.ko.xz", "virtio_blk.ko.xz",
+        "nvme.ko.xz", "nvme-core.ko.xz", "usb-common.ko.xz", "usbcore.ko.xz",
+        "xhci-hcd.ko.xz", "xhci-pci.ko.xz", "xhci-pci-renesas.ko.xz",
+        "ehci-hcd.ko.xz", "ehci-pci.ko.xz", "usb-storage.ko.xz", "uas.ko.xz",
+        "vfat.ko.xz", "fat.ko.xz", "nls_cp437.ko.xz", "nls_ascii.ko.xz",
+    ]
+    by_name = {}
+    for path in dep_map:
+        by_name.setdefault(Path(path).name, path)
     ordered: list[str] = []
     seen: set[str] = set()
     def add(mod: str) -> None:
@@ -1350,8 +1356,9 @@ def build_installer_initrd(dest: Path) -> tuple[Path, list[str]]:
         for dep in dep_map[mod]:
             add(dep)
         ordered.append(mod)
-    for mod in wanted:
-        add(mod)
+    for name in wanted_names:
+        if name in by_name:
+            add(by_name[name])
     mod_dir = BUILD / "installer-modules"
     if mod_dir.exists():
         shutil.rmtree(mod_dir)
@@ -1378,22 +1385,39 @@ def build_installer_initrd(dest: Path) -> tuple[Path, list[str]]:
 /bin/busybox mount -t devtmpfs devtmpfs /dev
 {insmod_lines}
 i=0
-while [ ! -b /dev/sr0 ] && [ $i -lt 25 ]; do /bin/busybox sleep 1; i=$((i+1)); done
-if [ ! -b /dev/sr0 ]; then
-  /bin/busybox echo "LINAS installer: /dev/sr0 not found" > /dev/console
-  /bin/busybox sh
-fi
 /bin/busybox mkdir -p /cdrom /newroot /lower /overlay /overlay/upper /overlay/work
-/bin/busybox mount -t iso9660 -o ro /dev/sr0 /cdrom
+SRC_DEV=""
+try_media() {{
+  for dev in /dev/sr* /dev/sd[a-z] /dev/sd[a-z][0-9] /dev/nvme*n1 /dev/nvme*n*p* /dev/vd[a-z] /dev/vd[a-z][0-9] /dev/mmcblk[0-9] /dev/mmcblk[0-9]p*; do
+    [ -b "$dev" ] || continue
+    if /bin/busybox mount -t iso9660 -o ro "$dev" /cdrom 2>/dev/null || /bin/busybox mount -t vfat -o ro "$dev" /cdrom 2>/dev/null; then
+      if [ -f /cdrom/INSTALL/LAYOUT.DAT ]; then
+        SRC_DEV="$dev"
+        return 0
+      fi
+      /bin/busybox umount /cdrom 2>/dev/null || true
+    fi
+  done
+  return 1
+}}
+while ! try_media; do
+  i=$((i+1))
+  if [ $i -ge 30 ]; then
+    /bin/busybox echo "LINAS installer: installation media not found" > /dev/console
+    /bin/busybox sh
+  fi
+  /bin/busybox sleep 1
+done
 /bin/busybox losetup /dev/loop0 /cdrom/INSTALL/LIVE.IMG
 /bin/busybox mount -t ext4 -o ro /dev/loop0 /lower
 /bin/busybox mount -t tmpfs -o mode=0755,size=1024m tmpfs /overlay
 /bin/busybox mkdir -p /overlay/upper /overlay/work
 if ! /bin/busybox mount -t overlay overlay -o lowerdir=/lower,upperdir=/overlay/upper,workdir=/overlay/work /newroot; then
   /bin/busybox echo "LINAS installer: overlay mount failed" > /dev/console
-  /bin/busybox mount -t ext4 -o ro /dev/loop0 /newroot
+  /bin/busybox mount -t ext4 -o rw /dev/loop0 /newroot
 fi
-/bin/busybox mkdir -p /newroot/dev /newroot/proc /newroot/sys
+/bin/busybox mkdir -p /newroot/dev /newroot/proc /newroot/sys /newroot/mnt/linas-iso
+/bin/busybox mount --bind /cdrom /newroot/mnt/linas-iso
 /bin/busybox mount --move /dev /newroot/dev
 /bin/busybox mount --move /proc /newroot/proc
 /bin/busybox mount --move /sys /newroot/sys
@@ -1456,6 +1480,8 @@ def build_live_rootfs(rootfs: Path) -> Path:
         lines.extend([f"write {src} {dst}", f"sif {dst} mode 0{mode:o}", f"sif {dst} uid 0", f"sif {dst} gid 0"])
     add_file(IMAGE_DIR / "installer/installer.py", "/opt/linas-installer/installer.py", 0o100755)
     add_file(IMAGE_DIR / "installer/ui.html", "/opt/linas-installer/ui.html", 0o100644)
+    add_file(IMAGE_DIR / "installer/mount-source.sh",
+             "/opt/linas-installer/mount-source.sh", 0o100755)
     add_file(IMAGE_DIR / "installer/linas-installer.service",
              "/usr/lib/systemd/system/linas-installer.service", 0o100644)
     lines += ["symlink /etc/systemd/system/multi-user.target.wants/linas-installer.service /usr/lib/systemd/system/linas-installer.service"]

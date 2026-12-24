@@ -125,7 +125,7 @@ pub async fn check_disk(State(state): State<AppState>, Extension(req): Extension
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.manage")?;
     let device = format!("/dev/{dev}");
-    if !crate::storage::is_physical_disk(&device) { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", "物理磁盘不存在")); }
+    if !crate::storage::is_physical_disk(&device) { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "物理磁盘不存在")); }
     let health = read_and_store(&state, &device, trace).await;
     Ok(Json(json!({"device": device, "state": health["state"], "health": health})))
 }

@@ -15,7 +15,7 @@ use crate::{
 };
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
-fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "对象不存在", format!("{what}不存在")) }
+fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 
 fn valid_iqn(iqn: &str, prefix_required: bool) -> bool {
     if iqn.is_empty() || iqn.len() > 223 || iqn.chars().any(|c| c.is_whitespace() || c.is_control()) { return false; }
@@ -176,10 +176,10 @@ pub async fn create_initiator(State(state): State<AppState>, Extension(req): Ext
     if !valid_iqn(&body.iqn, true) { return Err(ApiError::field(trace, "iqn", "Initiator IQN 格式不合法")); }
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM iscsi_initiators WHERE target_id = ? AND iqn = ?").bind(&id).bind(&body.iqn).fetch_optional(&state.pool).await.unwrap_or(None);
     if exists.is_some() { return Err(ApiError::conflict(trace, "该 Initiator 已存在")); }
-    if body.chap_user.is_some() != body.chap_password.is_some() { return Err(ApiError::field(trace, "chap_password", "CHAP 用户名和口令必须同时提供")); }
-    if body.mutual_user.is_some() != body.mutual_password.is_some() { return Err(ApiError::field(trace, "mutual_password", "Mutual CHAP 用户名和口令必须同时提供")); }
-    if let Some(p) = &body.chap_password { if p.len() < 8 { return Err(ApiError::field(trace, "chap_password", "CHAP 口令至少 8 位")); } }
-    if let Some(p) = &body.mutual_password { if p.len() < 8 { return Err(ApiError::field(trace, "mutual_password", "Mutual CHAP 口令至少 8 位")); } }
+    if body.chap_user.is_some() != body.chap_password.is_some() { return Err(ApiError::field(trace, "chap_password", "CHAP 用户名和密码必须同时提供")); }
+    if body.mutual_user.is_some() != body.mutual_password.is_some() { return Err(ApiError::field(trace, "mutual_password", "Mutual CHAP 用户名和密码必须同时提供")); }
+    if let Some(p) = &body.chap_password { if p.len() < 8 { return Err(ApiError::field(trace, "chap_password", "CHAP 密码至少 8 位")); } }
+    if let Some(p) = &body.mutual_password { if p.len() < 8 { return Err(ApiError::field(trace, "mutual_password", "Mutual CHAP 密码至少 8 位")); } }
     let acl = format!("/iscsi/{iqn}/tpg1/acls/{}/", body.iqn);
     targetcli(&state, &["/iscsi".into(), iqn.clone(), "tpg1".into(), "acls".into(), "create".into(), body.iqn.clone()], trace).await?;
     if let (Some(u), Some(p)) = (&body.chap_user, &body.chap_password) {
@@ -343,8 +343,8 @@ pub async fn update_initiator(State(state): State<AppState>, Extension(req): Ext
     let mutual_user = body.mutual_user.or_else(|| row_opt_str(&row, "mutual_user"));
     if mode != "none" && chap_user.as_deref().unwrap_or("").is_empty() { return Err(ApiError::field(trace, "chap_user", "启用 CHAP 必须提供用户名")); }
     if mode == "mutual" && mutual_user.as_deref().unwrap_or("").is_empty() { return Err(ApiError::field(trace, "mutual_user", "相互 CHAP 必须提供双向用户名")); }
-    if let Some(p) = &body.chap_password { if p.len() < 8 { return Err(ApiError::field(trace, "chap_password", "CHAP 口令至少 8 位")); } }
-    if let Some(p) = &body.mutual_password { if p.len() < 8 { return Err(ApiError::field(trace, "mutual_password", "Mutual CHAP 口令至少 8 位")); } }
+    if let Some(p) = &body.chap_password { if p.len() < 8 { return Err(ApiError::field(trace, "chap_password", "CHAP 密码至少 8 位")); } }
+    if let Some(p) = &body.mutual_password { if p.len() < 8 { return Err(ApiError::field(trace, "mutual_password", "Mutual CHAP 密码至少 8 位")); } }
     let acl = format!("/iscsi/{iqn}/tpg1/acls/{init_iqn}/");
     if access == "deny" {
         let _ = targetcli(&state, &["/iscsi".into(), iqn.clone(), "tpg1".into(), "acls".into(), "delete".into(), init_iqn.clone()], trace).await;

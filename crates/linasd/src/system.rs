@@ -1326,7 +1326,7 @@ pub async fn set_system_time(
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-AUTH-001",
-            "当前口令不正确",
+            "当前密码不正确",
         ));
     }
     let address = state.config.priv_bus_address.clone();
