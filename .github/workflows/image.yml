@@ -80,7 +80,13 @@ jobs:
           set -euo pipefail
           cd image/out
           sha256sum -c linas-0.1.0-amd64-minimal-16g.img.gz.sha256
-          sha256sum -c linas-0.1.0-amd64-minimal-16g.img.sha256
+          # .img.sha256 记录解压后原始镜像的摘要，image/out 只保留 .img.gz，需流式解压核对。
+          expected_raw=$(cut -d' ' -f1 linas-0.1.0-amd64-minimal-16g.img.sha256)
+          actual_raw=$(gzip -dc linas-0.1.0-amd64-minimal-16g.img.gz | sha256sum | cut -d' ' -f1)
+          if [ -z "${expected_raw}" ] || [ "${expected_raw}" != "${actual_raw}" ]; then
+            echo "raw image sha256 mismatch: ${actual_raw} != ${expected_raw}" >&2
+            exit 1
+          fi
           sha256sum -c linas-0.1.0-amd64-installer.iso.sha256
           python3 - <<'PY'
           from pathlib import Path
@@ -109,7 +115,14 @@ jobs:
               bpb = f.read(512)
               assert bpb[510:512] == b"\x55\xaa" and b"FAT" in bpb[54:90], "El Torito boot image is not a FAT ESP image"
               assert struct.unpack("<H", bpb[11:13])[0] == 2048, "El Torito FAT logical sector size must be 2048 for OVMF"
-          print(f"ISO verified: {size} bytes")
+          import sys
+          sys.path.insert(0, "..")
+          from iso9660 import list_iso_files
+          entries = list_iso_files(iso)
+          for need in ("/EFI/BOOT/BOOTX64.EFI", "/INSTALL/LIVE.IMG", "/INSTALL/ESP.FAT", "/INSTALL/LAYOUT.DAT"):
+              ent = entries.get(need)
+              assert ent and not ent["is_dir"] and ent["size"] > 0, f"bad ISO directory entry {need}: {ent}"
+          print(f"ISO verified: {size} bytes; entries OK")
           PY
 
       - name: Upload minimal disk image artifact
