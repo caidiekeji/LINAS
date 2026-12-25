@@ -411,14 +411,14 @@ pub async fn test_notification(State(state): State<AppState>, Extension(req): Ex
 
 pub async fn list_alert_rules(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
-    let rows = sqlx::query("SELECT id, name, metric, operator, threshold, duration_seconds, severity, enabled, muted_until, created_at, updated_at FROM alert_rules ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "name": row_str(&r,"name"), "metric": row_str(&r,"metric"), "operator": row_str(&r,"operator"), "threshold": r.try_get::<f64,_>("threshold").unwrap_or(0.0), "duration_seconds": r.try_get::<i64,_>("duration_seconds").unwrap_or(60), "severity": row_str(&r,"severity"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "muted_until": row_opt_str(&r,"muted_until"), "created_at": row_str(&r,"created_at"), "updated_at": row_str(&r,"updated_at")})).collect();
+    let rows = sqlx::query("SELECT id, name, metric, operator, threshold, duration_seconds, severity, enabled, builtin, enforce_enabled, threshold_min, threshold_max, description, muted_until, created_at, updated_at FROM alert_rules ORDER BY builtin DESC, created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "name": row_str(&r,"name"), "metric": row_str(&r,"metric"), "operator": row_str(&r,"operator"), "threshold": r.try_get::<f64,_>("threshold").unwrap_or(0.0), "duration_seconds": r.try_get::<i64,_>("duration_seconds").unwrap_or(60), "severity": row_str(&r,"severity"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "builtin": r.try_get::<i64,_>("builtin").unwrap_or(0) != 0, "enforce_enabled": r.try_get::<i64,_>("enforce_enabled").unwrap_or(0) != 0, "threshold_min": r.try_get::<Option<f64>,_>("threshold_min").unwrap_or(None), "threshold_max": r.try_get::<Option<f64>,_>("threshold_max").unwrap_or(None), "description": row_str(&r,"description"), "muted_until": row_opt_str(&r,"muted_until"), "created_at": row_str(&r,"created_at"), "updated_at": row_str(&r,"updated_at")})).collect();
     Ok(Json(json!({"items": items, "metrics": ["cpu_pct", "mem_pct", "disk_pct", "load1", "temperature_c", "uptime_secs"]})))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AlertRuleReq { pub metric: String, #[serde(default = "default_op")] pub operator: String, pub threshold: f64, #[serde(default = "default_dur")] pub duration_seconds: i64, #[serde(default = "default_sev")] pub severity: String, #[serde(default = "default_true")] pub enabled: bool }
+pub struct AlertRuleReq { #[serde(default)] pub name: String, pub metric: String, #[serde(default = "default_op")] pub operator: String, pub threshold: f64, #[serde(default = "default_dur")] pub duration_seconds: i64, #[serde(default = "default_sev")] pub severity: String, #[serde(default = "default_true")] pub enabled: bool }
 fn default_op() -> String { ">".into() } fn default_dur() -> i64 { 60 } fn default_sev() -> String { "warning".into() }
 
 pub async fn create_alert_rule(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<AlertRuleReq>) -> ApiResult<(StatusCode, Json<Value>)> {
@@ -428,17 +428,30 @@ pub async fn create_alert_rule(State(state): State<AppState>, Extension(req): Ex
     if !body.threshold.is_finite() { return Err(ApiError::field(trace, "threshold", "阈值必须是有限数字")); }
     if !(0..=86400).contains(&body.duration_seconds) { return Err(ApiError::field(trace, "duration_seconds", "持续时间允许 0–86400 秒")); }
     if !matches!(body.severity.as_str(), "warning" | "critical") { return Err(ApiError::field(trace, "severity", "severity 允许 warning、critical")); }
+    // A-92：自定义告警规则最多 50 条，名称 1–64 字符且不可重名。
+    let custom_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alert_rules WHERE builtin = 0").fetch_one(&state.pool).await.map_err(|_| internal(trace))?;
+    if custom_count >= 50 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-LIMIT-001", "自定义告警规则已达上限", "自定义规则最多 50 条，请先删除不再使用的规则")); }
+    let name = body.name.trim().to_string();
+    let name = if name.is_empty() { format!("{} {} {}", body.metric, body.operator, body.threshold) } else { name };
+    if name.chars().count() > 64 { return Err(ApiError::field(trace, "name", "名称最多 64 字符")); }
+    let dup: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alert_rules WHERE name = ? AND builtin = 0").bind(&name).fetch_one(&state.pool).await.map_err(|_| internal(trace))?;
+    if dup > 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-CONFLICT", "规则名称已存在", format!("已存在同名告警规则：{name}"))); }
     let id = new_id(); let now = iso_now();
-    sqlx::query("INSERT INTO alert_rules (id, metric, operator, threshold, duration_seconds, severity, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(&id).bind(&body.metric).bind(&body.operator).bind(body.threshold).bind(body.duration_seconds).bind(&body.severity).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "alert_rule.create", "alert_rule", Some(&id), json!({"metric": body.metric, "threshold": body.threshold})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id": id}))))
+    sqlx::query("INSERT INTO alert_rules (id, name, metric, operator, threshold, duration_seconds, severity, enabled, builtin, enforce_enabled, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, ?)")
+        .bind(&id).bind(&name).bind(&body.metric).bind(&body.operator).bind(body.threshold).bind(body.duration_seconds).bind(&body.severity).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "alert_rule.create", "alert_rule", Some(&id), json!({"name": name, "metric": body.metric, "threshold": body.threshold})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "name": name}))))
 }
 
 pub async fn delete_alert_rule(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
-    let res = sqlx::query("DELETE FROM alert_rules WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    let builtin: Option<i64> = sqlx::query_scalar("SELECT builtin FROM alert_rules WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+    let Some(builtin) = builtin else { return Err(nf(trace, "告警规则")); };
+    if builtin != 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-POLICY-FIXED", "内置告警规则不可删除", "内置规则仅允许在阈值范围内调整或静音")); }
+    let res = sqlx::query("DELETE FROM alert_rules WHERE id = ? AND builtin = 0").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
     if res.rows_affected() == 0 { return Err(nf(trace, "告警规则")); }
+    let now = iso_now();
+    let _ = sqlx::query("UPDATE alerts SET state = 'resolved', resolved_at = ?, updated_at = ?, details = json_set(COALESCE(NULLIF(details, ''), '{}'), '$.resolution_note', '规则已删除') WHERE rule_id = ? AND state IN ('active', 'acknowledged')").bind(&now).bind(&now).bind(&id).execute(&state.pool).await;
     audit_action(&state, &headers, &ctx, "alert_rule.delete", "alert_rule", Some(&id), json!({})).await;
     Ok(Json(json!({"deleted": true, "id": id})))
 }
@@ -453,19 +466,15 @@ pub async fn evaluate_custom_rules(state: &AppState, m: &Metrics) {
     let metric_value = |metric: &str| -> Option<f64> {
         match metric { "cpu_pct" => Some(m.cpu_pct), "mem_pct" => Some(mem_pct), "disk_pct" => Some(disk_pct), "load1" => Some(m.load1), "temperature_c" => m.temperature_c, "uptime_secs" => Some(m.uptime_secs as f64), _ => None }
     };
-    let rows = sqlx::query("SELECT id, metric, operator, threshold, duration_seconds, severity, muted_until FROM alert_rules WHERE enabled = 1").fetch_all(&state.pool).await.unwrap_or_default();
-    let now_ts = chrono::Utc::now();
+    // 仅评估自定义规则；内置规则由各采集器按自身指标/阈值评估（A-92）。静音、持续时间与通知去重统一在 evaluate_threshold 内处理。
+    let rows = sqlx::query("SELECT id, metric, operator, threshold, severity FROM alert_rules WHERE enabled = 1 AND builtin = 0").fetch_all(&state.pool).await.unwrap_or_default();
+    if rows.is_empty() { return; }
     for r in rows {
-        let muted = row_opt_str(&r, "muted_until").and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok()).is_some_and(|d| d.with_timezone(&chrono::Utc) > now_ts);
-        if muted { continue; }
         let id = row_str(&r, "id"); let metric = row_str(&r, "metric"); let op = row_str(&r, "operator"); let threshold = r.try_get::<f64,_>("threshold").unwrap_or(0.0); let severity = row_str(&r, "severity");
         let Some(value) = metric_value(&metric) else { continue; };
         let active = compare(value, &op, threshold);
         let summary = format!("自定义告警规则 {metric} {op} {threshold}（当前 {value:.2}）");
-        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alerts WHERE rule_id = ? AND state IN ('active','acknowledged')").bind(&id).fetch_one(&state.pool).await.unwrap_or(0);
         crate::monitor::evaluate_threshold(state, &id, "custom", &metric, &summary, active, json!({"metric": metric, "value": value, "threshold": threshold, "operator": op}), &severity).await;
-        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alerts WHERE rule_id = ? AND state IN ('active','acknowledged')").bind(&id).fetch_one(&state.pool).await.unwrap_or(0);
-        if active && before == 0 && after > 0 { notify_event(state, &severity, &summary, &format!("规则 {id} 触发，当前值 {value:.2}")).await; }
     }
 }
 

@@ -118,6 +118,14 @@ async fn read_and_store(state: &AppState, device: &str, trace: &str) -> Value {
     if health["state"].as_str() == Some("failed") && prev_state.as_deref() != Some("failed") {
         crate::incidents::record_security_event(state, "storage.smart_failed", "critical", &format!("磁盘 {device} SMART 健康检查失败"), &format!("disk:{device}"), health.clone()).await;
     }
+    // A-92：DISK_SMART_FAIL 内置强制告警规则（失败触发，恢复后自动解决）。
+    crate::monitor::evaluate_threshold(
+        state, crate::monitor::RULE_DISK_SMART_FAIL, "storage_disk", device,
+        &format!("磁盘 {device} SMART 健康检查失败：{}", health["message"].as_str().unwrap_or("")),
+        health["state"].as_str() == Some("failed"),
+        json!({"device": device, "state": health["state"], "model": health["model"], "serial": health["serial"], "message": health["message"]}),
+        "critical",
+    ).await;
     health
 }
 

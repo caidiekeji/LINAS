@@ -107,11 +107,14 @@ async fn service_states() -> Vec<Value> {
     let names = ["linasd", "linasd-priv", "nginx", "chrony", "dbus", "smbd", "nfs-server", "docker", "libvirtd", "ssh", "linas-webdav.service", "wg-quick@wg0.service"];
     let names_owned: Vec<&'static str> = names.to_vec();
     tokio::task::spawn_blocking(move || {
-        let output = std::process::Command::new("systemctl").args(std::iter::once("is-active").chain(names_owned.iter().copied())).output();
-        match output {
-            Ok(out) => { let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).map(str::to_string).collect(); names_owned.iter().enumerate().map(|(i, n)| json!({"name": n, "state": lines.get(i).cloned().unwrap_or_else(|| "unknown".into())})).collect() }
-            Err(_) => names_owned.iter().map(|n| json!({"name": n, "state": "unknown"})).collect(),
-        }
+        let run = |verb: &str| std::process::Command::new("systemctl").args(std::iter::once(verb).chain(names_owned.iter().copied())).output();
+        let active: Vec<String> = run("is-active").map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).collect()).unwrap_or_default();
+        let enabled: Vec<String> = run("is-enabled").map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).collect()).unwrap_or_default();
+        names_owned.iter().enumerate().map(|(i, n)| {
+            let st = active.get(i).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into());
+            let en = enabled.get(i).is_some_and(|s| matches!(s.as_str(), "enabled" | "enabled-runtime" | "static" | "indirect" | "alias"));
+            json!({"name": n, "state": st, "enabled": en})
+        }).collect()
     }).await.unwrap_or_default()
 }
 
@@ -195,25 +198,98 @@ pub async fn resolve_alert(State(state): State<AppState>, Extension(req): Extens
     Ok(Json(json!({"resolved": true, "id": id})))
 }
 
+/// 内置告警规则固定 ID（A-92，与迁移 0043 种子一致）。
+pub const RULE_MEM_HIGH: &str = "019a0000-0000-7000-8000-000000000101";
+pub const RULE_ROOTFS_HIGH: &str = "019a0000-0000-7000-8000-000000000102";
+pub const RULE_TEMPERATURE_CRIT: &str = "019a0000-0000-7000-8000-000000000103";
+pub const RULE_DISK_SMART_FAIL: &str = "019a0000-0000-7000-8000-000000000104";
+pub const RULE_SERVICE_DOWN: &str = "019a0000-0000-7000-8000-000000000201";
+pub const RULE_POOL_FAULTED: &str = "019a0000-0000-7000-8000-000000000301";
+pub const RULE_POOL_USAGE_WARN: &str = "019a0000-0000-7000-8000-000000000302";
+pub const RULE_POOL_USAGE_CRIT: &str = "019a0000-0000-7000-8000-000000000303";
+pub const RULE_DATASET_QUOTA_WARN: &str = "019a0000-0000-7000-8000-000000000304";
+pub const RULE_DATASET_QUOTA_CRIT: &str = "019a0000-0000-7000-8000-000000000305";
+pub const RULE_POOL_DEGRADED: &str = "019a0000-0000-7000-8000-000000000306";
+
+/// 读取规则阈值（内置规则阈值可调，A-92）；规则不存在时使用默认值。
+pub async fn rule_threshold(state: &AppState, rule_id: &str, default: f64) -> f64 {
+    sqlx::query_scalar::<_, f64>("SELECT threshold FROM alert_rules WHERE id = ?").bind(rule_id)
+        .fetch_optional(&state.pool).await.ok().flatten().unwrap_or(default)
+}
+
+static CONDITION_SINCE: OnceLock<Mutex<HashMap<(String, String), i64>>> = OnceLock::new();
+fn condition_since() -> &'static Mutex<HashMap<(String, String), i64>> {
+    CONDITION_SINCE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 评估一条告警条件（内置或自定义规则）。规则行存在时按其 enabled / severity / duration_seconds /
+/// muted_until 执行：停用规则自动解决现有告警（linasd 自身检测除外）；muted 只静音通知不改变告警状态；
+/// duration_seconds > 0 时需持续满足才触发。
 pub async fn evaluate_threshold(state: &AppState, rule_id: &str, resource_type: &str, resource_id: &str, summary: &str, active: bool, details: Value, severity: &str) {
     let now = iso_now();
+    let row = sqlx::query("SELECT enabled, duration_seconds, severity, muted_until FROM alert_rules WHERE id = ?")
+        .bind(rule_id).fetch_optional(&state.pool).await.ok().flatten();
+    let (enabled, duration, muted, eff_severity) = match &row {
+        Some(r) => {
+            let enabled = r.try_get::<i64, _>("enabled").unwrap_or(1) != 0;
+            let duration = r.try_get::<i64, _>("duration_seconds").unwrap_or(0);
+            let muted = row_opt_str(r, "muted_until").and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                .is_some_and(|d| d.with_timezone(&chrono::Utc) > chrono::Utc::now());
+            let sev = row_str(r, "severity");
+            (enabled, duration, muted, if sev.is_empty() { severity.to_string() } else { sev })
+        }
+        None => (true, 0, false, severity.to_string()),
+    };
+    let key = (rule_id.to_string(), format!("{resource_type}:{resource_id}"));
+    // linasd 自身不可用检测即使规则被停用也保持生效（A-92）。
+    let always_on = rule_id == RULE_SERVICE_DOWN && resource_id == "linasd";
+    if !enabled && !always_on {
+        condition_since().lock().unwrap().remove(&key);
+        let _ = sqlx::query("UPDATE alerts SET state = 'resolved', resolved_at = ?, updated_at = ?, details = json_set(COALESCE(NULLIF(details, ''), '{}'), '$.resolution_note', '规则已停用') WHERE rule_id = ? AND resource_type = ? AND resource_id = ? AND state IN ('active', 'acknowledged')")
+            .bind(&now).bind(&now).bind(rule_id).bind(resource_type).bind(resource_id).execute(&state.pool).await;
+        return;
+    }
     if active {
+        if duration > 0 {
+            let now_ts = chrono::Utc::now().timestamp();
+            let mut map = condition_since().lock().unwrap();
+            let since = *map.entry(key.clone()).or_insert(now_ts);
+            if now_ts - since < duration { return; }
+        }
         let existing: Option<String> = sqlx::query_scalar("SELECT id FROM alerts WHERE rule_id = ? AND resource_type = ? AND resource_id = ? AND state IN ('active', 'acknowledged') ORDER BY created_at DESC LIMIT 1")
             .bind(rule_id).bind(resource_type).bind(resource_id).fetch_optional(&state.pool).await.ok().flatten();
         if let Some(id) = existing {
             let _ = sqlx::query("UPDATE alerts SET occurrence_count = occurrence_count + 1, last_seen_at = ?, details = ?, updated_at = ? WHERE id = ?").bind(&now).bind(details.to_string()).bind(&now).bind(&id).execute(&state.pool).await;
         } else {
             let inserted = sqlx::query("INSERT INTO alerts (id, rule_id, severity, state, resource_type, resource_id, summary, details, occurrence_count, first_seen_at, last_seen_at, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, 1, ?, ?, ?, ?)")
-                .bind(new_id()).bind(rule_id).bind(severity).bind(resource_type).bind(resource_id).bind(summary).bind(details.to_string()).bind(&now).bind(&now).bind(&now).bind(&now).execute(&state.pool).await.is_ok();
-            if inserted {
+                .bind(new_id()).bind(rule_id).bind(&eff_severity).bind(resource_type).bind(resource_id).bind(summary).bind(details.to_string()).bind(&now).bind(&now).bind(&now).bind(&now).execute(&state.pool).await.is_ok();
+            if inserted && !muted {
                 // 维护窗口内的站内落库与外部渠道静音统一由通知分发器处理（A-93/D-21）。
-                crate::ops_ext::notify_event(state, severity, summary, &details.to_string()).await;
+                crate::ops_ext::notify_event(state, &eff_severity, summary, &details.to_string()).await;
             }
         }
     } else {
+        condition_since().lock().unwrap().remove(&key);
         let _ = sqlx::query("UPDATE alerts SET state = 'resolved', resolved_at = ?, updated_at = ? WHERE rule_id = ? AND resource_type = ? AND resource_id = ? AND state IN ('active', 'acknowledged')")
             .bind(&now).bind(&now).bind(rule_id).bind(resource_type).bind(resource_id).execute(&state.pool).await;
     }
+}
+
+const METRICS_BUDGET_BYTES: i64 = 5 * 1024 * 1024 * 1024;
+
+/// A-91：指标库上限 5 GiB；达到上限先清理最旧的原始样本并产生 warning 告警。
+async fn enforce_metrics_budget(state: &AppState) {
+    let page_size: i64 = sqlx::query_scalar("PRAGMA page_size").fetch_one(&state.pool).await.unwrap_or(4096);
+    let page_count: i64 = sqlx::query_scalar("PRAGMA page_count").fetch_one(&state.pool).await.unwrap_or(0);
+    let total = page_size.max(0).saturating_mul(page_count.max(0));
+    if total <= METRICS_BUDGET_BYTES { return; }
+    let raw_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM metric_samples").fetch_one(&state.pool).await.unwrap_or(0);
+    if raw_count > 0 {
+        let chunk = (raw_count / 10).max(10_000).min(raw_count);
+        let _ = sqlx::query("DELETE FROM metric_samples WHERE rowid IN (SELECT rowid FROM metric_samples ORDER BY sampled_at ASC LIMIT ?)").bind(chunk).execute(&state.pool).await;
+    }
+    let _ = sqlx::query("VACUUM").execute(&state.pool).await;
+    crate::ops_ext::notify_event(state, "warning", "指标库占用超过 5 GiB 上限，已清理最旧的原始数据", &json!({"limit_bytes": METRICS_BUDGET_BYTES, "deleted_raw_samples": raw_count}).to_string()).await;
 }
 
 pub async fn collect_and_store(state: &AppState) {
@@ -223,19 +299,27 @@ pub async fn collect_and_store(state: &AppState) {
         .bind(&now).bind(m.cpu_pct).bind(m.mem_used as i64).bind(m.mem_total as i64).bind(m.load1).bind(m.net_rx as i64).bind(m.net_tx as i64).bind(m.disk_used as i64).bind(m.disk_total as i64).execute(&state.pool).await;
     let mem_pct = if m.mem_total > 0 { m.mem_used as f64 / m.mem_total as f64 * 100.0 } else { 0.0 };
     let disk_pct = if m.disk_total > 0 { m.disk_used as f64 / m.disk_total as f64 * 100.0 } else { 0.0 };
-    evaluate_threshold(state, "019a0000-0000-7000-8000-000000000101", "system", "memory", "内存使用率过高", mem_pct >= 90.0, json!({"percent": mem_pct}), "warning").await;
-    evaluate_threshold(state, "019a0000-0000-7000-8000-000000000102", "system", "rootfs", "系统盘使用率过高", disk_pct >= 85.0, json!({"percent": disk_pct}), "warning").await;
-    if let Some(temp) = m.temperature_c { evaluate_threshold(state, "019a0000-0000-7000-8000-000000000103", "system", "temperature", "设备温度过高", temp >= 85.0, json!({"celsius": temp}), "critical").await; }
+    let mem_limit = rule_threshold(state, RULE_MEM_HIGH, 92.0).await;
+    let rootfs_limit = rule_threshold(state, RULE_ROOTFS_HIGH, 85.0).await;
+    let temp_limit = rule_threshold(state, RULE_TEMPERATURE_CRIT, 95.0).await;
+    evaluate_threshold(state, RULE_MEM_HIGH, "system", "memory", &format!("内存使用率过高（当前 {mem_pct:.1}%）"), mem_pct >= mem_limit, json!({"percent": mem_pct, "threshold": mem_limit}), "warning").await;
+    evaluate_threshold(state, RULE_ROOTFS_HIGH, "system", "rootfs", &format!("系统盘使用率过高（当前 {disk_pct:.1}%）"), disk_pct >= rootfs_limit, json!({"percent": disk_pct, "threshold": rootfs_limit}), "warning").await;
+    if let Some(temp) = m.temperature_c { evaluate_threshold(state, RULE_TEMPERATURE_CRIT, "system", "temperature", &format!("主板/CPU 温度过高（当前 {temp:.1}°C）"), temp >= temp_limit, json!({"celsius": temp, "threshold": temp_limit}), "critical").await; }
     let services = service_states().await;
+    let core = ["linasd", "linasd-priv", "nginx", "smbd", "nfs-server", "docker", "libvirtd"];
     for svc in &services {
         let name = svc["name"].as_str().unwrap_or("");
+        if !core.contains(&name) { continue; }
         let st = svc["state"].as_str().unwrap_or("unknown");
-        if ["linasd", "nginx", "linasd-priv"].contains(&name) {
-            evaluate_threshold(state, &format!("019a0000-0000-7000-8000-0000000002{:02}", name.len()), "service", name, &format!("关键服务 {name} 未运行"), st != "active", json!({"state": st}), "critical").await;
-        }
+        let enabled = svc["enabled"].as_bool().unwrap_or(false);
+        // 未启用的可选服务不告警；linasd 自身与面板依赖的 nginx/linasd-priv 始终检测。
+        let must_check = name == "linasd" || ["nginx", "linasd-priv"].contains(&name) || enabled;
+        let active = must_check && st != "active" && st != "unknown";
+        evaluate_threshold(state, RULE_SERVICE_DOWN, "service", name, &format!("核心服务 {name} 未运行（当前 {st}）"), active, json!({"state": st, "enabled": enabled}), "critical").await;
     }
     crate::ops_ext::evaluate_custom_rules(state, &m).await;
     crate::storage::evaluate_pool_health(state).await;
+    enforce_metrics_budget(state).await;
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let _ = sqlx::query("DELETE FROM metric_samples WHERE sampled_at < ?").bind(&cutoff).execute(&state.pool).await;
 }

@@ -2978,6 +2978,7 @@ pub async fn init_app(
         .route("/api/v1/storage/pools/{id}", get(crate::storage::pool_status).delete(crate::storage::delete_pool))
         .route("/api/v1/storage/pools/{id}/export", post(crate::storage::export_pool))
         .route("/api/v1/storage/pools/{id}/import", post(crate::storage::import_pool))
+        .route("/api/v1/storage/pools/{id}/thresholds", axum::routing::put(crate::storage::update_pool_thresholds))
         .route("/api/v1/storage/pools/{id}/expand", post(crate::storage::expand_pool))
         .route("/api/v1/storage/pools/{id}/replace", post(crate::storage::replace_pool_device))
         .route("/api/v1/storage/pools/{id}/scrub", get(crate::storage::scrub_status).post(crate::storage::scrub_pool))

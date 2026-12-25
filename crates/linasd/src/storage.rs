@@ -704,11 +704,40 @@ pub async fn pool_status(State(state): State<AppState>, Extension(req): Extensio
             }
         }
         let self_healing = fs_type == "btrfs" && (topology.contains("mirror") || topology.contains("raid1") || topology.contains("raid10"));
-        return Ok(Json(json!({"name": name, "fs_type": fs_type, "ok": status == "online", "mounted": status == "online", "status_text": status_text, "replace_status": replace_status, "stderr": "", "self_healing": self_healing, "live": info.map(|v| json!({"name": name, "size": v["size"], "alloc": v["alloc"], "free": v["free"], "health": "ONLINE"}))})));
+        let thr = pool_thresholds(&state, &id).await?;
+        return Ok(Json(json!({"name": name, "fs_type": fs_type, "threshold_warn": thr.0, "threshold_crit": thr.1, "ok": status == "online", "mounted": status == "online", "status_text": status_text, "replace_status": replace_status, "stderr": "", "self_healing": self_healing, "live": info.map(|v| json!({"name": name, "size": v["size"], "alloc": v["alloc"], "free": v["free"], "health": "ONLINE"}))})));
     }
     let out = priv_exec(&state, "zpool", &["status".into(), "-p".into(), name.clone()], None, trace).await?;
     let list = zpool_list(&state, trace).await?;
-    Ok(Json(json!({"name": name, "fs_type": "zfs", "ok": out.ok, "status_text": out.stdout, "stderr": out.stderr, "live": list.into_iter().find(|p| p["name"].as_str() == Some(name.as_str()))})))
+    let thr = pool_thresholds(&state, &id).await?;
+    Ok(Json(json!({"name": name, "fs_type": "zfs", "threshold_warn": thr.0, "threshold_crit": thr.1, "ok": out.ok, "status_text": out.stdout, "stderr": out.stderr, "live": list.into_iter().find(|p| p["name"].as_str() == Some(name.as_str()))})))
+}
+
+async fn pool_thresholds(state: &AppState, id: &str) -> ApiResult<(i64, i64)> {
+    let row = sqlx::query("SELECT threshold_warn, threshold_crit FROM storage_pools WHERE id = ?").bind(id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal("pool-thresholds"))?;
+    match row {
+        Some(r) => Ok((r.try_get::<i64, _>("threshold_warn").unwrap_or(80), r.try_get::<i64, _>("threshold_crit").unwrap_or(90))),
+        None => Err(ApiError::not_found("pool-thresholds")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolThresholdReq { pub threshold_warn: i64, pub threshold_crit: i64 }
+
+/// 存储池使用率告警阈值（A-07 / A-92：池自身 threshold_warn 默认 80%、threshold_crit 默认 90%）。
+pub async fn update_pool_thresholds(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<PoolThresholdReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0;
+    require_cap(&ctx, trace, "storage.manage")?;
+    if !(50..=95).contains(&body.threshold_warn) { return Err(ApiError::field(trace, "threshold_warn", "预警阈值允许 50–95")); }
+    if !(51..=99).contains(&body.threshold_crit) { return Err(ApiError::field(trace, "threshold_crit", "严重阈值允许 51–99")); }
+    if body.threshold_crit <= body.threshold_warn { return Err(ApiError::field(trace, "threshold_crit", "严重阈值必须大于预警阈值")); }
+    let res = sqlx::query("UPDATE storage_pools SET threshold_warn = ?, threshold_crit = ?, updated_at = ? WHERE id = ?")
+        .bind(body.threshold_warn).bind(body.threshold_crit).bind(iso_now()).bind(&id)
+        .execute(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
+    if res.rows_affected() == 0 { return Err(ApiError::not_found(trace)); }
+    audit_action(&state, &headers, &ctx, "storage.pool.thresholds.update", "storage_pool", Some(&id), json!({"threshold_warn": body.threshold_warn, "threshold_crit": body.threshold_crit})).await;
+    Ok(Json(json!({"id": id, "threshold_warn": body.threshold_warn, "threshold_crit": body.threshold_crit})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -975,11 +1004,12 @@ pub async fn evaluate_pool_health(state: &AppState) {
         if name.is_empty() { continue; }
         live.insert(name.to_string(), (cols[4].trim().to_ascii_lowercase(), cols[1].parse().unwrap_or(0), cols[2].parse().unwrap_or(0)));
     }
-    let rows = match sqlx::query("SELECT name, fs_type, fs_device, mountpoint, devices_json FROM storage_pools").fetch_all(&state.pool).await {
+    let rows = match sqlx::query("SELECT id, name, fs_type, fs_device, mountpoint, devices_json, threshold_warn, threshold_crit FROM storage_pools").fetch_all(&state.pool).await {
         Ok(rows) => rows,
         Err(_) => return,
     };
     for row in rows {
+        let pool_id = row_str(&row, "id");
         let name = row_str(&row, "name");
         let fs_type = row_str(&row, "fs_type");
         let (health, size, alloc) = if fs_type != "zfs" {
@@ -992,26 +1022,26 @@ pub async fn evaluate_pool_health(state: &AppState) {
         } else {
             live.get(&name).cloned().unwrap_or_else(|| ("offline".to_string(), 0, 0))
         };
-        let active = health != "online";
-        let severity = if health == "degraded" || health == "offline" { "warning" } else { "critical" };
-        let summary = if active { format!("存储池 {name} 健康状态异常：{health}") } else { format!("存储池 {name} 已恢复在线") };
+        // A-92：POOL_FAULTED 强制规则与 POOL_DEGRADED 分开评估，资源 ID 使用池 ID。
+        let faulted = matches!(health.as_str(), "faulted" | "unavailable" | "offline");
+        let degraded = health == "degraded";
         crate::monitor::evaluate_threshold(
-            state,
-            "019a0000-0000-7000-8000-000000000301",
-            "storage_pool",
-            &name,
-            &summary,
-            active,
-            json!({"health": health}),
-            severity,
+            state, crate::monitor::RULE_POOL_FAULTED, "storage_pool", &pool_id,
+            &format!("存储池 {name} 故障：{health}"), faulted, json!({"pool_id": pool_id, "name": name, "health": health}), "critical",
         ).await;
-        // 空间管理：ZFS 建议使用率不超过 80%，90% 以上会严重影响写入与快照清理。
+        crate::monitor::evaluate_threshold(
+            state, crate::monitor::RULE_POOL_DEGRADED, "storage_pool", &pool_id,
+            &format!("存储池 {name} 健康状态降级：{health}"), degraded, json!({"pool_id": pool_id, "name": name, "health": health}), "warning",
+        ).await;
+        // 空间管理：池自身 threshold_warn / threshold_crit（默认 80% / 90%，可在存储池设置中调整）。
         let pct = if size > 0 { alloc as f64 / size as f64 * 100.0 } else { 0.0 };
-        let details = json!({"used_bytes": alloc, "size_bytes": size, "percent": pct});
-        crate::monitor::evaluate_threshold(state, "019a0000-0000-7000-8000-000000000302", "storage_pool", &name,
-            &format!("存储池 {name} 容量使用率达到 {:.0}%（建议保持 80% 以下）", pct), pct >= 80.0, details.clone(), "warning").await;
-        crate::monitor::evaluate_threshold(state, "019a0000-0000-7000-8000-000000000303", "storage_pool", &name,
-            &format!("存储池 {name} 容量使用率达到 {:.0}%，写入与快照空间告急", pct), pct >= 90.0, details, "critical").await;
+        let warn_at = row.try_get::<i64, _>("threshold_warn").unwrap_or(80).clamp(50, 99) as f64;
+        let crit_at = row.try_get::<i64, _>("threshold_crit").unwrap_or(90).clamp(51, 99) as f64;
+        let details = json!({"pool_id": pool_id, "name": name, "used_bytes": alloc, "size_bytes": size, "percent": pct, "threshold_warn": warn_at, "threshold_crit": crit_at});
+        crate::monitor::evaluate_threshold(state, crate::monitor::RULE_POOL_USAGE_WARN, "storage_pool", &pool_id,
+            &format!("存储池 {name} 容量使用率达到 {pct:.0}%（池阈值 {warn_at:.0}%）"), pct >= warn_at, details.clone(), "warning").await;
+        crate::monitor::evaluate_threshold(state, crate::monitor::RULE_POOL_USAGE_CRIT, "storage_pool", &pool_id,
+            &format!("存储池 {name} 容量使用率达到 {pct:.0}%，写入与快照空间告急（池阈值 {crit_at:.0}%）"), pct >= crit_at, details, "critical").await;
     }
     evaluate_dataset_quota(state).await;
 }
@@ -1055,10 +1085,12 @@ pub async fn evaluate_dataset_quota(state: &AppState) {
         let pct = used as f64 / quota * 100.0;
         let resource_id = row_str(&row, "id");
         let details = json!({"dataset": zfs_name, "used_bytes": used, "quota_bytes": quota as u64, "percent": pct});
-        crate::monitor::evaluate_threshold(state, "019a0000-0000-7000-8000-000000000304", "storage_dataset", &resource_id,
-            &format!("数据集 {zfs_name} 配额已使用 {:.0}%", pct), pct >= 85.0, details.clone(), "warning").await;
-        crate::monitor::evaluate_threshold(state, "019a0000-0000-7000-8000-000000000305", "storage_dataset", &resource_id,
-            &format!("数据集 {zfs_name} 配额已使用 {:.0}%，接近或达到上限", pct), pct >= 95.0, details, "critical").await;
+        let warn_at = crate::monitor::rule_threshold(state, crate::monitor::RULE_DATASET_QUOTA_WARN, 85.0).await;
+        let crit_at = crate::monitor::rule_threshold(state, crate::monitor::RULE_DATASET_QUOTA_CRIT, 95.0).await;
+        crate::monitor::evaluate_threshold(state, crate::monitor::RULE_DATASET_QUOTA_WARN, "storage_dataset", &resource_id,
+            &format!("数据集 {zfs_name} 配额已使用 {pct:.0}%"), pct >= warn_at, details.clone(), "warning").await;
+        crate::monitor::evaluate_threshold(state, crate::monitor::RULE_DATASET_QUOTA_CRIT, "storage_dataset", &resource_id,
+            &format!("数据集 {zfs_name} 配额已使用 {pct:.0}%，接近或达到上限"), pct >= crit_at, details, "critical").await;
     }
 }
 

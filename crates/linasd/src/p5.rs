@@ -57,7 +57,13 @@ pub async fn export_metrics(State(state): State<AppState>, Extension(req): Exten
     let hours=q.get("hours").and_then(|v|v.parse::<u32>().ok()).unwrap_or(24).clamp(1,24*90);
     let format=q.get("format").map(String::as_str).unwrap_or("csv"); if !matches!(format,"csv"|"json"){return Err(ApiError::field(t,"format","format 允许 csv 或 json"));}
     let since=(chrono::Utc::now()-chrono::Duration::hours(hours as i64)).to_rfc3339_opts(chrono::SecondsFormat::Millis,true);
-    let rows=sqlx::query("SELECT sampled_at,cpu_pct,mem_used,mem_total,load1,net_rx,net_tx,disk_used,disk_total FROM metric_samples WHERE sampled_at>=? ORDER BY sampled_at ASC LIMIT 200000").bind(&since).fetch_all(&state.pool).await.map_err(|_|internal(t))?;
+    // A-91：导出最多 50,000 行，超出直接拒绝，不生成部分文件。
+    const MAX_EXPORT_ROWS: i64 = 50_000;
+    let total_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM metric_samples WHERE sampled_at>=?").bind(&since).fetch_one(&state.pool).await.map_err(|_|internal(t))?;
+    if total_rows > MAX_EXPORT_ROWS {
+        return Err(ApiError::new(t, StatusCode::PAYLOAD_TOO_LARGE, "LINAS-LIMIT-001", "导出行数超过上限", format!("请缩小时间范围或降低时间精度（{total_rows} 行 / 上限 50,000 行）")));
+    }
+    let rows=sqlx::query("SELECT sampled_at,cpu_pct,mem_used,mem_total,load1,net_rx,net_tx,disk_used,disk_total FROM metric_samples WHERE sampled_at>=? ORDER BY sampled_at ASC LIMIT ?").bind(&since).bind(MAX_EXPORT_ROWS).fetch_all(&state.pool).await.map_err(|_|internal(t))?;
     let mut body=String::new(); let ct;
     if format=="json" { let arr:Vec<Value>=rows.iter().map(|r|json!({"sampled_at":row_str(r,"sampled_at"),"cpu_pct":r.try_get::<f64,_>("cpu_pct").unwrap_or(0.0),"mem_used":r.try_get::<i64,_>("mem_used").unwrap_or(0),"mem_total":r.try_get::<i64,_>("mem_total").unwrap_or(0),"load1":r.try_get::<f64,_>("load1").unwrap_or(0.0),"net_rx":r.try_get::<i64,_>("net_rx").unwrap_or(0),"net_tx":r.try_get::<i64,_>("net_tx").unwrap_or(0),"disk_used":r.try_get::<i64,_>("disk_used").unwrap_or(0),"disk_total":r.try_get::<i64,_>("disk_total").unwrap_or(0)})).collect(); body=json!({"hours":hours,"count":arr.len(),"items":arr}).to_string(); ct="application/json"; }
     else { body.push_str("sampled_at,cpu_pct,mem_used,mem_total,load1,net_rx,net_tx,disk_used,disk_total\n"); for r in &rows{ body.push_str(&format!("{},{:.2},{},{},{:.2},{},{},{},{}\n",csv_escape(&row_str(r,"sampled_at")),r.try_get::<f64,_>("cpu_pct").unwrap_or(0.0),r.try_get::<i64,_>("mem_used").unwrap_or(0),r.try_get::<i64,_>("mem_total").unwrap_or(0),r.try_get::<f64,_>("load1").unwrap_or(0.0),r.try_get::<i64,_>("net_rx").unwrap_or(0),r.try_get::<i64,_>("net_tx").unwrap_or(0),r.try_get::<i64,_>("disk_used").unwrap_or(0),r.try_get::<i64,_>("disk_total").unwrap_or(0))); } ct="text/csv; charset=utf-8"; }
@@ -95,24 +101,44 @@ pub async fn metrics_retention_tick(state:&AppState){
 // ---------- A-92 alert rules edit/toggle/mute ----------
 #[derive(Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct AlertRuleEdit { #[serde(default)] pub name: Option<String>, #[serde(default)] pub metric: Option<String>, #[serde(default)] pub operator: Option<String>, #[serde(default)] pub threshold: Option<f64>, #[serde(default)] pub duration_seconds: Option<i64>, #[serde(default)] pub severity: Option<String>, #[serde(default)] pub enabled: Option<bool> }
 pub async fn list_alert_rules_full(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"monitor.read")?; let rows=sqlx::query("SELECT id,name,metric,operator,threshold,duration_seconds,severity,enabled,last_triggered_at,muted_until,created_at,updated_at FROM alert_rules ORDER BY created_at").fetch_all(&state.pool).await.map_err(|_|internal(t))?;
-    Ok(Json(json!({"items":rows.iter().map(|r|json!({"id":row_str(r,"id"),"name":row_str(r,"name"),"metric":row_str(r,"metric"),"operator":row_str(r,"operator"),"threshold":r.try_get::<f64,_>("threshold").unwrap_or(0.0),"duration_seconds":r.try_get::<i64,_>("duration_seconds").unwrap_or(60),"severity":row_str(r,"severity"),"enabled":r.try_get::<i64,_>("enabled").unwrap_or(1)!=0,"last_triggered_at":row_opt_str(r,"last_triggered_at"),"muted_until":row_opt_str(r,"muted_until"),"created_at":row_str(r,"created_at"),"updated_at":row_str(r,"updated_at")})).collect::<Vec<_>>()})))
+    let t=&req.0; require_cap(&ctx,t,"monitor.read")?; let rows=sqlx::query("SELECT id,name,metric,operator,threshold,duration_seconds,severity,enabled,builtin,enforce_enabled,threshold_min,threshold_max,description,last_triggered_at,muted_until,created_at,updated_at FROM alert_rules ORDER BY builtin DESC, created_at").fetch_all(&state.pool).await.map_err(|_|internal(t))?;
+    Ok(Json(json!({"items":rows.iter().map(|r|json!({"id":row_str(r,"id"),"name":row_str(r,"name"),"metric":row_str(r,"metric"),"operator":row_str(r,"operator"),"threshold":r.try_get::<f64,_>("threshold").unwrap_or(0.0),"duration_seconds":r.try_get::<i64,_>("duration_seconds").unwrap_or(60),"severity":row_str(r,"severity"),"enabled":r.try_get::<i64,_>("enabled").unwrap_or(1)!=0,"builtin":r.try_get::<i64,_>("builtin").unwrap_or(0)!=0,"enforce_enabled":r.try_get::<i64,_>("enforce_enabled").unwrap_or(0)!=0,"threshold_min":r.try_get::<Option<f64>,_>("threshold_min").unwrap_or(None),"threshold_max":r.try_get::<Option<f64>,_>("threshold_max").unwrap_or(None),"description":row_str(r,"description"),"last_triggered_at":row_opt_str(r,"last_triggered_at"),"muted_until":row_opt_str(r,"muted_until"),"created_at":row_str(r,"created_at"),"updated_at":row_str(r,"updated_at")})).collect::<Vec<_>>()})))
 }
 pub async fn update_alert_rule(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(b): NasJson<AlertRuleEdit>) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"security.manage")?; let r=sqlx::query("SELECT name,metric,operator,threshold,duration_seconds,severity,enabled FROM alert_rules WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"告警规则"))?;
-    let name=b.name.unwrap_or_else(||row_str(&r,"name")); if name.chars().count()>64{return Err(ApiError::field(t,"name","名称最多 64 字符"));}
-    let metric=b.metric.unwrap_or_else(||row_str(&r,"metric")); if !matches!(metric.as_str(),"cpu_pct"|"mem_pct"|"disk_pct"|"load1"|"temperature_c"|"uptime_secs"){return Err(ApiError::field(t,"metric","不支持的指标"));}
-    let operator=b.operator.unwrap_or_else(||row_str(&r,"operator")); if !matches!(operator.as_str(),">"|">="|"<"|"<="){return Err(ApiError::field(t,"operator","operator 非法"));}
+    let t=&req.0; require_cap(&ctx,t,"security.manage")?; let r=sqlx::query("SELECT name,metric,operator,threshold,duration_seconds,severity,enabled,builtin,enforce_enabled,threshold_min,threshold_max FROM alert_rules WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"告警规则"))?;
+    let old_name=row_str(&r,"name"); let old_metric=row_str(&r,"metric"); let old_op=row_str(&r,"operator"); let old_sev=row_str(&r,"severity");
+    let builtin=r.try_get::<i64,_>("builtin").unwrap_or(0)!=0; let enforce=r.try_get::<i64,_>("enforce_enabled").unwrap_or(0)!=0;
+    let tmin=r.try_get::<Option<f64>,_>("threshold_min").unwrap_or(None); let tmax=r.try_get::<Option<f64>,_>("threshold_max").unwrap_or(None);
+    // 内置规则只允许调整阈值（在范围内）、持续时间、静音与启停（强制规则不可停用）；名称/指标/操作符/级别不可改。
+    if builtin {
+        if b.name.as_deref().is_some_and(|v| v.trim()!=old_name) { return Err(ApiError::field(t,"name","内置规则名称不可修改")); }
+        if b.metric.as_deref().is_some_and(|v| v!=old_metric) { return Err(ApiError::field(t,"metric","内置规则指标不可修改")); }
+        if b.operator.as_deref().is_some_and(|v| v!=old_op) { return Err(ApiError::field(t,"operator","内置规则操作符不可修改")); }
+        if b.severity.as_deref().is_some_and(|v| v!=old_sev) { return Err(ApiError::field(t,"severity","内置规则级别不可修改")); }
+        if b.threshold.is_some() && tmin.is_none() && tmax.is_none() { return Err(ApiError::field(t,"threshold","该内置规则没有可调阈值")); }
+    }
+    let name=if builtin { old_name.clone() } else { b.name.unwrap_or_else(||old_name.clone()) }; if name.chars().count()>64{return Err(ApiError::field(t,"name","名称最多 64 字符"));}
+    let metric=b.metric.unwrap_or_else(||old_metric.clone()); if !builtin && !matches!(metric.as_str(),"cpu_pct"|"mem_pct"|"disk_pct"|"load1"|"temperature_c"|"uptime_secs"){return Err(ApiError::field(t,"metric","不支持的指标"));}
+    let operator=b.operator.unwrap_or_else(||old_op.clone()); if !builtin && !matches!(operator.as_str(),">"|">="|"<"|"<="){return Err(ApiError::field(t,"operator","operator 非法"));}
     let threshold=b.threshold.unwrap_or_else(||r.try_get::<f64,_>("threshold").unwrap_or(0.0)); if !threshold.is_finite(){return Err(ApiError::field(t,"threshold","阈值必须有限"));}
+    if let Some(lo)=tmin { if threshold<lo { return Err(ApiError::field(t,"threshold",format!("阈值不得低于 {lo}"))); } }
+    if let Some(hi)=tmax { if threshold>hi { return Err(ApiError::field(t,"threshold",format!("阈值不得高于 {hi}"))); } }
     let dur=b.duration_seconds.unwrap_or_else(||r.try_get::<i64,_>("duration_seconds").unwrap_or(60)); if !(0..=86400).contains(&dur){return Err(ApiError::field(t,"duration_seconds","持续时间允许 0–86400"));}
-    let sev=b.severity.unwrap_or_else(||row_str(&r,"severity")); if !matches!(sev.as_str(),"warning"|"critical"){return Err(ApiError::field(t,"severity","severity 允许 warning、critical"));}
-    let en=b.enabled.unwrap_or_else(||r.try_get::<i64,_>("enabled").unwrap_or(1)!=0);
+    let sev=b.severity.unwrap_or_else(||old_sev.clone()); if !builtin && !matches!(sev.as_str(),"warning"|"critical"){return Err(ApiError::field(t,"severity","severity 允许 warning、critical"));}
+    let was_enabled=r.try_get::<i64,_>("enabled").unwrap_or(1)!=0;
+    let en=b.enabled.unwrap_or(was_enabled);
+    if !en && enforce { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-POLICY-FIXED", "该规则为强制规则，不能停用", format!("{old_name} 属于内置强制规则，禁止停用"))); }
     sqlx::query("UPDATE alert_rules SET name=?,metric=?,operator=?,threshold=?,duration_seconds=?,severity=?,enabled=?,updated_at=? WHERE id=?").bind(&name).bind(&metric).bind(&operator).bind(threshold).bind(dur).bind(&sev).bind(if en{1}else{0}).bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_|internal(t))?;
-    audit_action(&state,&headers,&ctx,"alert_rule.update","alert_rule",Some(&id),json!({"enabled":en,"metric":metric})).await; Ok(Json(json!({"id":id,"updated":true,"enabled":en})))
+    if was_enabled && !en {
+        // 停用规则后当前 active/acknowledged 告警自动解决并注明规则停用（A-92）。
+        let now=iso_now();
+        let _=sqlx::query("UPDATE alerts SET state='resolved', resolved_at=?, updated_at=?, details=json_set(COALESCE(NULLIF(details,''),'{}'),'$.resolution_note','规则已停用') WHERE rule_id=? AND state IN ('active','acknowledged')").bind(&now).bind(&now).bind(&id).execute(&state.pool).await;
+    }
+    audit_action(&state,&headers,&ctx,"alert_rule.update","alert_rule",Some(&id),json!({"enabled":en,"metric":metric,"threshold":threshold})).await; Ok(Json(json!({"id":id,"updated":true,"enabled":en,"threshold":threshold})))
 }
 #[derive(Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct MuteReq { pub minutes:i64 }
 pub async fn mute_alert_rule(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(b): NasJson<MuteReq>) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"security.manage")?; if !(1..=1440*30).contains(&b.minutes){return Err(ApiError::field(t,"minutes","静音时长允许 1–43200 分钟"));}
+    let t=&req.0; require_cap(&ctx,t,"security.manage")?; if !(0..=1440*30).contains(&b.minutes){return Err(ApiError::field(t,"minutes","静音时长允许 0（取消静音）或 1–43200 分钟"));}
     let pending=if b.minutes==0{None}else{Some((chrono::Utc::now()+chrono::Duration::minutes(b.minutes)).to_rfc3339_opts(chrono::SecondsFormat::Millis,true))};
     let res=sqlx::query("UPDATE alert_rules SET muted_until=?,updated_at=? WHERE id=?").bind(pending.clone()).bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_|internal(t))?; if res.rows_affected()==0{return Err(nf(t,"告警规则"));}
     audit_action(&state,&headers,&ctx,"alert_rule.mute","alert_rule",Some(&id),json!({"muted_until":pending})).await; Ok(Json(json!({"id":id,"muted_until":pending})))
