@@ -11,9 +11,19 @@ dir=/etc/nginx/tls
 mkdir -p "$dir"
 chmod 700 "$dir"
 
-if [ -s "$dir/linas.key" ] && [ -s "$dir/linas.crt" ]; then
+# 不能只看文件非空：掉电/异常关机后可能出现全 0 或截断的证书/密钥，
+# 只判断 -s 会永远跳过重签，导致 nginx 启动失败；这里校验 PEM 可解析、未过期且与私钥匹配。
+cert_valid() {
+    [ -s "$dir/linas.key" ] && [ -s "$dir/linas.crt" ] || return 1
+    openssl x509 -in "$dir/linas.crt" -noout -checkend 86400 >/dev/null 2>&1 || return 1
+    crt_pub=$(openssl x509 -in "$dir/linas.crt" -noout -pubkey 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
+    key_pub=$(openssl pkey -in "$dir/linas.key" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
+    [ -n "$crt_pub" ] && [ "$crt_pub" = "$key_pub" ]
+}
+if cert_valid; then
     exit 0
 fi
+rm -f "$dir/linas.key" "$dir/linas.crt"
 
 umask 077
 openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \

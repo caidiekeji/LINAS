@@ -339,7 +339,16 @@ pub async fn me(State(_state): State<AppState>, ctx: AuthContext) -> ApiResult<a
     })))
 }
 
-pub async fn sso_providers() -> axum::Json<Value> { axum::Json(json!({"items": []})) }
+pub async fn sso_providers(State(state): State<AppState>) -> axum::Json<Value> {
+    let Some(pool) = &state.host_pool else { return axum::Json(json!({"items": []})); };
+    let rows = sqlx::query("SELECT id, name FROM sso_providers WHERE enabled = 1 ORDER BY created_at ASC")
+        .fetch_all(pool).await.unwrap_or_default();
+    let items: Vec<Value> = rows.iter().map(|r| {
+        let id = r.get::<String, _>("id");
+        json!({"id": id, "name": r.get::<String, _>("name"), "start_url": format!("/api/v1/auth/sso/{id}/start")})
+    }).collect();
+    axum::Json(json!({"items": items}))
+}
 
 #[derive(Deserialize)]
 pub struct ChangePasswordReq { current_password: String, new_password: String }
@@ -365,8 +374,8 @@ pub async fn change_password(State(state): State<AppState>, ctx: AuthContext, Ex
 #[derive(Deserialize)]
 pub struct ListUsersQuery { #[serde(default)] page_size: Option<u32>, #[serde(default)] sort: Option<String> }
 
-pub async fn list_users(State(state): State<AppState>, ctx: AuthContext, Query(q): Query<ListUsersQuery>) -> ApiResult<axum::Json<Value>> {
-    let _ = &ctx;
+pub async fn list_users(State(state): State<AppState>, ctx: AuthContext, ExtensionReq(trace): ExtensionReq, Query(q): Query<ListUsersQuery>) -> ApiResult<axum::Json<Value>> {
+    require_cap(&ctx, &trace, "app.users.manage")?;
     let limit = q.page_size.unwrap_or(100).clamp(1, 500) as i64;
     let order = if q.sort.as_deref().unwrap_or("").starts_with("display_name") { "display_name COLLATE NOCASE" } else { "username COLLATE NOCASE" };
     let rows = sqlx::query(&format!("SELECT id, username, display_name, role, status, last_login_at, created_at FROM users ORDER BY {order} LIMIT ?"))

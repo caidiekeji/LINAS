@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
-import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -25,10 +25,9 @@ GIB = 1024 * MIB
 SOURCE_DIR = Path(os.environ.get("LINAS_INSTALL_SOURCE", "/mnt/linas-iso/INSTALL"))
 LIVE_ROOT_SOURCE = "/opt/linas-installer"
 INSTALL_DIR = Path(LIVE_ROOT_SOURCE)
-# compact 布局固定占约 6.75 GiB，再加约 512 MiB 最小数据分区；这样标称 8GB（约 7.45 GiB）的盘也能安装。
-MIN_BYTES = 7 * GIB + 256 * MIB
-POOL_SPLIT_BYTES = 16 * GIB
-DATA_TARGET_BYTES = 8 * GIB
+# 14.5 GiB accepts nominal 16GB drives (~14.9 GiB after unit conversion) while rejecting 8GB drives.
+MIN_BYTES = 14 * GIB + 512 * MIB
+TARGET_MOUNT = Path("/run/linas-target-root")
 BLKGETSIZE64 = 0x80081272
 BLKRRPART = 0x125F
 LINAS_UID = 985
@@ -73,7 +72,6 @@ def read_text(path: str, default: str = "") -> str:
 
 
 def list_disks() -> list[dict]:
-    layouts = []
     mounted = set()
     for line in read_text("/proc/mounts").splitlines():
         parts = line.split()
@@ -96,7 +94,6 @@ def list_disks() -> list[dict]:
         dev = f"/dev/{name}"
         parts = []
         used = False
-        part_dir = entry / f"{name}*"
         for child in sorted(entry.glob(f"{name}*")):
             if not child.is_dir() or child.name == name:
                 continue
@@ -107,7 +104,7 @@ def list_disks() -> list[dict]:
         if os.path.realpath(dev) in mounted:
             used = True
         if size < MIN_BYTES:
-            reason = f"容量不足 7.25 GiB（标称 8GB 盘可用；当前 {size / GIB:.2f} GiB）"
+            reason = f"容量不足 16GB（目标盘至少需 16GB；当前 {size / GIB:.2f} GiB）"
         elif used:
             reason = "磁盘或分区正在使用 / 挂载中"
         else:
@@ -143,28 +140,45 @@ def entry_bytes(type_guid: str, unique_guid: str, start: int, end: int, name: st
     return bytes(raw)
 
 
-def write_layout_gpt(device: str, layout: dict, total_bytes: int) -> dict:
+def plan_target_partitions(layout: dict, total_bytes: int) -> dict:
+    if total_bytes < MIN_BYTES:
+        raise ValueError(f"目标磁盘小于 16GB（当前 {total_bytes / GIB:.2f} GiB）")
     total_sectors = total_bytes // SECTOR
     last_usable = total_sectors - 34
     first_usable = 34
     parts = {p["role"]: dict(p) for p in layout["parts"]}
+    roles = ["esp_a", "esp_b", "root_a", "root_b", "swap", "data"]
+    missing = [r for r in roles if r not in parts]
+    if missing:
+        raise ValueError(f"布局缺少分区角色: {missing}")
     data = parts["data"]
-    pool_part = None
-    if total_bytes > POOL_SPLIT_BYTES:
-        data_end = data["start"] + DATA_TARGET_BYTES // SECTOR - 1
-        if data_end < last_usable:
-            pool_start = data_end + 1
-            pool_part = {"name": "LINAS_POOL", "role": "pool", "start": pool_start, "end": last_usable}
-    else:
-        data_end = last_usable
+    span = last_usable - data["start"] + 1
+    data_sectors = (span // 2048) * 2048
+    if data_sectors < 1024 * 1024:
+        raise ValueError("磁盘剩余空间不足以创建数据分区")
+    prev_end = None
     ordered = []
-    for role in ["esp_a", "esp_b", "root_a", "root_b", "swap", "data"]:
+    for role in roles:
         p = dict(parts[role])
         if role == "data":
-            p["end"] = data_end
+            p["end"] = data["start"] + data_sectors - 1
+        if p["start"] <= first_usable or p["end"] < p["start"]:
+            raise ValueError(f"分区 {role} LBA 范围非法")
+        if prev_end is not None and p["start"] <= prev_end:
+            raise ValueError(f"分区 {role} 与前一分区重叠")
+        if p["end"] >= last_usable:
+            raise ValueError(f"分区 {role} 超出目标盘可用范围")
+        prev_end = p["end"]
         ordered.append(p)
-    if pool_part:
-        ordered.append(pool_part)
+    return {p["role"]: p for p in ordered}
+
+
+def write_layout_gpt(device: str, layout: dict, total_bytes: int) -> dict:
+    parts = plan_target_partitions(layout, total_bytes)
+    total_sectors = total_bytes // SECTOR
+    last_usable = total_sectors - 34
+    first_usable = 34
+    ordered = [parts[r] for r in ["esp_a", "esp_b", "root_a", "root_b", "swap", "data"]]
     entries = bytearray(128 * 128)
     for i, p in enumerate(ordered):
         unique = p.get("unique") or str(uuid.uuid4())
@@ -176,8 +190,6 @@ def write_layout_gpt(device: str, layout: dict, total_bytes: int) -> dict:
     entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
     disk_guid = uuid.UUID(layout["disk_guid"]).bytes_le
     with open(device, "r+b") as fd:
-        fd.seek(0)
-        fd.write(b"\0" * (SECTOR * 2))
         mbr = bytearray(512)
         mbr[446 + 4] = 0xEE
         struct.pack_into("<II", mbr, 446 + 8, 1, min(total_sectors - 1, 0xFFFFFFFF))
@@ -191,7 +203,7 @@ def write_layout_gpt(device: str, layout: dict, total_bytes: int) -> dict:
         fd.write(gpt_header(total_sectors - 1, 1, total_sectors - 33, first_usable, last_usable,
                             disk_guid, 128, 128, entries_crc))
         fd.flush(); os.fsync(fd.fileno())
-    return {p["role"]: p for p in ordered}
+    return parts
 
 
 def wait_for(path: Path, timeout: float = 10.0) -> bool:
@@ -217,14 +229,59 @@ def ensure_partitions_visible(device: str) -> None:
         except OSError:
             pass
     run(["udevadm", "settle"], allow_fail=True)
-    for label in ["LINAS_ESP_A", "LINAS_ESP_B", "LINAS_ROOT_A", "LINAS_ROOT_B", "LINAS_SWAP", "LINAS_DATA", "LINAS_POOL"]:
+    for label in ["LINAS_ESP_A", "LINAS_ESP_B", "LINAS_ROOT_A", "LINAS_ROOT_B", "LINAS_SWAP", "LINAS_DATA"]:
         p = Path("/dev/disk/by-partlabel") / label
         if p.exists():
             wait_for(p, 5)
 
 
-def prepare_data_partition(part_dev: Path) -> None:
-    run(["mkfs.ext4", "-q", "-F", "-L", "LINAS_DATA", "-U", DATA_UUID, str(part_dev)])
+def restore_target_root(target_root: Path, layout: dict) -> None:
+    """Undo the live-only rootfs changes so a boot from disk runs the NAS, not the installer."""
+    fstab_text = layout.get("target_fstab", "")
+    if " / ext4 " not in fstab_text or "PARTUUID=" not in fstab_text:
+        raise ValueError("LAYOUT.DAT 缺少有效的目标系统 fstab")
+    opt_installer = target_root / "opt/linas-installer"
+    if opt_installer.is_dir() and not opt_installer.is_symlink():
+        shutil.rmtree(opt_installer)
+    for rel in (
+        "usr/lib/systemd/system/linas-installer.service",
+        "etc/systemd/system/multi-user.target.wants/linas-installer.service",
+        "etc/systemd/system/multi-user.target.wants/linas-installer.mount",
+    ):
+        p = target_root / rel
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+    fstab = target_root / "etc/fstab"
+    fstab.write_text(fstab_text)
+    os.chmod(fstab, 0o644)
+    allowed_dirs = {"multi-user.target.wants", "sockets.target.wants"}
+    unit_re = re.compile(r"^[A-Za-z0-9@_.-]+\.(service|socket)$")
+    for item in layout.get("target_wants", []):
+        wdir, unit, target = item.get("dir"), item.get("unit"), item.get("target")
+        if wdir not in allowed_dirs or not isinstance(unit, str) or not unit_re.fullmatch(unit):
+            raise ValueError(f"非法自启动单元条目: {item}")
+        if not isinstance(target, str) or ".." in target or not (
+            target.startswith("/usr/lib/systemd/system/") or target.startswith("/lib/systemd/system/")
+        ):
+            raise ValueError(f"非法自启动链接目标: {target}")
+        wants_dir = target_root / "etc/systemd/system" / wdir
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        link = wants_dir / unit
+        if link.is_symlink() or link.exists():
+            if link.is_dir() and not link.is_symlink():
+                raise ValueError(f"自启动路径被目录占用: {link}")
+            link.unlink()
+        link.symlink_to(target)
+    machine_id = target_root / "etc/machine-id"
+    machine_id.parent.mkdir(parents=True, exist_ok=True)
+    if machine_id.is_symlink():
+        machine_id.unlink()
+    machine_id.write_text("")
+    os.chmod(machine_id, 0o444)
+
+
+def prepare_data_partition(part_dev: Path, data_uuid: str) -> None:
+    run(["mkfs.ext4", "-q", "-F", "-L", "LINAS_DATA", "-U", data_uuid, str(part_dev)])
     mount_dir = Path("/run/linas-target-data")
     mount_dir.mkdir(parents=True, exist_ok=True)
     run(["mount", str(part_dev), str(mount_dir)])
@@ -242,9 +299,6 @@ def prepare_data_partition(part_dev: Path) -> None:
             if rel.startswith("docker") or rel.startswith("libvirt"):
                 os.chmod(target, 0o755)
                 shutil.chown(target, user=0, group=0)
-            elif rel.startswith("libvirt/"):
-                os.chmod(target, 0o755)
-                shutil.chown(target, user=0, group=0)
             else:
                 os.chmod(target, 0o750)
                 shutil.chown(target, user=LINAS_UID, group=LINAS_GID)
@@ -260,18 +314,25 @@ def prepare_data_partition(part_dev: Path) -> None:
         run(["umount", str(mount_dir)], allow_fail=True)
 
 
-DATA_UUID = ""
+def write_and_verify_image(src: Path, dst: Path, expected_bytes_min: int = 0) -> None:
+    if not src.is_file():
+        raise RuntimeError(f"缺少安装映像: {src}")
+    image_size = src.stat().st_size
+    part_size = block_size(str(dst))
+    if image_size > part_size:
+        raise RuntimeError(f"映像 {src.name} ({image_size} B) 超过目标分区 ({part_size} B)，拒绝写入")
+    run(["dd", f"if={src}", f"of={dst}", "bs=4M", "conv=fsync", "status=none"])
+    if expected_bytes_min and part_size < expected_bytes_min:
+        raise RuntimeError(f"目标分区容量异常: {dst}")
 
 
 def install_disk(device_arg: str) -> None:
-    global DATA_UUID
-    with LOCK:
-        STATE.update({"phase": "running", "percent": 0, "message": "准备安装", "logs": [],
-                      "device": device_arg, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                      "finished_at": None, "error": None, "steps": []})
     try:
+        with LOCK:
+            STATE.update({"phase": "running", "percent": 0, "message": "准备安装", "logs": [],
+                          "device": device_arg, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                          "finished_at": None, "error": None, "steps": []})
         layout = json.loads((SOURCE_DIR / "LAYOUT.DAT").read_text())
-        DATA_UUID = layout["fs_uuids"]["data"]
         device = os.path.realpath(device_arg)
         if not device.startswith("/dev/"):
             raise RuntimeError("目标设备必须是整块磁盘")
@@ -282,40 +343,54 @@ def install_disk(device_arg: str) -> None:
             raise RuntimeError(disks[device]["reason"])
         total = block_size(device)
         if total < MIN_BYTES:
-            raise RuntimeError("目标磁盘小于 7.25 GiB")
+            raise RuntimeError("目标磁盘容量不足 16GB")
+        # Ensure swap is not active on target partitions before overwriting them.
+        for line in read_text("/proc/swaps").splitlines()[1:]:
+            swap_dev = os.path.realpath(line.split()[0])
+            if swap_dev.startswith(device):
+                run(["swapoff", swap_dev], allow_fail=True)
         set_progress(5, f"写入 GPT 分区表到 {device}")
         parts = write_layout_gpt(device, layout, total)
         ensure_partitions_visible(device)
         bylabel = Path("/dev/disk/by-partlabel")
+        for role in ["esp_a", "esp_b", "root_a", "root_b", "swap", "data"]:
+            if not wait_for(bylabel / parts[role]["name"], 10):
+                raise RuntimeError(f"分区 {role} 未出现")
         set_progress(15, "写入 EFI 启动分区 A/B")
-        esp_src = SOURCE_DIR / "ESP.FAT"
         for role in ["esp_a", "esp_b"]:
             part = bylabel / parts[role]["name"]
-            if not wait_for(part, 10):
-                raise RuntimeError(f"分区 {role} 未出现")
-            run(["dd", f"if={esp_src}", f"of={part}", "bs=4M", "conv=fsync", "status=none"])
+            write_and_verify_image(SOURCE_DIR / "ESP.FAT", part)
         set_progress(28, "写入系统根分区 A")
-        root_a = bylabel / "LINAS_ROOT_A"
-        run(["dd", f"if={SOURCE_DIR / 'LIVE.IMG'}", f"of={root_a}", "bs=4M", "conv=fsync", "status=none"])
-        set_progress(55, "扩展系统根分区 A 到 3 GiB")
+        root_a = bylabel / parts["root_a"]["name"]
+        write_and_verify_image(SOURCE_DIR / "LIVE.IMG", root_a)
         run(["e2fsck", "-f", "-y", str(root_a)], allow_fail=True)
         run(["resize2fs", str(root_a)])
-        set_progress(65, "初始化备用根分区 B（A/B 冗余）")
-        root_b = bylabel / "LINAS_ROOT_B"
+        run(["tune2fs", "-U", layout["fs_uuids"]["root_a"], "-L", "LINAS_ROOT_A", str(root_a)])
+        set_progress(56, "恢复目标系统启动配置并清理安装器环境")
+        TARGET_MOUNT.mkdir(parents=True, exist_ok=True)
+        run(["mount", str(root_a), str(TARGET_MOUNT)])
+        try:
+            restore_target_root(TARGET_MOUNT, layout)
+            os.sync()
+        finally:
+            run(["umount", str(TARGET_MOUNT)], allow_fail=True)
+        set_progress(68, "初始化备用根分区 B（A/B 冗余）")
+        root_b = bylabel / parts["root_b"]["name"]
         run(["mkfs.ext4", "-q", "-F", "-L", "LINAS_ROOT_B", "-U", layout["fs_uuids"]["root_b"], str(root_b)])
-        set_progress(72, "初始化交换分区")
-        run(["mkswap", "-L", "LINAS_SWAP", "-U", layout["fs_uuids"]["swap"], str(bylabel / "LINAS_SWAP")])
-        set_progress(78, "初始化系统数据分区与签名组件仓库")
-        prepare_data_partition(bylabel / "LINAS_DATA")
-        set_progress(98, "同步磁盘")
+        set_progress(75, "初始化交换分区")
+        run(["mkswap", "-L", "LINAS_SWAP", "-U", layout["fs_uuids"]["swap"], str(bylabel / parts["swap"]["name"])])
+        set_progress(82, "初始化系统数据分区与组件仓库")
+        prepare_data_partition(bylabel / parts["data"]["name"], layout["fs_uuids"]["data"])
+        set_progress(97, "卸载检查并同步磁盘")
+        run(["udevadm", "settle"], allow_fail=True)
         run(["sync"])
-        pool_note = "，并已预留 LINAS_POOL 数据池分区（首次启动自动创建 ZFS 池）" if "pool" in parts else ""
-        set_progress(100, f"安装完成：请移除安装介质并重启{pool_note}")
+        set_progress(100, "安装完成：请移除安装介质并重启进入 LINAS 系统")
         with LOCK:
             STATE["phase"] = "done"
             STATE["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     except Exception as exc:
         log(f"安装失败：{exc}")
+        run(["umount", str(TARGET_MOUNT)], allow_fail=True)
         with LOCK:
             STATE["phase"] = "error"
             STATE["error"] = str(exc)
@@ -335,16 +410,33 @@ def start_install(device: str) -> tuple[bool, str]:
 class Handler(BaseHTTPRequestHandler):
     server_version = "LINAS-Installer/1.0"
 
+    def _security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+
     def _json(self, code: int, data: dict) -> None:
         body = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._security_headers()
         self.end_headers()
         self.wfile.write(body)
 
     def log_message(self, fmt: str, *args) -> None:
         return
+
+    def _same_origin(self) -> bool:
+        if self.headers.get("Sec-Fetch-Site", "") == "cross-site":
+            return False
+        origin = self.headers.get("Origin")
+        if not origin or origin == "null":
+            return True
+        parsed = urlparse(origin)
+        host = (self.headers.get("Host") or "").lower()
+        return parsed.scheme in ("http", "https") and parsed.netloc.lower() == host
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
@@ -353,6 +445,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self._security_headers()
             self.end_headers()
             self.wfile.write(body)
         elif path == "/api/disks":
@@ -366,23 +459,35 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
-        path = urlparse(self.path).path
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        raw = self.rfile.read(min(length, 65536)) if length else b"{}"
+        if not self._same_origin():
+            self._json(403, {"error": "拒绝跨站来源的安装器请求"}); return
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            self._json(415, {"error": "仅接受 application/json 请求"}); return
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            self._json(400, {"error": "Content-Length 非法"}); return
+        if length < 0 or length > 65536:
+            self._json(413, {"error": "请求体过大"}); return
+        raw = self.rfile.read(length) if length else b"{}"
         try:
             payload = json.loads(raw.decode() or "{}")
+            if not isinstance(payload, dict):
+                raise ValueError("expected object")
         except (ValueError, UnicodeDecodeError):
-            self._json(400, {"error": "请求体不是合法 JSON"}); return
+            self._json(400, {"error": "请求体不是合法 JSON 对象"}); return
+        path = urlparse(self.path).path
         if path == "/api/install":
             device = str(payload.get("device", "")).strip()
             confirm = str(payload.get("confirm", "")).strip()
             disks = {d["device"]: d for d in list_disks()}
             real = os.path.realpath(device) if device.startswith("/dev/") else device
             if real not in disks:
-                self._json(400, {"error": "目标磁盘不存在"}); return
+                self._json(400, {"error": "目标磁盘不存在或不可作为安装目标"}); return
             if not disks[real]["eligible"]:
                 self._json(409, {"error": disks[real]["reason"]}); return
-            if confirm not in (real, f"ERASE {real}"):
+            if confirm != f"ERASE {real}":
                 self._json(400, {"error": f"确认文本必须为 ERASE {real}"}); return
             ok, msg = start_install(real)
             self._json(202 if ok else 409, {"ok": ok, "message": msg})
@@ -392,7 +497,11 @@ class Handler(BaseHTTPRequestHandler):
             if phase != "done":
                 self._json(409, {"error": "安装尚未完成"}); return
             self._json(200, {"ok": True, "rebooting": True})
-            threading.Thread(target=lambda: (time.sleep(0.5), os.system("sync; reboot -f")), daemon=True).start()
+            threading.Thread(target=lambda: (
+                time.sleep(0.5),
+                subprocess.run(["sync"]),
+                subprocess.Popen(["reboot", "-f"]),
+            ), daemon=True).start()
         else:
             self._json(404, {"error": "not found"})
 

@@ -722,6 +722,16 @@ pub async fn delete_pool(
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.manage")?;
     let (pool_id, name, _, mountpoint) = pool_row(&state, &id, trace).await?;
+    let held: Vec<String> = sqlx::query_scalar("SELECT s.name FROM storage_snapshots s JOIN storage_datasets d ON d.id = s.dataset_id WHERE d.pool_id = ? AND (s.immutable = 1 OR (s.hold = 1 AND (s.hold_until IS NULL OR s.hold_until > ?))) ORDER BY s.name LIMIT 50")
+        .bind(&name).bind(&iso_now()).fetch_all(&state.pool).await.unwrap_or_default();
+    if !held.is_empty() {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-PROTECTED", "存储池包含保护快照", format!("存储池内存在 {} 个未到期不可变/保护快照：{}", held.len(), held.join("、"))));
+    }
+    let worm_shares: Vec<String> = sqlx::query_scalar("SELECT s.name FROM shares s JOIN storage_datasets d ON d.id = s.dataset_id WHERE d.pool_id = ? AND s.worm = 1 ORDER BY s.name LIMIT 50")
+        .bind(&name).fetch_all(&state.pool).await.unwrap_or_default();
+    if !worm_shares.is_empty() {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE-CONFIG", "存储池包含 WORM 共享", format!("以下 WORM 共享受不可变策略保护，禁止销毁存储池：{}", worm_shares.join("、"))));
+    }
     let (fs_type, fs_device) = pool_fs_info(&state, &name).await;
     let row = sqlx::query("SELECT devices_json FROM storage_pools WHERE id = ?").bind(&pool_id).fetch_optional(&state.pool).await.map_err(|_| ApiError::internal(trace))?;
     let devices: Vec<String> = row.and_then(|r| serde_json::from_str::<Vec<String>>(&row_str(&r, "devices_json")).ok()).unwrap_or_default();
@@ -1487,6 +1497,11 @@ pub async fn delete_dataset(
     let held_names: Vec<String> = sqlx::query_scalar("SELECT name FROM storage_snapshots WHERE dataset_id = ? AND (immutable = 1 OR (hold = 1 AND (hold_until IS NULL OR hold_until > ?))) ORDER BY hold_until ASC")
         .bind(&id).bind(&now_iso).fetch_all(&state.pool).await.unwrap_or_default();
     if !held_names.is_empty() { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-PROTECTED", "存在保护快照", format!("数据集包含 {} 个未到期保护快照：{}", held_names.len(), held_names.join("、")))); }
+    let worm_shares: Vec<String> = sqlx::query_scalar("SELECT name FROM shares WHERE dataset_id = ? AND worm = 1 ORDER BY name LIMIT 50")
+        .bind(&id).fetch_all(&state.pool).await.unwrap_or_default();
+    if !worm_shares.is_empty() {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE-CONFIG", "数据集包含 WORM 共享", format!("数据集挂载了受保护的 WORM 共享，禁止删除数据集：{}", worm_shares.join("、"))));
+    }
     let (fs_type, _) = pool_fs_info(&state, &pool).await;
     if fs_type == "btrfs" {
         let mount_path = format!("/mnt/{pool}/{name}");

@@ -69,15 +69,18 @@ jobs:
       - name: Build signed offline runtime package repository
         run: python3 image/build_runtime_packages.py
 
-      - name: Build 8 GiB minimal image and UEFI installer ISO
-        run: python3 image/build.py --profile minimal --layout compact --size-gib 8 --iso
+      - name: Test installer layout and target root restore logic
+        run: python3 -m unittest discover -s image/tests -p 'test_*.py' -v
+
+      - name: Build 16 GiB minimal image and UEFI installer ISO
+        run: python3 image/build.py --profile minimal --layout compact --size-gib 16 --iso
 
       - name: Verify image checksums and ISO structure
         run: |
           set -euo pipefail
           cd image/out
-          sha256sum -c linas-0.1.0-amd64-minimal-8g.img.gz.sha256
-          sha256sum -c linas-0.1.0-amd64-minimal-8g.img.sha256
+          sha256sum -c linas-0.1.0-amd64-minimal-16g.img.gz.sha256
+          sha256sum -c linas-0.1.0-amd64-minimal-16g.img.sha256
           sha256sum -c linas-0.1.0-amd64-installer.iso.sha256
           python3 - <<'PY'
           from pathlib import Path
@@ -97,7 +100,7 @@ jobs:
               f.seek(cat_lba * 2048)
               cat = f.read(64)
               val = cat[:32]
-              assert val[0] == 1 and val[1] == 0xEF and val[28:30] == b"\x55\xaa", "El Torito 55AA validation signature missing"
+              assert val[0] == 1 and val[1] == 0xEF and val[30:32] == b"\x55\xaa", "El Torito 55AA validation signature missing (must be at bytes 30-31 for EDK2)"
               assert sum(struct.unpack("<16H", val)) & 0xFFFF == 0, "El Torito validation checksum invalid"
               entry = cat[32:64]
               assert entry[0] == 0x88 and entry[1] == 0x00, "El Torito initial entry must be no-emulation EFI"
@@ -112,12 +115,12 @@ jobs:
       - name: Upload minimal disk image artifact
         uses: actions/upload-artifact@v4
         with:
-          name: linas-0.1.0-amd64-minimal-8g
+          name: linas-0.1.0-amd64-minimal-16g
           path: |
-            image/out/linas-0.1.0-amd64-minimal-8g.img.gz
-            image/out/linas-0.1.0-amd64-minimal-8g.img.gz.sha256
-            image/out/linas-0.1.0-amd64-minimal-8g.img.sha256
-            image/out/linas-0.1.0-amd64-minimal-8g.manifest.txt
+            image/out/linas-0.1.0-amd64-minimal-16g.img.gz
+            image/out/linas-0.1.0-amd64-minimal-16g.img.gz.sha256
+            image/out/linas-0.1.0-amd64-minimal-16g.img.sha256
+            image/out/linas-0.1.0-amd64-minimal-16g.manifest.txt
           if-no-files-found: error
 
       - name: Upload installer ISO artifact
@@ -149,23 +152,24 @@ jobs:
             echo "## LINAS 镜像与安装介质"
             echo
             echo "- 提交：\`${GITHUB_SHA}\`"
-            echo "- \`linas-0.1.0-amd64-installer.iso\`：UEFI 安装 ISO（支持虚拟光驱、U 盘 DD 或 ISO 模式写入；目标盘 ≥ 7.25 GiB，关闭 Secure Boot）。"
-            echo "- \`linas-0.1.0-amd64-minimal-8g.img.gz\`：8 GiB 压缩系统镜像，可直接写入整盘启动。"
+            echo "- \`linas-0.1.0-amd64-installer.iso\`：UEFI 安装 ISO（支持虚拟光驱、U 盘 DD 或 ISO 模式写入；目标盘 ≥ 16GB，兼容标称 16GB 硬盘，数据分区自动吃满剩余空间；关闭 Secure Boot）。"
+            echo "- \`linas-0.1.0-amd64-minimal-16g.img.gz\`：16 GiB 布局压缩系统镜像，可直接写入 ≥16GB 整盘启动。"
+            echo "- 说明：单文件小于 2 GiB 仅为 GitHub Release 平台单资产上传上限要求，与系统可安装盘容量无关。"
             echo
             echo "### SHA-256"
             echo '```'
-            cat linas-0.1.0-amd64-installer.iso.sha256 linas-0.1.0-amd64-minimal-8g.img.gz.sha256
+            cat linas-0.1.0-amd64-installer.iso.sha256 linas-0.1.0-amd64-minimal-16g.img.gz.sha256
             echo '```'
           } > "$NOTES"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES" ${FLAGS}
+            gh release edit "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${FLAGS}
           else
             gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${FLAGS}
           fi
           gh release upload "$TAG" --clobber \
             linas-0.1.0-amd64-installer.iso \
             linas-0.1.0-amd64-installer.iso.sha256 \
-            linas-0.1.0-amd64-minimal-8g.img.gz \
-            linas-0.1.0-amd64-minimal-8g.img.gz.sha256 \
-            linas-0.1.0-amd64-minimal-8g.img.sha256 \
-            linas-0.1.0-amd64-minimal-8g.manifest.txt
+            linas-0.1.0-amd64-minimal-16g.img.gz \
+            linas-0.1.0-amd64-minimal-16g.img.gz.sha256 \
+            linas-0.1.0-amd64-minimal-16g.img.sha256 \
+            linas-0.1.0-amd64-minimal-16g.manifest.txt

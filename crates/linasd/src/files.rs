@@ -95,6 +95,135 @@ fn require_write_rights(ctx: &crate::auth::AuthContext, trace: &str, readonly: b
     Ok(())
 }
 
+fn acl_forbidden(trace: &str) -> ApiError {
+    ApiError::new(trace, StatusCode::FORBIDDEN, "LINAS-AUTHZ-001", "无权限访问该目录或文件", "当前账户没有此路径的访问或写入权限，请检查共享权限设置")
+}
+
+#[derive(Clone)]
+pub(crate) struct DatasetAcl {
+    pub(crate) privileged: bool,
+    has_shares: bool,
+    scopes: Vec<(String, bool, bool)>,
+}
+
+fn share_prefix_match(rel: &str, sub: &str) -> bool {
+    sub.is_empty() || rel == sub || rel.starts_with(&format!("{sub}/"))
+}
+
+impl DatasetAcl {
+    pub(crate) fn can_read(&self, rel: &str) -> bool {
+        if self.privileged || !self.has_shares { return true; }
+        self.scopes.iter().any(|(sub, r, _)| *r && share_prefix_match(rel, sub))
+            || self.scopes.iter().any(|(sub, r, _)| *r && !sub.is_empty() && (rel.is_empty() || sub.starts_with(&format!("{rel}/"))))
+    }
+    pub(crate) fn can_write(&self, rel: &str) -> bool {
+        self.privileged || self.scopes.iter().any(|(sub, _, w)| *w && share_prefix_match(rel, sub))
+    }
+    pub(crate) fn can_browse_root(&self) -> bool {
+        self.privileged || !self.has_shares || self.scopes.iter().any(|(_, r, _)| *r)
+    }
+    pub(crate) fn visible_in_listing(&self, child_rel: &str) -> bool {
+        self.privileged || !self.has_shares || self.can_read(child_rel)
+    }
+}
+
+pub(crate) async fn dataset_acl(state: &AppState, ctx: &crate::auth::AuthContext, dataset_id: &str, trace: &str) -> ApiResult<DatasetAcl> {
+    let privileged = matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin);
+    if privileged {
+        return Ok(DatasetAcl { privileged: true, has_shares: false, scopes: Vec::new() });
+    }
+    let share_rows = sqlx::query("SELECT id, subpath, read_only, worm FROM shares WHERE dataset_id = ? AND enabled = 1")
+        .bind(dataset_id).fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let group_ids: Vec<String> = sqlx::query_scalar("SELECT g.id FROM groups g JOIN group_members gm ON gm.group_id = g.id WHERE gm.user_id = ?")
+        .bind(&ctx.user.id).fetch_all(&state.pool).await.unwrap_or_default();
+    let group_names: Vec<String> = sqlx::query_scalar("SELECT g.name FROM groups g JOIN group_members gm ON gm.group_id = g.id WHERE gm.user_id = ?")
+        .bind(&ctx.user.id).fetch_all(&state.pool).await.unwrap_or_default();
+    let has_shares = !share_rows.is_empty();
+    let mut scopes = Vec::new();
+    for row in &share_rows {
+        let sid = row_str(row, "id");
+        let sub = clean_relative(&row_str(row, "subpath")).unwrap_or_default();
+        let ro = row.try_get::<i64, _>("read_only").unwrap_or(0) != 0 || row.try_get::<i64, _>("worm").unwrap_or(0) != 0;
+        let acls = sqlx::query("SELECT subject_type, subject_id, permission FROM share_acls WHERE share_id = ?")
+            .bind(&sid).fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+        if acls.is_empty() {
+            scopes.push((sub, true, !ro));
+            continue;
+        }
+        let mut can_read = false;
+        let mut can_write = false;
+        for acl in &acls {
+            let st = row_str(acl, "subject_type");
+            let sid_sub = row_str(acl, "subject_id");
+            let matched = if st == "user" { sid_sub == ctx.user.id || sid_sub == ctx.user.username } else { group_ids.contains(&sid_sub) || group_names.contains(&sid_sub) };
+            if !matched { continue; }
+            let perm = row_str(acl, "permission");
+            if perm == "rw" { can_read = true; can_write = true; } else if perm == "ro" { can_read = true; }
+        }
+        scopes.push((sub, can_read, can_write && !ro));
+    }
+    Ok(DatasetAcl { privileged, has_shares, scopes })
+}
+
+pub(crate) async fn require_dataset_access(state: &AppState, ctx: &crate::auth::AuthContext, dataset_id: &str, rel: &str, write: bool, trace: &str) -> ApiResult<DatasetAcl> {
+    require_cap(ctx, trace, "files.use")?;
+    let acl = dataset_acl(state, ctx, dataset_id, trace).await?;
+    let ok = if write { acl.can_write(rel) } else { acl.can_read(rel) };
+    if !ok { return Err(acl_forbidden(trace)); }
+    Ok(acl)
+}
+
+pub(crate) fn rename_noreplace(from: &StdPath, to: &StdPath) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let c_to = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, c_from.as_ptr(), libc::AT_FDCWD, c_to.as_ptr(), 1u64) };
+    if r == 0 { return Ok(()); }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(code) if code == libc::ENOSYS || code == libc::EINVAL || code == libc::EOPNOTSUPP => {
+            if to.exists() { return Err(std::io::Error::from_raw_os_error(libc::EEXIST)); }
+            std::fs::rename(from, to)
+        }
+        _ => Err(err),
+    }
+}
+
+pub(crate) async fn ensure_quota_space(state: &AppState, dataset_id: &str, root: &StdPath, needed: u64, exclude_upload: Option<&str>, trace: &str) -> ApiResult<()> {
+    let quota: Option<i64> = sqlx::query_scalar::<_, Option<i64>>("SELECT quota_bytes FROM storage_datasets WHERE id = ?")
+        .bind(dataset_id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.flatten();
+    crate::transfer::check_quota(state, dataset_id, root, quota, needed, exclude_upload, trace).await
+}
+
+struct CleanupStream {
+    inner: ReaderStream<tokio::io::Take<tokio::fs::File>>,
+    path: PathBuf,
+    remove_after: bool,
+}
+impl futures_util::Stream for CleanupStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+impl Drop for CleanupStream {
+    fn drop(&mut self) { if self.remove_after { let _ = std::fs::remove_file(&self.path); } }
+}
+
+fn link_rate_check(link_id: &str, client: &str, record_failure: bool) -> bool {
+    static FAILS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<std::time::Instant>>>> = std::sync::OnceLock::new();
+    let map = FAILS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if guard.len() > 10_000 { guard.retain(|_, v| v.iter().any(|t| now.duration_since(*t) < Duration::from_secs(300))); }
+    let key = format!("{link_id}:{client}");
+    let entry = guard.entry(key).or_default();
+    entry.retain(|t| now.duration_since(*t) < Duration::from_secs(300));
+    if !record_failure { return entry.len() < 10; }
+    entry.push(now);
+    entry.len() <= 10
+}
+
 fn mime_for(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -126,12 +255,16 @@ pub async fn list_datasets(State(state): State<AppState>, Extension(req): Extens
     require_cap(&ctx, trace, "files.use")?;
     let rows = sqlx::query("SELECT d.id, d.name, d.pool_id, d.mount_path, d.readonly, d.quota_bytes, d.comment, p.status FROM storage_datasets d LEFT JOIN storage_pools p ON p.name = d.pool_id ORDER BY d.created_at ASC")
         .fetch_all(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "list datasets for files failed"); internal(trace) })?;
-    let items: Vec<Value> = rows.into_iter().map(|row| {
+    let mut items: Vec<Value> = Vec::new();
+    for row in rows {
+        let id = row_str(&row, "id");
+        let acl = dataset_acl(&state, &ctx, &id, trace).await?;
+        if !acl.can_browse_root() { continue; }
         let root = row_str(&row, "mount_path");
-        json!({"id": row_str(&row, "id"), "name": row_str(&row, "name"), "pool": row_str(&row, "pool_id"),
-            "mount_path": root, "readonly": row.try_get::<i64, _>("readonly").unwrap_or(0) != 0,
-            "quota_bytes": row.try_get::<Option<i64>, _>("quota_bytes").unwrap_or(None), "comment": row_str(&row, "comment")})
-    }).collect();
+        items.push(json!({"id": id, "name": row_str(&row, "name"), "pool": row_str(&row, "pool_id"),
+            "mount_path": root, "readonly": row.try_get::<i64, _>("readonly").unwrap_or(0) != 0 || !acl.can_write(""),
+            "quota_bytes": row.try_get::<Option<i64>, _>("quota_bytes").unwrap_or(None), "comment": row_str(&row, "comment")}));
+    }
     Ok(Json(json!({"items": items})))
 }
 
@@ -144,6 +277,7 @@ pub async fn list_dir(State(state): State<AppState>, Extension(req): Extension<R
     let (_, root, readonly) = dataset_info(&state, ds, trace).await?;
     let path = safe_join(&root, rel)?;
     let rel_clean = clean_rel(rel)?;
+    let acl = require_dataset_access(&state, &ctx, ds, &rel_clean, false, trace).await?;
     let meta = tokio::fs::metadata(&path).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "目录不存在"))?;
     if !meta.is_dir() { return Err(bad_request(trace, "目标不是目录")); }
     let display_path = path.clone();
@@ -167,8 +301,11 @@ pub async fn list_dir(State(state): State<AppState>, Extension(req): Extension<R
         });
         Ok(items)
     }).await.map_err(|e| { tracing::error!(error = %e, "list dir task failed"); internal(trace) })?.map_err(|e| { tracing::error!(error = %e, "list dir failed"); internal(trace) })?;
-    let trash_count = std::fs::read_dir(root.join(TRASH_DIR)).map(|d| d.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")).count()).unwrap_or(0);
-    Ok(Json(json!({"dataset_id": ds, "path": rel_clean, "parent": parent_path(&rel_clean), "readonly": readonly, "items": items, "trash_count": trash_count})))
+    let mut items = items;
+    items.retain(|v| acl.visible_in_listing(v["path"].as_str().unwrap_or("")));
+    let trash_count = if acl.can_write("") { std::fs::read_dir(root.join(TRASH_DIR)).map(|d| d.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")).count()).unwrap_or(0) } else { 0 };
+    let effective_ro = readonly || !acl.can_write(&rel_clean);
+    Ok(Json(json!({"dataset_id": ds, "path": rel_clean, "parent": parent_path(&rel_clean), "readonly": effective_ro, "items": items, "trash_count": trash_count})))
 }
 
 fn parent_path(path: &str) -> Option<String> {
@@ -181,6 +318,7 @@ pub async fn stat_path(State(state): State<AppState>, Extension(req): Extension<
     require_cap(&ctx, trace, "files.use")?;
     let ds = q.get("dataset_id").ok_or_else(|| ApiError::field(trace, "dataset_id", "缺少 dataset_id"))?;
     let rel = clean_rel(q.get("path").map(String::as_str).unwrap_or(""))?;
+    require_dataset_access(&state, &ctx, ds, &rel, false, trace).await?;
     let (_, root, _) = dataset_info(&state, ds, trace).await?;
     let path = safe_join(&root, &rel)?;
     let meta = tokio::fs::metadata(&path).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "文件或目录不存在"))?;
@@ -201,6 +339,10 @@ pub async fn mkdir(State(state): State<AppState>, Extension(req): Extension<Requ
     crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let parent = safe_join(&root, &body.path)?;
     let target_rel = if body.path.trim_matches('/').is_empty() { body.name.clone() } else { format!("{}/{}", body.path.trim_matches('/'), body.name) };
+    require_dataset_access(&state, &ctx, &body.dataset_id, &target_rel, true, trace).await?;
+    if worm_protected(&state, &body.dataset_id, &target_rel, trace).await? {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "WORM 保护范围内请通过文件上传一次性写入，不支持新建可变目录"));
+    }
     let target = safe_join(&root, &target_rel)?;
     if target.exists() { return Err(ApiError::conflict(trace, "同名文件或目录已存在")); }
     if !parent.is_dir() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "父目录不存在")); }
@@ -220,6 +362,7 @@ pub async fn upload_file(
     let overwrite = matches!(q.get("overwrite").map(String::as_str), Some("1" | "true"));
     let (_, root, readonly) = dataset_info(&state, ds, trace).await?;
     require_write_rights(&ctx, trace, readonly)?;
+    require_dataset_access(&state, &ctx, ds, &rel, true, trace).await?;
     crate::backup::ensure_dataset_writable(&state, ds, trace).await?;
     let target = safe_join(&root, &rel)?;
     let worm = worm_protected(&state, ds, &rel, trace).await?;
@@ -240,10 +383,18 @@ pub async fn upload_file(
     };
     file.flush().await.map_err(|_| internal(trace))?;
     drop(file);
+    if let Err(e) = ensure_quota_space(&state, ds, &root, bytes, None, trace).await { let _ = tokio::fs::remove_file(&tmp).await; return Err(e); }
     if target.is_file() {
         let _ = crate::advanced::snapshot_existing(&state, ds, &rel, &target, &ctx.user.id, trace).await;
     }
-    if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+    if worm {
+        if let Err(e) = rename_noreplace(&tmp, &target) {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            if e.raw_os_error() == Some(libc::EEXIST) { return Err(ApiError::conflict(trace, "目标文件已存在，WORM 不允许覆盖")); }
+            tracing::error!(error = %e, "WORM rename failed");
+            return Err(internal(trace));
+        }
+    } else if let Err(e) = tokio::fs::rename(&tmp, &target).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         tracing::error!(error = %e, "rename upload failed");
         return Err(internal(trace));
@@ -282,7 +433,7 @@ fn parse_range(raw: &str, len: u64) -> Option<(u64, u64)> {
     }
 }
 
-async fn stream_file(path: PathBuf, headers: &HeaderMap, filename: &str, inline: bool, trace: &str) -> ApiResult<Response> {
+async fn stream_file(path: PathBuf, headers: &HeaderMap, filename: &str, inline: bool, remove_after: bool, trace: &str) -> ApiResult<Response> {
     let mut file = tokio::fs::File::open(&path).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "文件不存在"))?;
     let meta = file.metadata().await.map_err(|_| internal(trace))?;
     if meta.is_dir() { return Err(bad_request(trace, "目标是目录，不能直接下载")); }
@@ -301,7 +452,7 @@ async fn stream_file(path: PathBuf, headers: &HeaderMap, filename: &str, inline:
     } else if len == 0 { (StatusCode::OK, 0, 0) } else { (StatusCode::OK, 0, len - 1) };
     let content_len = if len == 0 { 0 } else { end - start + 1 };
     if start > 0 { file.seek(std::io::SeekFrom::Start(start)).await.map_err(|_| internal(trace))?; }
-    let stream = ReaderStream::with_capacity(tokio::io::AsyncReadExt::take(file, content_len), 128 * 1024);
+    let stream = CleanupStream { inner: ReaderStream::with_capacity(tokio::io::AsyncReadExt::take(file, content_len), 128 * 1024), path: path.clone(), remove_after };
     let safe_name: String = filename.chars().map(|c| if c == '"' || c == '\\' || c.is_control() { '_' } else { c }).collect();
     let disposition = format!("{}; filename=\"{}\"", if inline { "inline" } else { "attachment" }, safe_name);
     let mut builder = Response::builder().status(status)
@@ -314,6 +465,9 @@ async fn stream_file(path: PathBuf, headers: &HeaderMap, filename: &str, inline:
     if status == StatusCode::PARTIAL_CONTENT {
         builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
     }
+    if inline {
+        builder = builder.header("Content-Security-Policy", "sandbox; default-src 'none'; media-src 'self'");
+    }
     builder.body(Body::from_stream(stream)).map_err(|_| internal(trace))
 }
 
@@ -323,12 +477,13 @@ pub async fn download_file(State(state): State<AppState>, Extension(req): Extens
     let ds = q.get("dataset_id").ok_or_else(|| ApiError::field(trace, "dataset_id", "缺少 dataset_id"))?;
     let rel = clean_rel(q.get("path").ok_or_else(|| ApiError::field(trace, "path", "缺少 path"))?)?;
     if rel.is_empty() { return Err(bad_request(trace, "不能下载整个数据集根目录")); }
+    require_dataset_access(&state, &ctx, ds, &rel, false, trace).await?;
     let (_, root, _) = dataset_info(&state, ds, trace).await?;
     let target = safe_join(&root, &rel)?;
     let inline = matches!(q.get("inline").map(String::as_str), Some("1" | "true"));
     let filename = rel.rsplit('/').next().unwrap_or("download").to_string();
     audit_action(&state, &headers, &ctx, "files.download", "file", Some(&rel), json!({"dataset_id": ds, "inline": inline})).await;
-    stream_file(target, &headers, &filename, inline, trace).await
+    stream_file(target, &headers, &filename, inline, false, trace).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -344,6 +499,7 @@ pub async fn delete_path(State(state): State<AppState>, Extension(req): Extensio
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 文件不可删除", "WORM 共享内的文件在保留策略外禁止删除或移入回收站"));
     }
     require_write_rights(&ctx, trace, readonly)?;
+    require_dataset_access(&state, &ctx, &body.dataset_id, &rel, true, trace).await?;
     crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let target = safe_join(&root, &rel)?;
     let meta = std::fs::symlink_metadata(&target).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "路径不存在"))?;
@@ -373,14 +529,19 @@ pub async fn move_path(State(state): State<AppState>, Extension(req): Extension<
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 文件不可移动", "WORM 共享内文件禁止移动/重命名，且不能向 WORM 目录移动内容"));
     }
     require_write_rights(&ctx, trace, readonly)?;
+    require_dataset_access(&state, &ctx, &body.dataset_id, &from_rel, true, trace).await?;
+    require_dataset_access(&state, &ctx, &body.dataset_id, &to_rel, true, trace).await?;
     crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let source = safe_join(&root, &from_rel)?; let target = safe_join(&root, &to_rel)?;
-    if !source.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "源路径不存在")); }
+    let source_meta = std::fs::symlink_metadata(&source).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "源路径不存在"))?;
     if target.exists() && !body.overwrite { return Err(ApiError::conflict(trace, "目标已存在")); }
     if target.parent().is_none_or(|p| !p.is_dir()) { return Err(bad_request(trace, "目标父目录不存在")); }
     if target.exists() {
-        if target.is_dir() { tokio::fs::remove_dir_all(&target).await.map_err(|_| internal(trace))?; }
-        else { tokio::fs::remove_file(&target).await.map_err(|_| internal(trace))?; }
+        let tmeta = std::fs::symlink_metadata(&target).map_err(|_| internal(trace))?;
+        if tmeta.file_type().is_symlink() || source_meta.is_dir() || tmeta.is_dir() || source_meta.file_type().is_symlink() {
+            return Err(ApiError::conflict(trace, "为防止误删目录或非普通文件数据，覆盖目标必须是普通文件"));
+        }
+        let _ = crate::advanced::snapshot_existing(&state, &body.dataset_id, &to_rel, &target, &ctx.user.id, trace).await;
     }
     tokio::fs::rename(&source, &target).await.map_err(|e| { tracing::error!(error = %e, "move failed"); internal(trace) })?;
     audit_action(&state, &headers, &ctx, "files.move", "file", Some(&from_rel), json!({"to": to_rel, "dataset_id": body.dataset_id})).await;
@@ -413,13 +574,26 @@ pub async fn copy_path(State(state): State<AppState>, Extension(req): Extension<
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 文件不可复制覆盖", "WORM 共享内文件禁止复制/修改，且不能向 WORM 目录复制内容；请使用一次性上传"));
     }
     require_write_rights(&ctx, trace, readonly)?;
+    require_dataset_access(&state, &ctx, &body.dataset_id, &from_rel, true, trace).await?;
+    require_dataset_access(&state, &ctx, &body.dataset_id, &to_rel, true, trace).await?;
     crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
     let source = safe_join(&root, &from_rel)?; let target = safe_join(&root, &to_rel)?;
-    if !source.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "源路径不存在")); }
+    let source_meta = std::fs::symlink_metadata(&source).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "源路径不存在"))?;
     if target.exists() && !body.overwrite { return Err(ApiError::conflict(trace, "目标已存在")); }
     if target.exists() {
-        if target.is_dir() { tokio::fs::remove_dir_all(&target).await.map_err(|_| internal(trace))?; }
-        else { tokio::fs::remove_file(&target).await.map_err(|_| internal(trace))?; }
+        let tmeta = std::fs::symlink_metadata(&target).map_err(|_| internal(trace))?;
+        if tmeta.file_type().is_symlink() || source_meta.is_dir() || tmeta.is_dir() || source_meta.file_type().is_symlink() {
+            return Err(ApiError::conflict(trace, "为防止误删目录数据，覆盖目标必须是普通文件"));
+        }
+        let _ = crate::advanced::snapshot_existing(&state, &body.dataset_id, &to_rel, &target, &ctx.user.id, trace).await;
+        let tmp_copy = target.parent().unwrap_or(&root).join(format!(".linas-copy-{}", Uuid::new_v4()));
+        let tmp_for_task = tmp_copy.clone(); let src_for_task = source.clone();
+        tokio::task::spawn_blocking(move || copy_recursive(&src_for_task, &tmp_for_task))
+            .await.map_err(|_| internal(trace))?.map_err(|e| { let _ = std::fs::remove_file(&tmp_copy); bad_cmd_error_io(trace, "复制", &e) })?;
+        tokio::fs::rename(&tmp_copy, &target).await.map_err(|e| { let _ = std::fs::remove_file(&tmp_copy); tracing::error!(error = %e, "atomic copy replace failed"); internal(trace) })?;
+        let bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+        audit_action(&state, &headers, &ctx, "files.copy", "file", Some(&from_rel), json!({"to": to_rel, "dataset_id": body.dataset_id, "bytes": bytes})).await;
+        return Ok(Json(json!({"copied": true, "from": from_rel, "to": to_rel, "bytes": bytes})));
     }
     let bytes = tokio::task::spawn_blocking(move || copy_recursive(&source, &target))
         .await.map_err(|_| internal(trace))?.map_err(|e| { tracing::error!(error = %e, "copy failed"); bad_cmd_error_io(trace, "复制", &e) })?;
@@ -435,6 +609,7 @@ pub async fn list_trash(State(state): State<AppState>, Extension(req): Extension
     let trace = &req.0;
     require_cap(&ctx, trace, "files.use")?;
     let ds = q.get("dataset_id").ok_or_else(|| ApiError::field(trace, "dataset_id", "缺少 dataset_id"))?;
+    let acl = require_dataset_access(&state, &ctx, ds, "", false, trace).await?;
     let (_, root, _) = dataset_info(&state, ds, trace).await?;
     let trash = root.join(TRASH_DIR);
     let mut items = Vec::new();
@@ -449,6 +624,7 @@ pub async fn list_trash(State(state): State<AppState>, Extension(req): Extension
             }
         }
     }
+    if !acl.privileged { items.retain(|v| v["original_path"].as_str().map(|o| acl.can_write(o)).unwrap_or(false)); }
     items.sort_by(|a, b| b["deleted_at"].as_str().unwrap_or("").cmp(a["deleted_at"].as_str().unwrap_or("")));
     Ok(Json(json!({"items": items, "dataset_id": ds})))
 }
@@ -468,6 +644,7 @@ pub async fn restore_trash(State(state): State<AppState>, Extension(req): Extens
     let meta: Value = serde_json::from_str(&std::fs::read_to_string(&meta_path).map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "回收站条目不存在"))?).map_err(|_| internal(trace))?;
     let original = meta["original_path"].as_str().unwrap_or("").to_string();
     if original.is_empty() { return Err(internal(trace)); }
+    require_dataset_access(&state, &ctx, &body.dataset_id, &original, true, trace).await?;
     let target = safe_join(&root, &original)?;
     // WORM 保护范围内不允许通过回收站恢复/覆盖原路径，避免绕过不可变写入边界。
     if worm_protected(&state, &body.dataset_id, &original, trace).await? {
@@ -475,7 +652,11 @@ pub async fn restore_trash(State(state): State<AppState>, Extension(req): Extens
     }
     if target.exists() { return Err(ApiError::conflict(trace, "原路径已存在同名对象")); }
     if let Some(parent) = target.parent() { tokio::fs::create_dir_all(parent).await.map_err(|_| internal(trace))?; }
-    tokio::fs::rename(trash.join(&body.trash_id), &target).await.map_err(|_| internal(trace))?;
+    let src_trash = trash.join(&body.trash_id);
+    let t2 = target.clone();
+    tokio::task::spawn_blocking(move || rename_noreplace(&src_trash, &t2)).await.map_err(|_| internal(trace))?.map_err(|e| {
+        if e.raw_os_error() == Some(libc::EEXIST) { ApiError::conflict(trace, "原路径已存在同名对象") } else { internal(trace) }
+    })?;
     let _ = tokio::fs::remove_file(&meta_path).await;
     audit_action(&state, &headers, &ctx, "files.trash.restore", "file", Some(&original), json!({"dataset_id": body.dataset_id})).await;
     Ok(Json(json!({"restored": true, "path": original})))
@@ -487,8 +668,11 @@ pub async fn purge_trash(State(state): State<AppState>, Extension(req): Extensio
     let (_, root, readonly) = dataset_info(&state, &body.dataset_id, trace).await?;
     require_write_rights(&ctx, trace, readonly)?;
     crate::backup::ensure_dataset_writable(&state, &body.dataset_id, trace).await?;
+    require_dataset_access(&state, &ctx, &body.dataset_id, "", false, trace).await?;
     let trash = root.join(TRASH_DIR);
+    let acl = dataset_acl(&state, &ctx, &body.dataset_id, trace).await?;
     if body.trash_id == "*" {
+        if !acl.can_write("") { return Err(acl_forbidden(trace)); }
         // 清空回收站前逐项检查原始路径，WORM 保护范围内条目不得被批量清除。
         if let Ok(mut entries) = tokio::fs::read_dir(&trash).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
@@ -497,6 +681,7 @@ pub async fn purge_trash(State(state): State<AppState>, Extension(req): Extensio
                 if let Ok(raw) = tokio::fs::read_to_string(&path).await {
                     if let Ok(meta) = serde_json::from_str::<Value>(&raw) {
                         if let Some(orig) = meta["original_path"].as_str() {
+                            if !acl.can_write(orig) { return Err(acl_forbidden(trace)); }
                             if worm_protected(&state, &body.dataset_id, orig, trace).await? {
                                 return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "回收站包含 WORM 保护条目，不能批量清除"));
                             }
@@ -510,6 +695,7 @@ pub async fn purge_trash(State(state): State<AppState>, Extension(req): Extensio
         if let Ok(raw) = tokio::fs::read_to_string(trash.join(format!("{}.json", body.trash_id))).await {
             if let Ok(meta) = serde_json::from_str::<Value>(&raw) {
                 if let Some(orig) = meta["original_path"].as_str() {
+                    if !acl.can_write(orig) { return Err(acl_forbidden(trace)); }
                     if worm_protected(&state, &body.dataset_id, orig, trace).await? {
                         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "该回收站条目位于 WORM 保护范围内，不能永久删除"));
                     }
@@ -533,6 +719,7 @@ pub async fn search_files(State(state): State<AppState>, Extension(req): Extensi
     let query = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
     if query.is_empty() || query.len() > 128 { return Err(ApiError::field(trace, "q", "搜索关键词长度必须为 1–128")); }
     let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100).clamp(1, 200);
+    let acl = require_dataset_access(&state, &ctx, ds, "", false, trace).await?;
     let (_, root, _) = dataset_info(&state, ds, trace).await?;
     let results = tokio::task::spawn_blocking(move || -> Vec<Value> {
         let mut out = Vec::new();
@@ -546,8 +733,8 @@ pub async fn search_files(State(state): State<AppState>, Extension(req): Extensi
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name == TRASH_DIR || name.starts_with(".linas-") { continue; }
                 let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue; };
-                if name.to_lowercase().contains(&query) {
-                    let rel = entry.path().strip_prefix(&root).unwrap_or(&entry.path()).to_string_lossy().to_string();
+                let rel = entry.path().strip_prefix(&root).unwrap_or(&entry.path()).to_string_lossy().to_string();
+                if name.to_lowercase().contains(&query) && acl.visible_in_listing(&rel) {
                     out.push(dir_entry_json(name, rel, &meta));
                     if out.len() >= limit { break; }
                 }
@@ -587,13 +774,14 @@ pub async fn download_archive(State(state): State<AppState>, Extension(req): Ext
     let ds = map.get("dataset_id").ok_or_else(|| ApiError::field(trace, "dataset_id", "缺少 dataset_id"))?;
     let paths: Vec<String> = pairs.iter().filter(|(k, _)| k == "path").map(|(_, v)| v.clone()).collect();
     if paths.is_empty() || paths.len() > 100 { return Err(ApiError::field(trace, "path", "需要 1–100 个待打包路径")); }
+    let acl = require_dataset_access(&state, &ctx, ds, "", false, trace).await?;
     let (_, root, _) = dataset_info(&state, ds, trace).await?;
     let mut safe_paths = Vec::new();
-    for p in &paths { let rel = clean_rel(p)?; if rel.is_empty() { return Err(bad_request(trace, "不能打包整个数据集根目录")); } safe_paths.push((rel.clone(), safe_join(&root, &rel)?)); }
+    for p in &paths { let rel = clean_rel(p)?; if rel.is_empty() { return Err(bad_request(trace, "不能打包整个数据集根目录")); } if !acl.can_read(&rel) { return Err(acl_forbidden(trace)); } safe_paths.push((rel.clone(), safe_join(&root, &rel)?)); }
     let tmp_dir = state.config.data_dir.join("tmp"); std::fs::create_dir_all(&tmp_dir).ok();
     let tmp_path = tmp_dir.join(format!("archive-{}.zip", Uuid::new_v4()));
     let tmp_for_task = tmp_path.clone(); let root_for_task = root.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let packed = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let file = std::fs::File::create(&tmp_for_task).map_err(|e| e.to_string())?;
         let mut zip = zip::ZipWriter::new(file);
         for (rel, full) in safe_paths {
@@ -602,8 +790,9 @@ pub async fn download_archive(State(state): State<AppState>, Extension(req): Ext
         }
         zip.finish().map_err(|e| e.to_string())?;
         Ok(())
-    }).await.map_err(|_| internal(trace))?.map_err(|msg| ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-ARCHIVE-001", "打包失败", msg))?;
-    stream_file(tmp_path, &headers, "linas-archive.zip", false, trace).await
+    }).await.map_err(|_| internal(trace))?;
+    if let Err(msg) = packed { let _ = tokio::fs::remove_file(&tmp_path).await; return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-ARCHIVE-001", "打包失败", msg)); }
+    stream_file(tmp_path, &headers, "linas-archive.zip", false, true, trace).await
 }
 
 // ---------- Share links ----------
@@ -624,6 +813,13 @@ pub async fn create_link(State(state): State<AppState>, Extension(req): Extensio
     require_cap(&ctx, trace, "files.use")?;
     let (_, root, _) = dataset_info(&state, &body.dataset_id, trace).await?;
     let rel = clean_rel(&body.subpath)?;
+    require_dataset_access(&state, &ctx, &body.dataset_id, &rel, false, trace).await?;
+    if body.allow_upload {
+        require_dataset_access(&state, &ctx, &body.dataset_id, &rel, true, trace).await?;
+        if worm_protected(&state, &body.dataset_id, &rel, trace).await? {
+            return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "WORM 保护路径不能创建允许上传的公开链接"));
+        }
+    }
     let target = safe_join(&root, &rel)?;
     if !target.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享路径不存在")); }
     if let Some(exp) = &body.expires_at { if DateTime::parse_from_rfc3339(exp).is_err() { return Err(ApiError::field(trace, "expires_at", "过期时间必须是 RFC3339 时间")); } }
@@ -631,7 +827,9 @@ pub async fn create_link(State(state): State<AppState>, Extension(req): Extensio
     let password_hash = match body.password.as_deref() {
         Some(p) if !p.is_empty() => {
             if p.len() < 6 || p.len() > 128 { return Err(ApiError::field(trace, "password", "分享密码长度必须为 6–128")); }
-            Some(hash_password(p).map_err(|_| internal(trace))?)
+            let owned = p.to_string();
+            let hashed = tokio::task::spawn_blocking(move || hash_password(&owned)).await.map_err(|_| internal(trace))?;
+            Some(hashed.map_err(|_| internal(trace))?)
         }
         _ => None,
     };
@@ -680,7 +878,7 @@ async fn resolve_link(state: &AppState, token: &str, trace: &str) -> ApiResult<L
     if let Some(exp) = &link.expires_at && DateTime::parse_from_rfc3339(exp).map(|d| d.with_timezone(&Utc) <= Utc::now()).unwrap_or(true) {
         return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-LINK-EXPIRED", "分享已过期", "分享链接已过期"));
     }
-    if let Some(max) = link.max_downloads && link.download_count >= max && !link.allow_upload {
+    if let Some(max) = link.max_downloads && link.download_count >= max {
         return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-LINK-EXHAUSTED", "分享次数已用尽", "分享链接下载次数已达上限"));
     }
     Ok(link)
@@ -690,10 +888,17 @@ fn link_password(headers: &HeaderMap, q: &HashMap<String, String>) -> Option<Str
     headers.get("x-link-password").and_then(|v| v.to_str().ok()).map(str::to_string).or_else(|| q.get("password").cloned())
 }
 
-fn check_link_password(link: &LinkRow, headers: &HeaderMap, q: &HashMap<String, String>, trace: &str) -> ApiResult<()> {
+async fn check_link_password(link: &LinkRow, headers: &HeaderMap, q: &HashMap<String, String>, trace: &str) -> ApiResult<()> {
     if let Some(hash) = &link.password_hash {
+        let client = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|s| s.split(',').next()).unwrap_or("local").trim().to_string();
+        if !link_rate_check(&link.id, &client, false) {
+            return Err(ApiError::new(trace, StatusCode::TOO_MANY_REQUESTS, "LINAS-RATE-LIMIT", "尝试次数过多", "分享密码错误次数过多，请 5 分钟后再试"));
+        }
         let supplied = link_password(headers, q).unwrap_or_default();
-        if !verify_password(&supplied, hash) {
+        let hash_owned = hash.clone();
+        let ok = tokio::task::spawn_blocking(move || verify_password(&supplied, &hash_owned)).await.unwrap_or(false);
+        if !ok {
+            link_rate_check(&link.id, &client, true);
             return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-LINK-PASSWORD", "需要分享密码", "分享密码错误或未提供"));
         }
     }
@@ -706,13 +911,16 @@ pub async fn public_link_info(State(state): State<AppState>, Extension(req): Ext
     let (_, root, _) = dataset_info(&state, &link.dataset_id, trace).await?;
     let target = safe_join(&root, &link.subpath)?;
     let meta = tokio::fs::metadata(&target).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享内容不存在"))?;
-    Ok(Json(json!({"requires_password": link.password_hash.is_some(), "kind": if meta.is_dir() { "directory" } else { "file" }, "name": target.file_name().and_then(|n| n.to_str()).unwrap_or(""), "size": if meta.is_dir() { 0 } else { meta.len() }, "allow_upload": link.allow_upload, "expires_at": link.expires_at})))
+    if link.password_hash.is_some() {
+        return Ok(Json(json!({"requires_password": true, "allow_upload": link.allow_upload, "expires_at": link.expires_at})));
+    }
+    Ok(Json(json!({"requires_password": false, "kind": if meta.is_dir() { "directory" } else { "file" }, "name": target.file_name().and_then(|n| n.to_str()).unwrap_or(""), "size": if meta.is_dir() { 0 } else { meta.len() }, "allow_upload": link.allow_upload, "expires_at": link.expires_at})))
 }
 
 pub async fn public_link_download(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, AxPath(token): AxPath<String>) -> ApiResult<Response> {
     let trace = &req.0;
     let link = resolve_link(&state, &token, trace).await?;
-    check_link_password(&link, &headers, &q, trace)?;
+    check_link_password(&link, &headers, &q, trace).await?;
     let (_, root, _) = dataset_info(&state, &link.dataset_id, trace).await?;
     let target = safe_join(&root, &link.subpath)?;
     let meta = tokio::fs::metadata(&target).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享内容不存在"))?;
@@ -724,22 +932,23 @@ pub async fn public_link_download(State(state): State<AppState>, Extension(req):
         let tmp_path = tmp_dir.join(format!("link-{}.zip", Uuid::new_v4()));
         let root2 = root.clone(); let target2 = target.clone(); let tmp2 = tmp_path.clone();
         let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("share").to_string();
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let packed = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let file = std::fs::File::create(&tmp2).map_err(|e| e.to_string())?;
             let mut zip = zip::ZipWriter::new(file);
             add_zip_recursive(&mut zip, &root2, &target2, &name)?;
             zip.finish().map_err(|e| e.to_string())?; Ok(())
-        }).await.map_err(|_| internal(trace))?.map_err(|e| bad_request(trace, e))?;
-        return stream_file(tmp_path, &headers, "share.zip", false, trace).await;
+        }).await.map_err(|_| internal(trace))?;
+        if let Err(e) = packed { let _ = tokio::fs::remove_file(&tmp_path).await; return Err(bad_request(trace, e)); }
+        return stream_file(tmp_path, &headers, "share.zip", false, true, trace).await;
     }
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("download").to_string();
-    stream_file(target, &headers, &name, false, trace).await
+    stream_file(target, &headers, &name, false, false, trace).await
 }
 
 pub async fn public_link_upload(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, AxPath(token): AxPath<String>, body: Body) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0;
     let link = resolve_link(&state, &token, trace).await?;
-    check_link_password(&link, &headers, &q, &trace)?;
+    check_link_password(&link, &headers, &q, trace).await?;
     if !link.allow_upload { return Err(ApiError::forbidden(trace, "LINAS-LINK-UPLOAD", "该分享不允许上传")); }
     let name = q.get("name").or_else(|| q.get("filename")).map(String::as_str).unwrap_or("");
     if !valid_name(name, 255) { return Err(ApiError::field(trace, "name", "文件名不合法")); }
@@ -748,14 +957,22 @@ pub async fn public_link_upload(State(state): State<AppState>, Extension(req): E
     crate::backup::ensure_dataset_writable(&state, &link.dataset_id, trace).await?;
     let base = safe_join(&root, &link.subpath)?;
     if !base.is_dir() { return Err(ApiError::conflict(trace, "分享目标不是目录，无法接收上传")); }
-    let target = safe_join(&root, &format!("{}/{}", link.subpath.trim_matches('/'), name))?;
+    let target_rel = format!("{}/{}", link.subpath.trim_matches('/'), name).trim_start_matches('/').to_string();
+    if worm_protected(&state, &link.dataset_id, &target_rel, trace).await? {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "WORM 路径不通过公开链接接收上传"));
+    }
+    let target = safe_join(&root, &target_rel)?;
     if target.exists() { return Err(ApiError::conflict(trace, "同名文件已存在")); }
     let tmp = base.join(format!(".linas-upload-{}", Uuid::new_v4()));
     let mut file = tokio::fs::File::create(&tmp).await.map_err(|_| internal(trace))?;
     let mut stream = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
     let bytes = tokio::io::copy(&mut stream, &mut file).await.map_err(|_| { let _ = std::fs::remove_file(&tmp); bad_request(trace, "上传数据流中断") })?;
     file.flush().await.map_err(|_| internal(trace))?; drop(file);
-    tokio::fs::rename(&tmp, &target).await.map_err(|_| internal(trace))?;
+    if let Err(e) = ensure_quota_space(&state, &link.dataset_id, &root, bytes, None, trace).await { let _ = tokio::fs::remove_file(&tmp).await; return Err(e); }
+    let tmp_for_job = tmp.clone(); let target_for_job = target.clone();
+    tokio::task::spawn_blocking(move || rename_noreplace(&tmp_for_job, &target_for_job)).await.map_err(|_| internal(trace))?.map_err(|e| {
+        if e.raw_os_error() == Some(libc::EEXIST) { ApiError::conflict(trace, "同名文件已存在") } else { internal(trace) }
+    })?;
     Ok((StatusCode::CREATED, Json(json!({"uploaded": true, "name": name, "size": bytes}))))
 }
 
@@ -763,6 +980,7 @@ pub async fn storage_usage(State(state): State<AppState>, Extension(req): Extens
     let trace = &req.0;
     require_cap(&ctx, trace, "files.use")?;
     let ds = q.get("dataset_id").ok_or_else(|| ApiError::field(trace, "dataset_id", "缺少 dataset_id"))?;
+    require_dataset_access(&state, &ctx, ds, "", false, trace).await?;
     let (_, root, _) = dataset_info(&state, ds, trace).await?;
     let root2 = root.clone();
     let (files, dirs, bytes) = tokio::task::spawn_blocking(move || -> (u64, u64, u64) {
@@ -808,8 +1026,13 @@ pub async fn extract_archive(State(state): State<AppState>, Extension(req): Exte
     if readonly { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-READONLY", "数据集只读", "只读数据集不能解压文件")); }
     let rel = clean_rel(&body.path)?;
     if rel.is_empty() { return Err(bad_request("path", "不能解压整个数据集根目录")); }
+    require_dataset_access(&state, &ctx, &body.dataset_id, &rel, false, trace).await?;
     let archive_full = safe_join(&root, &rel)?;
     let dest_rel = clean_rel(body.dest.as_deref().unwrap_or(""))?;
+    require_dataset_access(&state, &ctx, &body.dataset_id, &dest_rel, true, trace).await?;
+    if worm_protected(&state, &body.dataset_id, &dest_rel, trace).await? {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "解压出的文件未设置不可变属性，不能写入 WORM 保护目录"));
+    }
     let dest_full = safe_join(&root, &dest_rel)?;
     if !archive_full.is_file() {
         if !archive_full.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "压缩包不存在")); }
@@ -840,6 +1063,18 @@ pub async fn extract_archive(State(state): State<AppState>, Extension(req): Exte
                 let ft = mode & 0o170000;
                 if ft == 0o120000 { return Err((StatusCode::BAD_REQUEST, "LINAS-EXTRACT-SYMLINK", format!("压缩包包含符号链接: {}", rel.display()))); }
             }
+            use std::os::unix::fs::OpenOptionsExt;
+            let rel_str = rel.to_string_lossy().to_string();
+            let mut check_cur = dest_task.clone();
+            let parts: Vec<&str> = rel_str.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+            for part in parts.iter().take(parts.len().saturating_sub(if entry.is_dir() { 0 } else { 1 })) {
+                check_cur.push(part);
+                match std::fs::symlink_metadata(&check_cur) {
+                    Ok(m) if m.file_type().is_symlink() => return Err((StatusCode::BAD_REQUEST, "LINAS-EXTRACT-PATH", format!("解压路径经过已存在的符号链接，已拒绝: {}", rel_str))),
+                    Ok(m) if !m.is_dir() => return Err((StatusCode::UNPROCESSABLE_ENTITY, "LINAS-EXTRACT-PATH", format!("父路径不是目录: {}", rel_str))),
+                    _ => {}
+                }
+            }
             if entry.is_dir() {
                 std::fs::create_dir_all(&target).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "LINAS-EXTRACT-IO", e.to_string()))?;
                 continue;
@@ -849,12 +1084,25 @@ pub async fn extract_archive(State(state): State<AppState>, Extension(req): Exte
             total = total.saturating_add(size);
             if total > EXTRACT_MAX_TOTAL_BYTES { return Err((StatusCode::PAYLOAD_TOO_LARGE, "LINAS-EXTRACT-LIMIT", "解压总大小超过 8 GiB 限制".into())); }
             if let Some(parent) = target.parent() { std::fs::create_dir_all(parent).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "LINAS-EXTRACT-IO", e.to_string()))?; }
+            if let Ok(m) = std::fs::symlink_metadata(&target) {
+                if m.file_type().is_symlink() || m.is_dir() { return Err((StatusCode::CONFLICT, "LINAS-EXTRACT-CONFLICT", format!("目标为符号链接或目录，拒绝覆盖: {}", rel_str))); }
+            }
             if target.exists() && !overwrite { return Err((StatusCode::CONFLICT, "LINAS-EXTRACT-EXISTS", format!("目标文件已存在: {}", rel.display()))); }
-            let mut out = std::fs::File::create(&target).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "LINAS-EXTRACT-IO", e.to_string()))?;
-            let copied = std::io::copy(&mut entry, &mut out).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "LINAS-EXTRACT-IO", e.to_string()))?;
+            let tmp_out = target.parent().unwrap_or(&dest_task).join(format!(".linas-extract-out-{}", Uuid::new_v4()));
+            let mut out = std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).open(&tmp_out).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "LINAS-EXTRACT-IO", e.to_string()))?;
+            let copied = std::io::copy(&mut entry, &mut out).map_err(|e| { let _ = std::fs::remove_file(&tmp_out); (StatusCode::UNPROCESSABLE_ENTITY, "LINAS-EXTRACT-IO", e.to_string()) })?;
+            drop(out);
             if copied > EXTRACT_MAX_FILE_BYTES || total.saturating_add(copied.saturating_sub(size)) > EXTRACT_MAX_TOTAL_BYTES {
-                let _ = std::fs::remove_file(&target);
+                let _ = std::fs::remove_file(&tmp_out);
                 return Err((StatusCode::PAYLOAD_TOO_LARGE, "LINAS-EXTRACT-LIMIT", "解压数据量超过限制".into()));
+            }
+            if let Err(e) = rename_noreplace(&tmp_out, &target) {
+                if e.raw_os_error() == Some(libc::EEXIST) && overwrite {
+                    if let Err(re) = std::fs::rename(&tmp_out, &target) { let _ = std::fs::remove_file(&tmp_out); return Err((StatusCode::INTERNAL_SERVER_ERROR, "LINAS-EXTRACT-IO", re.to_string())); }
+                } else {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    return Err((StatusCode::CONFLICT, "LINAS-EXTRACT-EXISTS", format!("目标已存在或无法原子写入: {}", rel_str)));
+                }
             }
             #[cfg(unix)]
             {

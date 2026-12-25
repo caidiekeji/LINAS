@@ -332,9 +332,9 @@ class Layout:
         self.total_sectors = self.total_bytes // 512
         self.preset = preset
         if preset == "compact":
-            if size_gib < 8:
-                raise SystemExit("compact layout requires at least 8 GiB")
-            esp_size, root_size, swap_size = 256 * MIB, 3 * GIB, 256 * MIB
+            if size_gib < 14:
+                raise SystemExit("compact layout requires at least 14 GiB (install target >= 16GB)")
+            esp_size, root_size, swap_size = 256 * MIB, 3 * GIB, 512 * MIB
         else:
             if size_gib < 24:
                 raise SystemExit("factory layout requires at least 24 GiB")
@@ -520,6 +520,30 @@ def copy_tree(src: Path, dst: Path, *, skip: set[str] | None = None) -> None:
             target.symlink_to(os.readlink(path))
         elif path.is_file():
             copy_file(path, target)
+
+
+TARGET_MIN_BYTES = 14 * GIB + 512 * MIB  # 14.5 GiB: accepts nominal 16GB drives (~14.9 GiB)
+
+
+def target_fstab_text(layout: Layout) -> str:
+    return (
+        f"PARTUUID={layout.by_role['root_a']['unique']} / ext4 rw,noatime,errors=remount-ro 0 1\n"
+        f"PARTUUID={layout.by_role['data']['unique']} /system-data ext4 rw,noatime,errors=remount-ro 0 2\n"
+        f"PARTUUID={layout.by_role['swap']['unique']} none swap sw 0 0\n"
+        f"PARTUUID={layout.by_role['esp_a']['unique']} /boot/efi vfat rw,umask=077 0 2\n"
+    )
+
+
+def target_wants(overlay: Path) -> list[dict[str, str]]:
+    out = []
+    for target_dir in ("multi-user.target.wants", "sockets.target.wants"):
+        d = overlay / "etc/systemd/system" / target_dir
+        if not d.is_dir():
+            continue
+        for link in sorted(d.iterdir()):
+            if link.is_symlink():
+                out.append({"dir": target_dir, "unit": link.name, "target": os.readlink(link)})
+    return out
 
 
 def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict) -> tuple[Path, dict, dict]:
@@ -759,12 +783,7 @@ WantedBy=multi-user.target
     # blocking the console with an interactive configuration wizard.
     (overlay / "etc/machine-id").write_text("")
     (overlay / "etc/timezone").write_text("Etc/UTC\n")
-    (overlay / "etc/fstab").write_text(
-        f"PARTUUID={layout.by_role['root_a']['unique']} / ext4 rw,noatime,errors=remount-ro 0 1\n"
-        f"PARTUUID={layout.by_role['data']['unique']} /system-data ext4 rw,noatime,errors=remount-ro 0 2\n"
-        f"PARTUUID={layout.by_role['swap']['unique']} none swap sw 0 0\n"
-        f"PARTUUID={layout.by_role['esp_a']['unique']} /boot/efi vfat rw,umask=077 0 2\n"
-    )
+    (overlay / "etc/fstab").write_text(target_fstab_text(layout))
     for name, mode in [
         ("etc/hostname", 0o644), ("etc/hosts", 0o644), ("etc/machine-id", 0o444),
         ("etc/timezone", 0o644), ("etc/fstab", 0o644),
@@ -790,6 +809,23 @@ WantedBy=multi-user.target
     (overlay / "etc/systemd/network/10-linas-dhcp.network").write_text(
         "[Match]\nName=en* eth*\n\n[Network]\nDHCP=yes\nIPv6AcceptRA=yes\n")
     (overlay / "etc/systemd/network/10-linas-dhcp.network").chmod(0o644)
+
+    # systemd drop-in：高写入目录迁移成软链后，chrony 的 StateDirectory/LogsDirectory
+    # 会因 O_NOFOLLOW 报 ELOOP；nginx 必须在首启自签证书生成后才能通过 nginx -t。
+    for unit_name, text in [
+        ("chrony.service.d/10-linas-highwrite.conf",
+         "# Managed by LINAS. /var/lib/chrony and /var/log/chrony are symlinked to /system-data on first boot;\n"
+         "# systemd refuses O_NOFOLLOW on StateDirectory/LogsDirectory symlinks (ELOOP), so use the paths directly.\n"
+         "[Service]\nStateDirectory=\nLogsDirectory=\n"),
+        ("nginx.service.d/10-linas-tls.conf",
+         "# Managed by LINAS. Never start nginx before the first-boot self-signed certificate exists.\n"
+         "[Unit]\nWants=linas-tls-init.service\nAfter=linas-tls-init.service\n"),
+    ]:
+        path = overlay / "etc/systemd/system" / unit_name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.chmod(0o755)
+        path.write_text(text)
+        path.chmod(0o644)
     wants = overlay / "etc/systemd/system/multi-user.target.wants"
     optional_units = {
         "docker.service": "docker", "docker.socket": "docker",
@@ -1190,9 +1226,18 @@ print('UKI sections:', sections)
 
 def populate_fat(img: Path, tree: Path) -> None:
     env = {"MTOOLS_SKIP_CHECK": "1"}
-    run([PKG / "usr/bin/mcopy", "-i", img, "-s", "-p", "-m", tree / "EFI", "::/"], env=env)
-    out = run([PKG / "usr/bin/mdir", "-i", img, "::/EFI/BOOT", "::/EFI/LINUX"], env=env, capture=True)
+    # EFI/ 放 systemd-boot 与 A/B 两个 UKI，loader/loader.conf 决定默认启动槽位；
+    # 漏拷 loader/ 时 systemd-boot 会在两个 UKI 里自选（实测会选到 linas-b.efi，导致从空 root_b 启动）。
+    for sub in ("EFI", "loader"):
+        src = tree / sub
+        if not src.exists():
+            raise RuntimeError(f"ESP tree 缺少目录: {src}")
+        run([PKG / "usr/bin/mcopy", "-i", img, "-s", "-p", "-m", str(src), "::/"], env=env)
+    out = run([PKG / "usr/bin/mdir", "-i", img, "::/EFI/BOOT", "::/EFI/LINUX", "::/loader"], env=env, capture=True)
     print(out.strip())
+    conf = run([PKG / "usr/bin/mtype", "-i", img, "::/loader/loader.conf"], env=env, capture=True)
+    if "default linas-a.efi" not in conf:
+        raise RuntimeError(f"ESP 缺少默认启动槽位配置 loader/loader.conf: {conf!r}")
     run([PKG / "sbin/fsck.fat", "-n", img])
 
 
@@ -1246,6 +1291,8 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
         "/etc/systemd/system/multi-user.target.wants/linasd-priv.service",
         "/etc/systemd/system/multi-user.target.wants/linas-tls-init.service",
         "/etc/systemd/system/multi-user.target.wants/nginx.service",
+        "/etc/systemd/system/chrony.service.d/10-linas-highwrite.conf",
+        "/etc/systemd/system/nginx.service.d/10-linas-tls.conf",
         "/etc/systemd/system/multi-user.target.wants/chrony.service",
         "/etc/nginx/nginx.conf", "/etc/nginx/conf.d/linas.conf",
         "/etc/nginx/conf.d/linas-apps.conf",
@@ -1343,6 +1390,9 @@ def build_installer_initrd(dest: Path) -> tuple[Path, list[str]]:
         "xhci-hcd.ko.xz", "xhci-pci.ko.xz", "xhci-pci-renesas.ko.xz",
         "ehci-hcd.ko.xz", "ehci-pci.ko.xz", "usb-storage.ko.xz", "uas.ko.xz",
         "vfat.ko.xz", "fat.ko.xz", "nls_cp437.ko.xz", "nls_ascii.ko.xz",
+        # LIVE.IMG 是 ext4；缺少 ext4（及其依赖 jbd2/mbcache/crc16）时 mount /lower 报 ENODEV；
+        # ext4 开启 metadata_csum 时还要通过 crypto API 加载 crc32c 实现，否则报 "Cannot load crc32c driver"。
+        "ext4.ko.xz", "crc32c_generic.ko.xz",
     ]
     by_name = {}
     for path in dep_map:
@@ -1518,7 +1568,22 @@ def build_live_rootfs(rootfs: Path) -> Path:
     return live
 
 
-def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Path) -> Path:
+def verify_installer_iso(iso: Path, expected: dict[str, int]) -> None:
+    """ISO 目录项必须把每个载荷写成文件记录（不能退化成指向父目录的目录项）。"""
+    import sys
+    sys.path.insert(0, str(IMAGE_DIR))
+    from iso9660 import list_iso_files
+    entries = list_iso_files(iso)
+    for path, size in expected.items():
+        ent = entries.get(path)
+        if ent is None or ent["is_dir"] or ent["size"] != size:
+            raise RuntimeError(f"ISO 目录项校验失败: {path} -> {ent}，期望文件大小 {size}")
+    extents = [entries[p]["extent"] for p in expected]
+    if len(set(extents)) != len(extents) or 0 in extents:
+        raise RuntimeError(f"ISO 文件数据区 LBA 异常: {extents}")
+
+
+def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Path, overlay: Path) -> Path:
     import sys
     sys.path.insert(0, str(IMAGE_DIR))
     from iso9660 import build_iso
@@ -1529,10 +1594,12 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
         raise RuntimeError("installer UKI exceeds El Torito 16-bit sector count limit")
     live = build_live_rootfs(rootfs)
     layout_doc = {
-        "version": 1, "disk_guid": layout.disk_guid, "total_bytes": layout.total_bytes,
+        "version": 2, "disk_guid": layout.disk_guid, "total_bytes": layout.total_bytes,
         "parts": [{"name": p["name"], "role": p["role"], "start": p["start"],
                    "end": p["end"], "unique": p["unique"], "type": p["type"]} for p in layout.parts],
-        "fs_uuids": fs_uuids, "min_bytes": 7 * GIB + 256 * MIB,
+        "fs_uuids": fs_uuids, "min_bytes": TARGET_MIN_BYTES,
+        "target_fstab": target_fstab_text(layout),
+        "target_wants": target_wants(overlay),
     }
     # UEFI El Torito 引导映像必须是 FAT 文件系统映像（不能直接用裸 PE UKI，否则 OVMF 报 Not Found）。
     efiboot_fat = BUILD / "installer-efiboot.fat"
@@ -1554,12 +1621,19 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
     iso = OUT / "linas-0.1.0-amd64-installer.iso"
     if iso.exists():
         iso.unlink()
+    layout_bytes = json.dumps(layout_doc, indent=2).encode()
     build_iso(iso, {
         "/EFI/BOOT/BOOTX64.EFI": installer_uki,
         "/INSTALL/LIVE.IMG": live,
         "/INSTALL/ESP.FAT": esp_a,
-        "/INSTALL/LAYOUT.DAT": json.dumps(layout_doc, indent=2).encode(),
+        "/INSTALL/LAYOUT.DAT": layout_bytes,
     }, boot_image=efiboot_fat)
+    verify_installer_iso(iso, {
+        "/EFI/BOOT/BOOTX64.EFI": installer_uki.stat().st_size,
+        "/INSTALL/LIVE.IMG": live.stat().st_size,
+        "/INSTALL/ESP.FAT": esp_a.stat().st_size,
+        "/INSTALL/LAYOUT.DAT": len(layout_bytes),
+    })
     sha = sha256_file(iso)
     (OUT / "linas-0.1.0-amd64-installer.iso.sha256").write_text(f"{sha}  {iso.name}\n")
     print("INSTALLER ISO:", iso, iso.stat().st_size, "bytes")
@@ -1570,10 +1644,11 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", choices=["minimal", "full"], default="minimal",
-                        help="minimal = lean NAS system (default, 8 GiB compact); full = offline factory image")
+                        help="minimal = lean NAS system (default, 16 GiB compact layout); full = offline factory image")
     parser.add_argument("--layout", choices=["compact", "factory"], default=None,
-                        help="compact = small system disk; factory = 32 GiB six-partition test image")
-    parser.add_argument("--size-gib", type=int, default=None)
+                        help="compact = small system disk (16 GiB default, target >=16GB); factory = 32 GiB six-partition test image")
+    parser.add_argument("--size-gib", type=int, default=None,
+                        help="raw layout size in GiB (compact >= 14, factory >= 24; installer fits nominal 16GB disks)")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--no-compress", action="store_true")
     parser.add_argument("--iso", action="store_true",
@@ -1583,7 +1658,7 @@ def main() -> None:
     layout_mode = args.layout or ("factory" if args.profile == "full" else "compact")
     if args.profile == "full" and layout_mode != "factory":
         raise SystemExit("full profile requires --layout factory (8 GiB reserved root slots)")
-    size_gib = args.size_gib if args.size_gib is not None else (32 if layout_mode == "factory" else 8)
+    size_gib = args.size_gib if args.size_gib is not None else (32 if layout_mode == "factory" else 16)
     BUILD.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
     ensure_base()
@@ -1662,7 +1737,7 @@ def main() -> None:
         (OUT / (out_base.name + ".img.sha256")).write_text(f"{raw_sha}  {out_base.name}.img\n")
         print("IMAGE:", raw_out, raw_out.stat().st_size, "bytes")
     if args.iso:
-        build_installer_iso(layout, fs_uuids, rootfs, others["esp_a"])
+        build_installer_iso(layout, fs_uuids, rootfs, others["esp_a"], overlay)
     print("DONE")
 
 

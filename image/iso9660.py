@@ -232,12 +232,13 @@ def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str
     validation[1] = 0xEF  # EFI platform
     ident = b"LINAS NAS INSTALLER"
     validation[4:4 + len(ident)] = ident
-    validation[28:30] = b"\x55\xaa"  # El Torito 规范强制要求的 55AA 签名（字节 28-29）
+    # EDK2 IndustryStandard/ElTorito.h layout: Checksum at bytes 28-29, Id55AA (0x55, 0xAA) at bytes 30-31.
+    validation[28:30] = b"\x00\x00"
+    validation[30:32] = b"\x55\xaa"
     checksum = (-sum(struct.unpack("<16H", validation))) & 0xFFFF
-    struct.pack_into("<H", validation, 30, checksum)
-    # Recompute over the complete validation entry including the checksum so sum == 0 mod 65536.
-    words = struct.unpack("<16H", validation)
-    assert sum(words) & 0xFFFF == 0
+    struct.pack_into("<H", validation, 28, checksum)
+    assert sum(struct.unpack("<16H", validation)) & 0xFFFF == 0
+    assert validation[30:32] == b"\x55\xaa"
     catalog[0:32] = validation
     entry = bytearray(32)
     entry[0] = 0x88
@@ -261,20 +262,19 @@ def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str
         out.seek(pt_m_lba * SECTOR); out.write(path_table(True))
         for p in paths:
             buf = bytearray()
-            for ident, target, _size, is_dir, display in directory_entries(p):
-                if target is None:
-                    if ident == b"\x00":
-                        rr = (rr_sp + rr_er if p == "" else b"") + rr_px(True)
-                        buf += dir_record(ident, dir_lbas[p], dir_sizes[p], True, rr)
-                    else:
-                        parent = p.rsplit("/", 1)[0] if p and "/" in p else ""
-                        buf += dir_record(ident, dir_lbas[parent], dir_sizes[parent], True, rr_px(True))
+            for ident, target, size, is_dir, display in directory_entries(p):
+                if ident == b"\x00":
+                    rr = (rr_sp + rr_er if p == "" else b"") + rr_px(True)
+                    buf += dir_record(ident, dir_lbas[p], dir_sizes[p], True, rr)
+                elif ident == b"\x01":
+                    parent = p.rsplit("/", 1)[0] if p and "/" in p else ""
+                    buf += dir_record(ident, dir_lbas[parent], dir_sizes[parent], True, rr_px(True))
                 elif is_dir:
+                    assert target is not None
                     buf += dir_record(ident, dir_lbas[target], dir_sizes[target], True,
                                       rr_px(True) + rr_nm(display))
                 else:
-                    meta = dirs[p]["files"][ident.decode()]
-                    buf += dir_record(ident, file_lbas[(p, ident.decode())], meta["size"], False,
+                    buf += dir_record(ident, file_lbas[(p, ident.decode())], size, False,
                                       rr_px(False) + rr_nm(display))
             out.seek(dir_lbas[p] * SECTOR)
             out.write(buf)
@@ -313,3 +313,59 @@ def build_iso(output: Path, files: Dict[str, Union[Path, bytes]], volume_id: str
         if pad:
             out.write(b"\x00" * pad)
         out.flush()
+
+
+def list_iso_files(path: Path) -> dict[str, dict]:
+    """Parse an ISO9660 image and return {"/path": {"is_dir", "size", "extent"}}.
+
+    Uses Rock Ridge NM names when present (so names match what build_iso was given)
+    and falls back to the plain ISO identifier without the ";1" version suffix.
+    """
+    with open(path, "rb") as f:
+        f.seek(16 * SECTOR)
+        pvd = f.read(SECTOR)
+        if pvd[0] != 1 or pvd[1:6] != b"CD001":
+            raise ValueError("missing ISO9660 primary volume descriptor")
+        root = pvd[156:156 + 34]
+        root_lba = struct.unpack_from("<I", root, 2)[0]
+        root_size = struct.unpack_from("<I", root, 10)[0]
+        out: dict[str, dict] = {}
+        stack = [("", root_lba, root_size)]
+        while stack:
+            base, lba, size = stack.pop()
+            f.seek(lba * SECTOR)
+            data = f.read(size)
+            off = 0
+            while off < len(data):
+                rec_len = data[off]
+                if rec_len == 0:
+                    off = (off // SECTOR + 1) * SECTOR
+                    continue
+                rec = data[off:off + rec_len]
+                off += rec_len
+                if len(rec) < 33:
+                    break
+                extent = struct.unpack_from("<I", rec, 2)[0]
+                length = struct.unpack_from("<I", rec, 10)[0]
+                is_dir = bool(rec[25] & 2)
+                name_len = rec[32]
+                ident = rec[33:33 + name_len]
+                if ident in (b"\x00", b"\x01"):
+                    continue
+                display = None
+                pos = 33 + name_len + (name_len % 2)
+                while pos + 4 <= len(rec):
+                    sig = rec[pos:pos + 2]
+                    ent_len = rec[pos + 2]
+                    if ent_len < 4 or pos + ent_len > len(rec):
+                        break
+                    if sig == b"NM" and ent_len > 5:
+                        display = rec[pos + 5:pos + ent_len].decode("ascii", "replace")
+                    pos += ent_len
+                if display is None:
+                    display = ident.decode("ascii", "replace").rsplit(";", 1)[0]
+                full = f"{base}/{display}" if base else f"/{display}"
+                out[full] = {"is_dir": is_dir, "size": length, "extent": extent}
+                if is_dir:
+                    stack.append((full, extent, length))
+        return out

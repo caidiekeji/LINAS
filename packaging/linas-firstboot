@@ -164,6 +164,18 @@ def last_partition_index(entries: list[dict]) -> int:
     return max((entry["index"] for entry in entries if entry), default=0)
 
 
+def compute_data_end(gpt: dict, total_bytes: int, data: dict) -> int:
+    """Return new data end LBA: grow-only to last usable sector, never shrink or split."""
+    total_sectors = total_bytes // SECTOR
+    last_usable = total_sectors - 34
+    entries = gpt["entries"]
+    if data["end"] != max((e["end"] for e in entries if e), default=0):
+        if data["end"] < last_usable:
+            raise RuntimeError("LINAS_DATA 不是系统盘最后一个分区，拒绝在线扩容")
+        return data["end"]
+    return max(data["end"], last_usable)
+
+
 def plan_and_apply_gpt(device: str, state: dict) -> None:
     total = disk_size(device)
     total_sectors = total // SECTOR
@@ -174,51 +186,19 @@ def plan_and_apply_gpt(device: str, state: dict) -> None:
     data = next((e for e in entries if e and e["name"] == DATA_NAME), None)
     if not data:
         raise RuntimeError("LINAS_DATA partition not found")
-    if data["end"] != gpt["old_last_usable"] and gpt["old_last_usable"] >= total_sectors - 34:
-        # Already full size; nothing to do.
-        state.setdefault("disk", {})["already_full"] = True
-        return
-    if data["end"] != max((e["end"] for e in entries if e), default=0):
-        raise RuntimeError("LINAS_DATA 不是系统盘最后一个分区，拒绝在线扩容")
-    last_usable = total_sectors - 34
-    if data["end"] >= last_usable:
+    new_end = compute_data_end(gpt, total, data)
+    if new_end == data["end"]:
         state.setdefault("disk", {})["already_full"] = True
         return
 
     old_data = dict(data)
-    # On large disks keep system-data at 8 GiB and use the remaining blocks for
-    # the built-in primary data pool. Smaller disks simply grow system-data.
-    pool_entry = None
-    if total > SPLIT_THRESHOLD_BYTES and not any(e and e["name"] == POOL_NAME for e in entries):
-        desired_end = data["start"] + (DATA_TARGET_BYTES // SECTOR) - 1
-        if desired_end < last_usable:
-            data["end"] = desired_end
-            free_index = next((i for i, e in enumerate(entries) if e is None), None)
-            if free_index is None:
-                raise RuntimeError("GPT has no free partition slot for LINAS_POOL")
-            raw = bytearray(128)
-            raw[0:16] = uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4").bytes_le
-            raw[16:32] = uuid.uuid4().bytes_le
-            pool_start = data["end"] + 1
-            struct.pack_into("<QQQ", raw, 32, pool_start, last_usable, 0)
-            name = POOL_NAME.encode("utf-16le")[:72]
-            raw[56:56 + len(name)] = name
-            pool_entry = {"index": free_index + 1, "raw": raw, "start": pool_start,
-                          "end": last_usable, "attrs": 0, "name": POOL_NAME,
-                          "type": bytes(raw[0:16]), "unique": bytes(raw[16:32])}
-            entries[free_index] = pool_entry
-    else:
-        data["end"] = last_usable
-
-    # Rebuild the raw 128-byte entry with preserved GUIDs/name and updated end.
+    data["end"] = new_end
     struct.pack_into("<QQQ", data["raw"], 32, data["start"], data["end"], data["attrs"])
     write_gpt(device, gpt, entries, total_sectors)
     notify_partition(device, data, old_data)
-    if pool_entry:
-        notify_partition(device, pool_entry)
     state.setdefault("disk", {}).update({
         "device": device, "total_bytes": total, "data_start": data["start"],
-        "data_end": data["end"], "pool_partition_created": bool(pool_entry),
+        "data_end": data["end"], "pool_partition_created": False,
     })
 
 
@@ -263,6 +243,7 @@ def migrate_high_write_dirs(state: dict) -> None:
             continue
         if live.exists():
             if live.is_dir():
+                src_stat = live.stat()
                 target.mkdir(parents=True, exist_ok=True)
                 # Preserve existing ownership and timestamps when moving boot-time data.
                 for child in live.iterdir():
@@ -274,6 +255,10 @@ def migrate_high_write_dirs(state: dict) -> None:
                             dest.unlink()
                     shutil.move(str(child), str(dest))
                 shutil.rmtree(live)
+                # 目录本身的属主/权限必须一起保留（如 /var/lib/chrony 为 _chrony:0750，
+                # 否则迁移后 root:root 0755，chronyd 无法写入 driftfile）。
+                os.chown(target, src_stat.st_uid, src_stat.st_gid)
+                os.chmod(target, src_stat.st_mode & 0o7777)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(live), str(target))
@@ -286,39 +271,17 @@ def migrate_high_write_dirs(state: dict) -> None:
 
 
 def ensure_boot_pool(state: dict) -> None:
+    # Automatic pool creation on the system disk is intentionally not performed:
+    # storage pools are created by an explicit administrator action in storage management.
     pool_dev = Path("/dev/disk/by-partlabel") / POOL_NAME
-    if not pool_dev.exists() or not wait_for_path(pool_dev, 10):
+    if not pool_dev.exists():
         state["boot_pool"] = "not_present"
         return
-    # Never overwrite an existing pool: detect by label before creating.
-    import sqlite3
-    existing = False
-    db = Path("/system-data/linas.db")
-    if db.exists():
-        try:
-            with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
-                existing = conn.execute("SELECT 1 FROM storage_pools WHERE name = 'tank'").fetchone() is not None
-        except sqlite3.Error:
-            existing = False
     check = run(["/usr/sbin/zpool", "list", "-H", "-o", "name", "tank"])
     if check.returncode == 0:
         state["boot_pool"] = "existing"
-        return
-    if existing:
-        state["boot_pool"] = "db_registered_import_pending"
-        run(["/usr/sbin/zpool", "import", "tank"])
-        return
-    result = run(["/usr/sbin/zpool", "create", "-f", "-m", "/mnt/tank",
-                  "-O", "compression=lz4", "-O", "atime=off", "tank", str(pool_dev)])
-    if result.returncode != 0:
-        state["boot_pool"] = f"error: {result.stderr.strip()[:240]}"
-        return
-    run(["/usr/sbin/zfs", "create", "-o", "mountpoint=/mnt/tank/main", "tank/main"])
-    try:
-        shutil.chown("/mnt/tank/main", user=985, group=985)
-    except (OSError, LookupError):
-        pass
-    state["boot_pool"] = "created"
+    else:
+        state["boot_pool"] = "not_auto_created"
 
 
 def main() -> int:

@@ -4,14 +4,26 @@
 set -eu
 STATE=/system-data/slot-sync.done
 [ -f "$STATE" ] && exit 0
-ACTIVE=$(findmnt -n -o SOURCE / | sed 's/\[.*//')
-case "$ACTIVE" in
-  /dev/disk/by-partlabel/LINAS_ROOT_A) SRC=/dev/disk/by-partlabel/LINAS_ROOT_A; DST=/dev/disk/by-partlabel/LINAS_ROOT_B ;;
-  /dev/disk/by-partlabel/LINAS_ROOT_B) SRC=/dev/disk/by-partlabel/LINAS_ROOT_B; DST=/dev/disk/by-partlabel/LINAS_ROOT_A ;;
-  *) echo "unknown root source: $ACTIVE" >&2; exit 1 ;;
-esac
+# findmnt 的 SOURCE 通常是内核/initramfs 挂载时的设备路径（如 /dev/vda3），
+# 必须解析成真实设备节点后再与 by-partlabel 软链目标比较，不能直接比字符串。
+resolve_dev() { readlink -f "$1" 2>/dev/null || true; }
+ACTIVE_RAW=$(findmnt -n -o SOURCE / | sed 's/\[.*//')
+ACTIVE=$(resolve_dev "$ACTIVE_RAW")
+ROOT_A=$(resolve_dev /dev/disk/by-partlabel/LINAS_ROOT_A)
+ROOT_B=$(resolve_dev /dev/disk/by-partlabel/LINAS_ROOT_B)
+if [ -n "$ACTIVE" ] && [ "$ACTIVE" = "$ROOT_A" ]; then
+  SRC=/dev/disk/by-partlabel/LINAS_ROOT_A
+  DST=/dev/disk/by-partlabel/LINAS_ROOT_B
+elif [ -n "$ACTIVE" ] && [ "$ACTIVE" = "$ROOT_B" ]; then
+  SRC=/dev/disk/by-partlabel/LINAS_ROOT_B
+  DST=/dev/disk/by-partlabel/LINAS_ROOT_A
+else
+  echo "unknown root source: $ACTIVE_RAW -> $ACTIVE (A=${ROOT_A:-missing} B=${ROOT_B:-missing})" >&2
+  exit 1
+fi
 [ -b "$SRC" ] && [ -b "$DST" ] || exit 0
-# 备份槽位若是空文件系统也直接覆盖为活动槽位的完整镜像。
+# 备份槽位若是空文件系统也直接覆盖为活动槽位的完整镜像；同步前落盘以减少撕裂窗口。
+sync
 dd if="$SRC" of="$DST" bs=4M conv=fsync status=none
 /usr/sbin/tune2fs -L "LINAS_ROOT_${DST##*_}" "$DST" >/dev/null 2>&1 || true
 sync

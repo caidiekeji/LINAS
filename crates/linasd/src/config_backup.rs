@@ -363,18 +363,21 @@ async fn insert_doc_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, doc: &Value
                 let id_val = obj.get("id").cloned().unwrap_or(Value::Null);
                 let id_str = match &id_val { Value::String(s)=>s.clone(), Value::Number(n)=>n.to_string(), _=>return Err(format!("表 {table} 存在缺少主键 id 的行")) };
                 keep_ids.push(id_str.clone());
-                let mut q=sqlx::query(&set_sql);
-                for (c,v) in cols.iter().zip(vals.iter()) { if c.as_str()=="id" { continue; } q=bind_doc_value(q,v); }
-                q=q.bind(id_str.as_str());
-                let res=q.execute(&mut **tx).await.map_err(|e| format!("更新 {table} 失败：{e}"))?;
-                if res.rows_affected()==0 {
-                    let mut ins=sqlx::query(&insert_sql);
-                    for v in &vals { ins=bind_doc_value(ins,v); }
-                    ins.execute(&mut **tx).await.map_err(|e| format!("写入 {table} 失败：{e}"))?;
+                if cols.iter().any(|c| c.as_str() != "id") {
+                    let mut q=sqlx::query(&set_sql);
+                    for (c,v) in cols.iter().zip(vals.iter()) { if c.as_str()=="id" { continue; } q=bind_doc_value(q,v); }
+                    q=q.bind(id_str.as_str());
+                    let res=q.execute(&mut **tx).await.map_err(|e| format!("更新 {table} 失败：{e}"))?;
+                    if res.rows_affected()!=0 { continue; }
                 }
+                let mut ins=sqlx::query(&insert_sql);
+                for v in &vals { ins=bind_doc_value(ins,v); }
+                ins.execute(&mut **tx).await.map_err(|e| format!("写入 {table} 失败：{e}"))?;
             }
             // 删除快照中不存在的行（分批避免 SQLite 绑定参数上限）。
-            if keep_ids.is_empty() {
+            if table == "users" {
+                // Never delete user accounts that are absent from a configuration snapshot.
+            } else if keep_ids.is_empty() {
                 sqlx::query(&format!("DELETE FROM {table}")).execute(&mut **tx).await.map_err(|e| e.to_string())?;
             } else {
                 let existing: Vec<String> = sqlx::query_scalar(&format!("SELECT id FROM {table}")).fetch_all(&mut **tx).await.map_err(|e| e.to_string())?;
@@ -389,6 +392,9 @@ async fn insert_doc_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, doc: &Value
                 }
             }
             continue;
+        }
+        if table == "users" && (!includes_sensitive || !has_id || !missing.is_empty()) {
+            return Err("非敏感恢复或缺少完整列的快照不允许清空或重建 users 表".into());
         }
         if !cols.is_empty() { sqlx::query(&format!("DELETE FROM {table}")).execute(&mut **tx).await.map_err(|e| e.to_string())?; }
         for row in rows {
