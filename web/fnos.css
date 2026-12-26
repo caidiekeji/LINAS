@@ -60,7 +60,7 @@
 .fn-nav-sep.hidden{display:none}
 
 /* ---------- 页面与卡片 ---------- */
-.fn-page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--space-3);flex:0 0 auto;margin-bottom:var(--space-3);animation:osPaneIn var(--dur-2) var(--ease-out)}
+.fn-page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--space-3);flex:0 0 auto;margin-bottom:var(--space-3);animation:fnFade var(--dur-2) var(--ease-out)}
 .fn-page-head .fn-head-id{display:flex;align-items:center;gap:var(--space-3);min-width:0}
 .fn-head-ico{width:38px;height:38px;flex:0 0 38px;border-radius:12px;display:grid;place-items:center;background:color-mix(in srgb,var(--fn-accent) 12%,transparent);color:var(--fn-accent);border:1px solid color-mix(in srgb,var(--fn-accent) 16%,transparent)}
 .fn-head-ico .os-icon{width:19px;height:19px}
@@ -68,7 +68,7 @@
 .fn-page-head p{margin:0;color:var(--fn-muted);font-size:12px;line-height:1.5}
 .fn-page-head .fn-head-actions{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;justify-content:flex-end}
 
-.fn-scroll{flex:1;min-height:0;overflow:auto;padding:var(--space-1) var(--space-2) var(--space-6) var(--space-1);scrollbar-width:thin;scrollbar-color:var(--c-rgb-23-33-43-a28) transparent;animation:osPaneIn var(--dur-3) var(--ease-out)}
+.fn-scroll{flex:1;min-height:0;overflow:auto;padding:var(--space-1) var(--space-2) var(--space-6) var(--space-1);scrollbar-width:thin;scrollbar-color:var(--c-rgb-23-33-43-a28) transparent;animation:fnFade var(--dur-2) var(--ease-out)}
 .fn-scroll::-webkit-scrollbar{width:8px;height:8px}
 .fn-scroll::-webkit-scrollbar-thumb{background:var(--c-rgb-23-33-43-a24);border-radius:4px;border:2px solid transparent;background-clip:padding-box}
 .fn-scroll::-webkit-scrollbar-track{background:transparent}
@@ -192,8 +192,8 @@
 .fn-svc-side{display:flex;align-items:center;gap:var(--space-2);flex:0 0 auto}
 
 /* ---------- 设置窗口动效 ---------- */
-@keyframes fnRise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-@keyframes fnNavIn{from{transform:scaleY(.3);opacity:0}to{transform:scaleY(1);opacity:1}}
+@keyframes fnRise{from{opacity:0}to{opacity:1}}
+@keyframes fnNavIn{from{opacity:0}to{opacity:1}}
 @media (prefers-reduced-motion: reduce){
   .fn-card,.fn-stat,.fn-app-card,.fn-page-head,.fn-scroll,.fn-settings .os-settings-nav-btn.active::before{animation:none}
   .fn-card.fn-interactive:hover,.fn-app-card:hover{transform:none}
@@ -266,3 +266,18 @@ input[type="text"]:focus,input[type="search"]:focus,input[type="password"]:focus
   .fn-settings .fn-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   .fn-settings .os-settings-wallpapers{grid-template-columns:repeat(2,1fr)}
 }
+
+
+/* ---------- 设置页防抖：刷新数据时禁用入场动画 ---------- */
+@keyframes fnFade{from{opacity:0}to{opacity:1}}
+.fn-settings .os-settings-main.no-anim .fn-card,
+.fn-settings .os-settings-main.no-anim .fn-page-head,
+.fn-settings .os-settings-main.no-anim .fn-scroll{animation:none!important}
+
+/* ---------- Dock：选中/悬停统一为单一滑动高亮，随图标位置对齐 ---------- */
+.os-dock{position:absolute}
+.os-dock-app{background:transparent!important;box-shadow:none!important;z-index:1}
+.os-dock-app:hover,.os-dock-app.active{background:transparent!important;box-shadow:none!important}
+.os-dock-highlight{position:absolute;top:8px;bottom:8px;left:0;width:var(--dock-tile);border-radius:14px;background:var(--c-white-a44);border:1px solid var(--c-white-a55);box-shadow:inset 0 1px 0 var(--c-white-a78);pointer-events:none;z-index:0;opacity:0;transition:transform .18s cubic-bezier(.22,1,.36,1),width .18s ease,opacity .15s ease}
+:root[data-theme="dark"] .os-dock-highlight{background:var(--c-white-a11);border-color:var(--c-white-a14);box-shadow:inset 0 1px 0 var(--c-white-a18)}
+@media (max-width:760px){.os-dock-highlight{display:none}}

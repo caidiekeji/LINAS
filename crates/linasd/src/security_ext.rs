@@ -34,6 +34,7 @@ pub async fn baseline_fix(State(state): State<AppState>, Extension(req): Extensi
             let pass_on=cur.contains("PasswordAuthentication yes");
             let content=format!("# Managed by LINAS. Do not edit.\nPort {port}\nPermitRootLogin no\nPubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM yes\nX11Forwarding no\nAllowTcpForwarding no\nMaxAuthTries 3\n");
             priv_write_file(&state,path,&content,0o644,t).await?;
+            crate::nas_common::ensure_sshd_runtime(&state,t).await?;
             let check=priv_exec(&state,"sshd",&["-t".into()],None,t).await?;
             if !check.ok { if let Some(prev)=old { let _=priv_write_file(&state,path,&prev,0o644,t).await; } return Err(bad_cmd_error(t,"校验 SSH 配置",&check)); }
             let _=priv_exec(&state,"systemctl",&["try-reload-or-restart".into(),"ssh".into()],None,t).await;
@@ -236,6 +237,7 @@ async fn apply_sftp_config(state:&AppState,t:&str)->ApiResult<()> {
         if chroot { conf.push_str(&format!("    ChrootDirectory {p}\n")); }
     }
     priv_write_file(state,path,&conf,0o644,t).await?;
+    crate::nas_common::ensure_sshd_runtime(state,t).await?;
     let check=priv_exec(state,"sshd",&["-t".into()],None,t).await?;
     if !check.ok { if let Some(o)=old { let _=priv_write_file(state,path,&o,0o644,t).await; } return Err(bad_cmd_error(t,"校验 SFTP 配置",&check)); }
     let _=priv_exec(state,"systemctl",&["try-reload-or-restart".into(),"ssh".into()],None,t).await;
@@ -341,6 +343,7 @@ async fn apply_ssh_access(state:&AppState,t:&str)->ApiResult<()> {
     if !allow_groups.is_empty(){conf.push_str(&format!("AllowGroups {}\n",allow_groups.join(" ")));}
     if !deny_groups.is_empty(){conf.push_str(&format!("DenyGroups {}\n",deny_groups.join(" ")));}
     priv_write_file(state,path,&conf,0o644,t).await?;
+    crate::nas_common::ensure_sshd_runtime(state,t).await?;
     let check=priv_exec(state,"sshd",&["-t".into()],None,t).await?;
     if !check.ok { if let Some(o)=old { let _=priv_write_file(state,path,&o,0o644,t).await; } return Err(bad_cmd_error(t,"校验 SSH 访问控制",&check)); }
     let _=priv_exec(state,"systemctl",&["try-reload-or-restart".into(),"ssh".into()],None,t).await;

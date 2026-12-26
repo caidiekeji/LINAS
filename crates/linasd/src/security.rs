@@ -131,6 +131,7 @@ pub async fn ssh_configure(State(state): State<AppState>, Extension(req): Extens
     let previous = std::fs::read_to_string("/etc/ssh/sshd_config.d/linas.conf").ok();
     let content = format!("# Managed by LINAS. Do not edit.\nPort {}\nPermitRootLogin no\nPubkeyAuthentication yes\nPasswordAuthentication {}\nKbdInteractiveAuthentication no\nUsePAM yes\nX11Forwarding no\nMaxAuthTries 5\n", body.port, if body.password_authentication { "yes" } else { "no" });
     priv_write_file(&state, "/etc/ssh/sshd_config.d/linas.conf", &content, 0o644, trace).await?;
+    crate::nas_common::ensure_sshd_runtime(&state, trace).await?;
     let check = priv_exec(&state, "sshd", &["-t".into()], None, trace).await?;
     if !check.ok {
         if let Some(old) = previous { let _ = priv_write_file(&state, "/etc/ssh/sshd_config.d/linas.conf", &old, 0o644, trace).await; }

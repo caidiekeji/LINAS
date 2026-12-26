@@ -293,6 +293,15 @@ pub async fn append_audit_with_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, 
     }).await
 }
 
+/// 确保 sshd 的权限分离运行目录存在。部分最小化镜像启动后 /run 为 tmpfs，
+/// 缺少 /run/sshd 会让 `sshd -t` 直接以 "Missing privilege separation directory" 失败。
+pub async fn ensure_sshd_runtime(state: &AppState, trace: &str) -> ApiResult<()> {
+    if tokio::fs::metadata("/run/sshd").await.map(|m| m.is_dir()).unwrap_or(false) { return Ok(()); }
+    let out = priv_exec(state, "mkdir", &["-p".into(), "-m".into(), "0755".into(), "/run/sshd".into()], None, trace).await?;
+    if !out.ok { return Err(bad_cmd_error(trace, "准备 SSH 运行目录", &out)); }
+    Ok(())
+}
+
 pub fn bad_cmd_error(trace_id: &str, what: &str, output: &CmdOutput) -> ApiError {
     let detail = output.stderr.trim();
     let detail = if detail.is_empty() { output.stdout.trim() } else { detail };

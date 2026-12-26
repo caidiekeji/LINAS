@@ -755,11 +755,26 @@
   window.osSetSettingsPane = id => {
     if (id === 'dock') id = 'desktop';
     if (!PANES.some(p => p.id === id)) return;
+    const changed = OSK.settingsPane !== id;
     OSK.settingsPane = id;
-    window.osRefreshNative?.('settings');
+    const host = document.querySelector('#os-native-settings');
+    const main = host?.querySelector('.os-settings-main');
+    if (host && main && host.querySelector('.fn-settings')) {
+      // 只切换当前激活项与右侧内容区，侧栏保持不动，避免整窗重建造成抖动。
+      host.querySelectorAll('.os-settings-nav-btn').forEach(b => { const on = b.dataset.pane === id; b.classList.toggle('active', on); if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
+      if (changed) {
+        const def = PANES.find(p => p.id === id) || {};
+        main.classList.remove('no-anim');
+        main.dataset.pane = id;
+        main.setAttribute('aria-label', def.name || '');
+        main.innerHTML = window.osSettingsPaneHtml(id);
+        main.scrollTop = 0;
+        const scroller = main.querySelector('.fn-scroll'); if (scroller) scroller.scrollTop = 0;
+      }
+    } else {
+      window.osRefreshNative?.('settings');
+    }
     loadAux();
-    const main = document.querySelector('.os-settings-main');
-    if (main) main.classList.add('pane-in');
   };
   window.osSettingsPaneHtml = function (id) {
     switch (id) {

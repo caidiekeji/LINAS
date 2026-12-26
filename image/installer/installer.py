@@ -34,10 +34,13 @@ LINAS_UID = 985
 LINAS_GID = 985
 
 LOCK = threading.Lock()
+AUTO_REBOOT_DELAY = 8.0
+_REBOOT_STARTED = False
+
 STATE: dict = {
     "phase": "idle", "percent": 0, "message": "等待选择系统盘", "logs": [],
     "device": None, "started_at": None, "finished_at": None, "error": None,
-    "steps": [],
+    "steps": [], "auto_reboot_at": None, "reboot_cancelled": False, "rebooting": False,
 }
 
 
@@ -326,12 +329,97 @@ def write_and_verify_image(src: Path, dst: Path, expected_bytes_min: int = 0) ->
         raise RuntimeError(f"目标分区容量异常: {dst}")
 
 
+def _find_part_number(part: Path) -> int | None:
+    try:
+        name = os.path.basename(os.path.realpath(part))
+    except OSError:
+        return None
+    raw = read_text(f"/sys/class/block/{name}/partition")
+    return int(raw) if raw.isdigit() else None
+
+
+def prefer_target_boot(device: str) -> None:
+    """Best-effort: if efibootmgr is available, boot the installed disk on next reboot."""
+    if not device or not Path("/sys/firmware/efi").exists():
+        return
+    tool = shutil.which("efibootmgr")
+    if not tool:
+        return
+    part = _find_part_number(Path("/dev/disk/by-partlabel/esp_a"))
+    if not part:
+        return
+    out = run([tool, "-c", "-d", device, "-p", str(part), "-L", "LINAS", "-l", r"\EFI\BOOT\BOOTX64.EFI"], allow_fail=True)
+    match = re.search(r"Boot([0-9A-Fa-f]{4})", (out.stdout or "") + (out.stderr or ""))
+    if out.returncode == 0 and match:
+        run([tool, "-n", match.group(1)], allow_fail=True)
+        log(f"已设置下次从 {device} 启动（BootNext {match.group(1)}）")
+
+
+def _start_reboot(delay: float) -> bool:
+    global _REBOOT_STARTED
+    with LOCK:
+        if _REBOOT_STARTED or STATE.get("phase") != "done":
+            return False
+        _REBOOT_STARTED = True
+        STATE["rebooting"] = True
+        STATE["auto_reboot_at"] = None
+        device = STATE.get("device") or ""
+
+    def worker() -> None:
+        if delay > 0:
+            time.sleep(delay)
+        os.sync()
+        try:
+            prefer_target_boot(device)
+        except Exception as exc:
+            log(f"设置启动顺序失败（忽略）：{exc}")
+        subprocess.run(["sync"], capture_output=True)
+        subprocess.Popen(["reboot", "-f"])
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def schedule_auto_reboot(delay: float = AUTO_REBOOT_DELAY) -> None:
+    global _REBOOT_STARTED
+    with LOCK:
+        if _REBOOT_STARTED or STATE.get("phase") != "done" or STATE.get("reboot_cancelled"):
+            return
+        STATE["auto_reboot_at"] = time.time() + delay
+        STATE["rebooting"] = False
+    deadline = time.time() + delay
+
+    def waiter() -> None:
+        while time.time() < deadline:
+            with LOCK:
+                if STATE.get("reboot_cancelled") or _REBOOT_STARTED:
+                    return
+            time.sleep(0.2)
+        with LOCK:
+            if STATE.get("reboot_cancelled") or STATE.get("phase") != "done":
+                return
+        _start_reboot(0)
+
+    threading.Thread(target=waiter, daemon=True).start()
+
+
+def cancel_auto_reboot() -> bool:
+    with LOCK:
+        if _REBOOT_STARTED or STATE.get("phase") != "done":
+            return False
+        STATE["reboot_cancelled"] = True
+        STATE["auto_reboot_at"] = None
+    log("已取消自动重启，可点击“立即重启”进入 LINAS 初始设置")
+    return True
+
+
 def install_disk(device_arg: str) -> None:
     try:
         with LOCK:
             STATE.update({"phase": "running", "percent": 0, "message": "准备安装", "logs": [],
                           "device": device_arg, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                          "finished_at": None, "error": None, "steps": []})
+                          "finished_at": None, "error": None, "steps": [],
+                          "auto_reboot_at": None, "reboot_cancelled": False, "rebooting": False})
         layout = json.loads((SOURCE_DIR / "LAYOUT.DAT").read_text())
         device = os.path.realpath(device_arg)
         if not device.startswith("/dev/"):
@@ -384,10 +472,12 @@ def install_disk(device_arg: str) -> None:
         set_progress(97, "卸载检查并同步磁盘")
         run(["udevadm", "settle"], allow_fail=True)
         run(["sync"])
-        set_progress(100, "安装完成：请移除安装介质并重启进入 LINAS 系统")
+        set_progress(100, "安装完成：即将自动重启并进入 LINAS 初始设置")
         with LOCK:
             STATE["phase"] = "done"
             STATE["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        # 默认自动重启（提示移除安装介质，支持在倒计时内取消）。
+        schedule_auto_reboot()
     except Exception as exc:
         log(f"安装失败：{exc}")
         run(["umount", str(TARGET_MOUNT)], allow_fail=True)
@@ -496,12 +586,16 @@ class Handler(BaseHTTPRequestHandler):
                 phase = STATE["phase"]
             if phase != "done":
                 self._json(409, {"error": "安装尚未完成"}); return
+            with LOCK:
+                STATE["reboot_cancelled"] = True  # 阻止自动定时器重复触发
+            started = _start_reboot(0.5)
+            if not started:
+                self._json(409, {"error": "系统正在重启"}); return
             self._json(200, {"ok": True, "rebooting": True})
-            threading.Thread(target=lambda: (
-                time.sleep(0.5),
-                subprocess.run(["sync"]),
-                subprocess.Popen(["reboot", "-f"]),
-            ), daemon=True).start()
+        elif path == "/api/cancel-reboot":
+            if not cancel_auto_reboot():
+                self._json(409, {"error": "自动重启已开始或不可取消"}); return
+            self._json(200, {"ok": True, "auto_reboot_at": None})
         else:
             self._json(404, {"error": "not found"})
 

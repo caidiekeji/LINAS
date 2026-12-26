@@ -90,13 +90,16 @@
     <p class="sub" id="progress-message"></p>
     <div class="log" id="progress-log"></div>
     <div id="result" class="hidden"></div>
-    <div class="toolbar" id="reboot-wrap" style="display:none"><button class="primary" onclick="rebootNow()">安装完成，重启进入 LINAS</button></div>
+    <div class="toolbar" id="reboot-wrap" style="display:none"><button class="primary" id="reboot-btn" onclick="rebootNow()">立即重启进入 LINAS</button><button id="cancel-reboot-btn" onclick="cancelAutoReboot()">取消自动重启</button></div>
   </section>
 </div>
 <script>
 let disks = [];
 let chosen = null;
 let timer = null;
+let doneSeen = false;
+let failAfterDone = 0;
+let redirecting = false;
 
 function esc(v){ return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 async function loadDisks(){
@@ -142,23 +145,88 @@ async function startInstall(){
     btn.disabled = false; btn.textContent = '开始安装';
   }
 }
+function scheduleSetupRedirect(){
+  if(redirecting) return;
+  redirecting = true;
+  const host = location.hostname || 'localhost';
+  const target = location.protocol === 'https:' ? location.origin + '/' : `https://${host}/`;
+  const result = document.getElementById('result');
+  result.className = 'banner ok';
+  result.innerHTML = `系统正在重启并自动跳转到 LINAS 初始设置页面…<br><span class="sub">若未自动跳转，请打开 <a href="${esc(target)}" style="color:var(--accent-2)">${esc(target)}</a>（首次访问自签名证书时请选择继续访问）。</span>`;
+  result.classList.remove('hidden');
+  document.getElementById('reboot-wrap').style.display = 'none';
+  document.getElementById('progress-title').textContent = '正在重启';
+  document.getElementById('progress-message').textContent = '正在重启并进入 LINAS 初始设置页面…';
+  setTimeout(() => { location.href = target; }, 18000);
+}
 async function pollStatus(){
   try {
-    const s = await fetch('/api/status').then(x => x.json());
-    document.getElementById('progress-title').textContent = s.phase === 'done' ? '安装完成' : s.phase === 'error' ? '安装失败' : (s.device ? ('正在安装到 ' + s.device) : '准备中…');
+    const s = await fetch('/api/status', {cache:'no-store'}).then(x => x.json());
+    failAfterDone = 0;
+    document.getElementById('progress-title').textContent = s.rebooting ? '正在重启' : s.phase === 'done' ? '安装完成' : s.phase === 'error' ? '安装失败' : (s.device ? ('正在安装到 ' + s.device) : '准备中…');
     document.getElementById('progress-percent').textContent = (s.percent || 0) + '%';
     document.getElementById('progress-bar').style.width = (s.percent || 0) + '%';
     document.getElementById('progress-track').setAttribute('aria-valuenow', String(s.percent || 0));
-    document.getElementById('progress-message').textContent = s.message || '';
     document.getElementById('progress-log').textContent = (s.logs || []).join('\n');
     const log = document.getElementById('progress-log'); log.scrollTop = log.scrollHeight;
     const result = document.getElementById('result');
-    if(s.phase === 'error'){ result.className = 'banner err'; result.textContent = '错误：' + (s.error || '未知错误'); result.classList.remove('hidden'); clearInterval(timer); }
-    if(s.phase === 'done'){ result.className = 'banner ok'; result.textContent = 'LINAS 已写入所选系统盘。请拔掉安装介质（ISO/U 盘）后重启进入新系统。'; result.classList.remove('hidden'); document.getElementById('reboot-wrap').style.display='flex'; clearInterval(timer); }
-  } catch(e) {}
+    const msg = document.getElementById('progress-message');
+    if(s.phase === 'error'){ msg.textContent = s.message || ''; result.className = 'banner err'; result.textContent = '错误：' + (s.error || '未知错误'); result.classList.remove('hidden'); clearInterval(timer); return; }
+    if(s.phase === 'done'){
+      doneSeen = true;
+      document.getElementById('reboot-wrap').style.display = 'flex';
+      const cancelBtn = document.getElementById('cancel-reboot-btn');
+      if(s.rebooting || s.reboot_cancelled){ cancelBtn.disabled = true; cancelBtn.classList.add('hidden'); } else { cancelBtn.disabled = false; cancelBtn.classList.remove('hidden'); }
+      if(s.rebooting){
+        scheduleSetupRedirect();
+        return;
+      }
+      if(s.auto_reboot_at){
+        const remain = Math.max(0, Math.ceil(s.auto_reboot_at - Date.now() / 1000));
+        if(remain <= 0){ scheduleSetupRedirect(); return; }
+        msg.textContent = `LINAS 已写入所选系统盘。系统将在 ${remain} 秒后自动重启并进入初始设置，请拔出安装介质（ISO/U 盘）。`;
+        result.className = 'banner ok';
+        result.textContent = '安装完成，无需手动操作：即将自动重启并跳转到初始设置页面。';
+        result.classList.remove('hidden');
+      } else if(s.reboot_cancelled){
+        msg.textContent = '已取消自动重启。拔出安装介质后，可点击“立即重启进入 LINAS”。';
+        result.className = 'banner ok';
+        result.textContent = 'LINAS 已写入所选系统盘，等待重启进入初始设置。';
+        result.classList.remove('hidden');
+      }
+      return;
+    }
+    msg.textContent = s.message || '';
+  } catch(e) {
+    if(doneSeen && !redirecting){
+      failAfterDone++;
+      if(failAfterDone >= 3) scheduleSetupRedirect();
+    }
+  }
 }
 async function rebootNow(){
-  try { await fetch('/api/reboot', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}); document.getElementById('progress-message').textContent = '正在重启…'; } catch(e) {}
+  try {
+    const res = await fetch('/api/reboot', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const data = await res.json().catch(() => ({}));
+    if(!res.ok) throw new Error(data.error || '重启失败');
+    scheduleSetupRedirect();
+  } catch(e) {
+    document.getElementById('result').className = 'banner err';
+    document.getElementById('result').textContent = '重启失败：' + (e.message || String(e));
+    document.getElementById('result').classList.remove('hidden');
+  }
+}
+async function cancelAutoReboot(){
+  try {
+    const res = await fetch('/api/cancel-reboot', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const data = await res.json().catch(() => ({}));
+    if(!res.ok) throw new Error(data.error || '取消失败');
+    pollStatus();
+  } catch(e) {
+    document.getElementById('result').className = 'banner err';
+    document.getElementById('result').textContent = '取消自动重启失败：' + (e.message || String(e));
+    document.getElementById('result').classList.remove('hidden');
+  }
 }
 loadDisks();
 fetch('/api/status').then(x => x.json()).then(s => {

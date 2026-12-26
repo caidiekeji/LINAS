@@ -753,7 +753,7 @@ WantedBy=multi-user.target
     (overlay / "etc/minidlna.conf").chmod(0o644)
     (overlay / "etc/tmpfiles.d").mkdir(parents=True, exist_ok=True)
     (overlay / "etc/tmpfiles.d/linas.conf").write_text(
-        f"d /run/linas 0750 {LINAS_UID} {LINAS_GID} -\n")
+        f"d /run/linas 0750 {LINAS_UID} {LINAS_GID} -\nd /run/sshd 0755 0 0 -\n")
     (overlay / "etc/tmpfiles.d/linas.conf").chmod(0o644)
     sshd_default = overlay / "usr/share/openssh/sshd_config"
     copy_file(sshd_default, overlay / "etc/ssh/sshd_config", 0o644)

@@ -418,15 +418,25 @@ function osRenderDock() {
     const running = !!win; const active = running && OSK.active === id && !win.minimized;
     return `<button class="os-dock-app os-dock-pin${running ? ' running' : ''}${active ? ' active' : ''}" data-app="${id}" onclick="osDockClick(${js(id)})" oncontextmenu="osDockMenu(event,${js(id)})" aria-label="${esc(app.name)}"><span class="os-dock-tip">${esc(app.name)}</span>${osTile(app)}</button>`;
   }).join('');
-  host.innerHTML = pinnedHtml + `<span class="os-dock-sep" aria-hidden="true"></span>
+  host.innerHTML = `<span class="os-dock-highlight" aria-hidden="true"></span>` + pinnedHtml + `<span class="os-dock-sep" aria-hidden="true"></span>
     <button class="os-dock-app os-dock-util" onclick="osOpenLauncher()" aria-label="启动器" title="启动器"><span class="os-dock-tip">启动器</span>${osTile({icon:'i-grid'},{kind:'default'})}</button>
     <button class="os-dock-app os-dock-util" onclick="osShowDesktop()" aria-label="显示桌面" title="显示桌面"><span class="os-dock-tip">显示桌面</span>${osTile({icon:'i-layout'},{kind:'settings'})}</button>`;
   osBindDockMagnify(host);
+  requestAnimationFrame(() => osDockHighlightTo(host, host.querySelector('.os-dock-app.active')));
+}
+function osDockHighlightTo(host, target) {
+  const hl = host?.querySelector('.os-dock-highlight'); if (!hl) return;
+  const r = target?.getBoundingClientRect(), hr = host.getBoundingClientRect();
+  if (!r || !r.width || !hr.width) { hl.style.opacity = '0'; return; }
+  hl.style.width = `${r.width}px`;
+  hl.style.transform = `translateX(${Math.round(r.left - hr.left)}px)`;
+  hl.style.opacity = '1';
 }
 function osBindDockMagnify(host) {
-  host.onpointermove = null; host.onpointerleave = null;
-  if (OSK.mobile || !OSK.settings.dockMagnify) return;
   host.onpointermove = e => {
+    const hovered = e.target.closest?.('.os-dock-app');
+    if (hovered) osDockHighlightTo(host, hovered);
+    if (OSK.mobile || !OSK.settings.dockMagnify) return;
     host.classList.add('magnifying');
     const items = [...host.querySelectorAll('.os-dock-app')];
     items.forEach(btn => {
@@ -438,7 +448,10 @@ function osBindDockMagnify(host) {
       btn.style.setProperty('--mag', t.toFixed(3));
     });
   };
-  host.onpointerleave = () => { host.classList.remove('magnifying'); osDockReset(host); };
+  host.onpointerleave = () => {
+    if (!OSK.mobile && OSK.settings.dockMagnify) { host.classList.remove('magnifying'); osDockReset(host); }
+    osDockHighlightTo(host, host.querySelector('.os-dock-app.active'));
+  };
 }
 function osDockReset(host) {
   host.querySelectorAll('.os-dock-app').forEach(btn => {
@@ -1605,16 +1618,30 @@ window.osRefreshNative = id => {
   const active = document.activeElement, inside = active && host.contains(active);
   const focusId = inside ? active.id : '', focusPane = inside ? (active.dataset?.pane || '') : '', focusOnclick = inside ? (active.getAttribute('onclick') || '') : '';
   if (id === 'settings') {
-    const sc = host.querySelector('.os-settings-scroll'); const top = sc ? sc.scrollTop : 0;
-    const main = host.querySelector('.os-settings-main'); const paneTop = main ? main.scrollTop : 0;
-    const nav = host.querySelector('.os-settings-nav'); const navTop = nav ? nav.scrollTop : 0;
-    const side = host.querySelector('.os-settings-side'); const sideTop = side ? side.scrollTop : 0;
-    host.innerHTML = osRenderNative(id);
-    const ns = host.querySelector('.os-settings-scroll'); if (ns) ns.scrollTop = top;
-    const nm = host.querySelector('.os-settings-main'); if (nm) nm.scrollTop = paneTop;
-    // 切换设置项时保留左侧菜单的滚动位置，避免滚到底部选择后又跳回第一个
-    const nn = host.querySelector('.os-settings-nav'); if (nn) nn.scrollTop = navTop;
-    const nside = host.querySelector('.os-settings-side'); if (nside) nside.scrollTop = sideTop;
+    const main = host.querySelector('.os-settings-main');
+    const fnMode = !!(host.querySelector('.fn-settings') && main && window.OS_FNOS_PANES && typeof window.osSettingsPaneHtml === 'function');
+    if (fnMode) {
+      // 设置页数据刷新只替换右侧主区域，不重建侧栏，保留滚动位置并跳过入场动画，避免页面切换/刷新抖动。
+      const activeId = window.OS_FNOS_PANES.some(p => p.id === OSK.settingsPane) ? OSK.settingsPane : 'device';
+      const paneDef = window.OS_FNOS_PANES.find(p => p.id === activeId) || {};
+      const inner = main.querySelector('.fn-scroll'); const innerTop = inner ? inner.scrollTop : 0;
+      host.querySelectorAll('.os-settings-nav-btn').forEach(b => { const on = b.dataset.pane === activeId; b.classList.toggle('active', on); if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
+      main.classList.add('no-anim');
+      main.dataset.pane = activeId;
+      main.setAttribute('aria-label', paneDef.name || '');
+      main.innerHTML = window.osSettingsPaneHtml(activeId);
+      const newInner = main.querySelector('.fn-scroll'); if (newInner) newInner.scrollTop = innerTop;
+    } else {
+      const sc = host.querySelector('.os-settings-scroll'); const top = sc ? sc.scrollTop : 0;
+      const paneTop = main ? main.scrollTop : 0;
+      const nav = host.querySelector('.os-settings-nav'); const navTop = nav ? nav.scrollTop : 0;
+      const side = host.querySelector('.os-settings-side'); const sideTop = side ? side.scrollTop : 0;
+      host.innerHTML = osRenderNative(id);
+      const ns = host.querySelector('.os-settings-scroll'); if (ns) ns.scrollTop = top;
+      const nm = host.querySelector('.os-settings-main'); if (nm) nm.scrollTop = paneTop;
+      const nn = host.querySelector('.os-settings-nav'); if (nn) nn.scrollTop = navTop;
+      const nside = host.querySelector('.os-settings-side'); if (nside) nside.scrollTop = sideTop;
+    }
   } else host.innerHTML = osRenderNative(id);
   if (inside) {
     let target = focusId ? host.querySelector('#' + CSS.escape(focusId)) : null;
