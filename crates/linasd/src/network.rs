@@ -1001,7 +1001,7 @@ pub async fn webdav_auth(State(state): State<AppState>, Extension(req): Extensio
             return (StatusCode::FORBIDDEN, "目标数据集正在恢复，暂时只读").into_response();
         }
     }
-    let client_ip = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()).map(str::trim).filter(|v| !v.is_empty()).unwrap_or("127.0.0.1").to_string();
+    let client_ip = crate::nas_common::trusted_client_ip(&headers, &state.config);
     let ua: String = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(512).collect();
     {
         let _guard = state.audit_lock.lock().await;
@@ -1266,6 +1266,26 @@ pub async fn delete_logical_interface(State(state): State<AppState>, Extension(r
     if !reload.ok { let _ = restore_network_snapshot(&state, &snapshot, trace).await; return Err(bad_cmd_error(trace, "重载网络配置", &reload)); }
     audit_action(&state, &headers, &ctx, "network.logical.delete", "network_interface", Some(&name), json!({})).await;
     Ok(Json(json!({"deleted": true, "name": name})))
+}
+
+/// 列出物理网络接口（供带宽绑定、网络设置使用）。
+pub async fn list_physical_interfaces(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
+    let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
+    let mut items: Vec<Value> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        for name in names {
+            if name == "lo" { continue; }
+            let base = format!("/sys/class/net/{name}");
+            let read = |f: &str| std::fs::read_to_string(format!("{base}/{f}")).map(|v| v.trim().to_string()).unwrap_or_default();
+            let mac = read("address");
+            let oper = read("operstate");
+            let speed = read("speed").parse::<i64>().unwrap_or(0);
+            items.push(json!({"name": name, "mac": mac, "mac_address": mac, "state": oper, "operstate": oper, "speed_mbps": speed, "kind": if name.starts_with("wl") {"wifi"} else if name.starts_with("br") || name.starts_with("bond") || name.starts_with("vlan") { "logical" } else { "ethernet" }}));
+        }
+    }
+    Ok(Json(json!({"items": items})))
 }
 
 pub async fn list_logical_interfaces(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {

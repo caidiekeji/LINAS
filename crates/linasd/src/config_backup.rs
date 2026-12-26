@@ -497,7 +497,6 @@ pub async fn apply_restore(State(state): State<AppState>, Extension(req): Extens
     Ok(Json(json!({"id":id,"state":"awaiting_confirmation","applied_at":now,"confirm_deadline":deadline,"auto_rollback_minutes":10,"requires_reboot":true,"reboot_requested":reboot_requested,"reboot_error":reboot_error,"pre_restore_snapshot":snap_path.to_string_lossy()})))
 }
 
-async fn prev_preflight_state(_state: &AppState, _id: &str) -> &'static str { "protection_pending" }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

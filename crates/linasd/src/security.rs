@@ -317,9 +317,11 @@ pub(crate) fn valid_cron(expr: &str) -> bool {
 
 pub(crate) fn cron_matches(expr: &str, now: DateTime<Utc>) -> bool {
     use chrono::{Datelike, Timelike};
+    // 计划任务使用系统本地时区解释 cron 表达式（而非 UTC）。
+    let local = now.with_timezone(&chrono::Local);
     let parts: Vec<&str> = expr.split_whitespace().collect();
     if parts.len() != 5 { return false; }
-    cron_field(parts[0], now.minute(), 0, 59) && cron_field(parts[1], now.hour(), 0, 23) && cron_field(parts[2], now.day(), 1, 31) && cron_field(parts[3], now.month(), 1, 12) && cron_field(parts[4], now.weekday().num_days_from_sunday(), 0, 6)
+    cron_field(parts[0], local.minute(), 0, 59) && cron_field(parts[1], local.hour(), 0, 23) && cron_field(parts[2], local.day(), 1, 31) && cron_field(parts[3], local.month(), 1, 12) && cron_field(parts[4], local.weekday().num_days_from_sunday(), 0, 6)
 }
 
 pub async fn list_tasks(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
@@ -384,7 +386,13 @@ async fn execute_task(state: &AppState, action: &str, payload: &Value) -> ApiRes
         }
         "snapshot" => {
             let ds = payload["dataset_id"].as_str().unwrap_or(""); let name = payload["name"].as_str().unwrap_or("");
-            let row = sqlx::query("SELECT pool_id, name FROM storage_datasets WHERE id = ?").bind(ds).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "数据集"))?;
+            if name.is_empty() || name.len() > 128 || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+                return Err(ApiError::field(trace, "name", "快照名称只能包含字母、数字、点、下划线和连字符"));
+            }
+            let row = sqlx::query("SELECT d.pool_id, d.name, p.fs_type FROM storage_datasets d LEFT JOIN storage_pools p ON p.name = d.pool_id WHERE d.id = ?").bind(ds).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "数据集"))?;
+            if !row_opt_str(&row, "fs_type").map(|f| f == "zfs").unwrap_or(true) {
+                return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-DS-UNSUPPORTED", "该数据集不支持快照", "仅 ZFS 数据集支持原生快照"));
+            }
             let full = format!("{}/{}@{name}", row_str(&row, "pool_id"), row_str(&row, "name"));
             let out = priv_exec(state, "zfs", &["snapshot".into(), full.clone()], None, trace).await?;
             if !out.ok { return Err(bad_cmd_error(trace, "创建快照", &out)); }

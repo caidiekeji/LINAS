@@ -1657,7 +1657,7 @@ window.osLoadTaskCenter = async force => {
   const items = [];
   try {
     const diag = await api('/system/diagnostics/packages').catch(() => null);
-    if (diag) (diag.items || []).slice(0, 20).forEach(p => items.push({id:'diag:' + p.id, title:'诊断包生成', resource:p.filename, state:'success', created_at:p.created_at, finished_at:p.created_at, icon:'i-tool', log:`文件：${p.filename}\n大小：${fmtBytes(p.size_bytes)}\nSHA-256：${p.sha256}\n过期时间：${fmtDate(p.expires_at)}`}));
+    if (diag) (diag.items || []).slice(0, 20).forEach(p => items.push({id:'diag:' + p.id, title:'诊断包生成', resource:p.filename, state:(p.state || p.status || 'unknown'), created_at:p.created_at, finished_at:p.created_at, icon:'i-tool', log:`文件：${p.filename}\n大小：${fmtBytes(p.size_bytes)}\nSHA-256：${p.sha256}\n过期时间：${fmtDate(p.expires_at)}`}));
   } catch (_) {}
   if (osCan(['backup.manage'])) {
     try {

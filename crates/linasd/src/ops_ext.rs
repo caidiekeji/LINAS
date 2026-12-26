@@ -14,7 +14,7 @@ use crate::{
     AppState,
     error::{ApiError, ApiResult},
     monitor::Metrics,
-    nas_common::{NasJson, audit_action, bad_cmd_error, iso_now, new_id, priv_exec, priv_write_file, require_cap, row_opt_str, row_str, valid_name},
+    nas_common::{CmdOutput, NasJson, audit_action, bad_cmd_error, iso_now, new_id, priv_exec, priv_write_file, require_cap, row_opt_str, row_str, valid_name},
     request_id::RequestId,
 };
 
@@ -113,8 +113,9 @@ async fn deliver_external(state: &AppState, kind: &str, name: &str, config: &Val
                 }
                 let payload_path = format!("/run/linas/notify-{event_id}.json");
                 priv_write_file(state, &payload_path, &payload, 0o600, "notification").await.map_err(|_| "无法写入通知临时文件".to_string())?;
-                let mut args = vec!["-sS".to_string(), "-o".to_string(), "/dev/null".to_string(), "-w".to_string(), "%{http_code}".to_string(), "--max-time".to_string(), "10".to_string(), "-X".to_string(), "POST".to_string()];
-                args.extend(headers); args.extend(["--data-binary".into(), format!("@{payload_path}"), url]);
+                // G-12：Webhook 超时 5 秒。
+                let mut args = vec!["-sS".to_string(), "-o".to_string(), "/dev/null".to_string(), "-w".to_string(), "%{http_code}".to_string(), "--max-time".to_string(), "5".to_string(), "-X".to_string(), "POST".to_string()];
+                args.extend(headers); args.extend(["--data-binary".into(), format!("@{payload_path}"), "--url".into(), url]);
                 let out = priv_exec(state, "curl", &args, None, "notification").await.map_err(|_| "执行 curl 失败".to_string())?;
                 let _ = tokio::fs::remove_file(&payload_path).await;
                 let code: u16 = out.stdout.trim().parse().unwrap_or(0);
@@ -135,15 +136,19 @@ async fn deliver_external(state: &AppState, kind: &str, name: &str, config: &Val
                 let enc = config["encryption"].as_str().unwrap_or("starttls");
                 let implicit_tls = matches!(enc, "tls" | "tlsx") || (enc != "starttls" && port == 465);
                 let scheme = if implicit_tls { "smtps" } else { "smtp" };
-                let mut cfg = format!("url = \"{scheme}://{host}:{port}\"\nmail-from = \"{from}\"\nmail-rcpt = \"{}\"\n", recipients[0]);
-                for r in recipients.iter().skip(1) { cfg.push_str(&format!("mail-rcpt = \"{r}\"\n")); }
+                // 所有 SMTP 参数直接以 argv 传入 curl，避免配置文件注入。
+                if [&host, &from, &username].iter().any(|v| v.chars().any(|c| c.is_control() || c.is_whitespace())) || recipients.iter().any(|r| r.chars().any(|c| c.is_control() || c.is_whitespace()) || !r.contains('@')) {
+                    return Err("SMTP 配置包含非法字符".into());
+                }
+                let mut args: Vec<String> = vec!["-sS".into(), "--max-time".into(), "20".into(), "--url".into(), format!("{scheme}://{host}:{port}"), "--mail-from".into(), from.clone()];
+                for r in &recipients { args.push("--mail-rcpt".into()); args.push(r.clone()); }
                 // STARTTLS 必须成功升级后才允许发送；implicit TLS 由 smtps:// 强制。
-                if !implicit_tls { cfg.push_str("ssl-reqd\n"); }
-                if !username.is_empty() { cfg.push_str(&format!("user = \"{username}:{}\"\n", secret.replace('"', ""))); }
-                priv_write_file(state, &format!("/run/linas/mail-{event_id}.cfg"), &cfg, 0o600, "notification").await.map_err(|_| "无法写入邮件配置".to_string())?;
+                if !implicit_tls { args.push("--ssl-reqd".into()); }
+                if !username.is_empty() { args.push("--user".into()); args.push(format!("{username}:{secret}")); }
                 let body_path = format!("/run/linas/mail-{event_id}.txt"); priv_write_file(state, &body_path, &format!("Subject: {prefix} [{severity}] {title}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"), 0o600, "notification").await.map_err(|_| "无法写入邮件正文".to_string())?;
-                let out = priv_exec(state, "curl", &["-sS".into(), "--max-time".into(), "20".into(), "-K".into(), format!("/run/linas/mail-{event_id}.cfg"), "--upload-file".into(), body_path.clone()], None, "notification").await.map_err(|_| "执行 SMTP 发送失败".to_string())?;
-                let _ = tokio::fs::remove_file(&format!("/run/linas/mail-{event_id}.cfg")).await; let _ = tokio::fs::remove_file(&body_path).await;
+                args.push("--upload-file".into()); args.push(body_path.clone());
+                let out = priv_exec(state, "curl", &args, None, "notification").await.map_err(|_| "执行 SMTP 发送失败".to_string())?;
+                let _ = tokio::fs::remove_file(&body_path).await;
                 if out.ok { Ok(json!({"smtp": host})) } else { Err(format!("{}（SMTP 服务器 {}:{}）", classify_smtp_error(out.stderr.trim(), out.status), host, port)) }
             }
         }
@@ -164,12 +169,12 @@ async fn notify_channel_failure_desktop(state: &AppState, notification_id: &str,
     let now_s = iso_now();
     for uid in users {
         let _ = sqlx::query("INSERT INTO user_notifications (id, user_id, severity, category, title, body, resource_type, resource_id, dedupe_key, state, created_at) VALUES (?, ?, 'critical', 'system', ?, ?, 'notification', ?, ?, 'unread', ?)")
-            .bind(new_id()).bind(&uid).bind("通知渠道故障").bind(format!("关键通知（{severity}）通过渠道「{name}」投递失败（已重试 1 次）：{}", error.chars().take(300).collect::<String>())).bind(notification_id).bind(&key).bind(&now_s)
+            .bind(new_id()).bind(&uid).bind("通知渠道故障").bind(format!("关键通知（{severity}）通过渠道「{name}」投递失败（已重试 2 次）：{}", error.chars().take(300).collect::<String>())).bind(notification_id).bind(&key).bind(&now_s)
             .execute(&state.pool).await;
     }
 }
 
-/// 发送一条通知到渠道并记录投递事件；外部渠道首次失败后异步 30 秒重试 1 次，critical 最终失败写入本地桌面通知。
+/// 发送一条通知到渠道并记录投递事件；外部渠道首次失败后按 1 秒、4 秒指数退避重试 2 次（G-12），critical 最终失败写入本地桌面通知。
 async fn send_notification_row(state: &AppState, row: &sqlx::sqlite::SqliteRow, severity: &str, title: &str, body: &str) -> Result<(), String> {
     let id = row_str(row, "id");
     let kind = row_str(row, "kind");
@@ -186,17 +191,23 @@ async fn send_notification_row(state: &AppState, row: &sqlx::sqlite::SqliteRow, 
             let st = state.clone(); let eid = event_id.clone(); let nid = id.clone(); let nm = name.clone(); let sv = severity.to_string();
             let tt = title.to_string(); let bb = body.to_string(); let fe = first_err.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                let res2 = deliver_external(&st, &kind, &nm, &config, &secret, &sv, &tt, &bb, &eid).await;
-                let sent = iso_now();
-                match res2 {
-                    Ok(_) => { let _ = sqlx::query("UPDATE notification_events SET status = 'sent', error = NULL, sent_at = ?, retry_count = 1 WHERE id = ?").bind(&sent).bind(&eid).execute(&st.pool).await; }
-                    Err(e2) => {
-                        let _ = sqlx::query("UPDATE notification_events SET status = 'failed', error = ?, retry_count = 1 WHERE id = ?").bind(e2.chars().take(500).collect::<String>()).bind(&eid).execute(&st.pool).await;
-                        tracing::error!(channel = %nid, error = %e2, first_error = %fe, "notification delivery failed after retry");
-                        if sv == "critical" { notify_channel_failure_desktop(&st, &nid, &nm, &sv, &e2).await; }
+                let mut last_err = fe.clone();
+                for (attempt, delay_secs) in [(1i64, 1u64), (2i64, 4u64)] {
+                    tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                    match deliver_external(&st, &kind, &nm, &config, &secret, &sv, &tt, &bb, &eid).await {
+                        Ok(_) => {
+                            let sent = iso_now();
+                            let _ = sqlx::query("UPDATE notification_events SET status = 'sent', error = NULL, sent_at = ?, retry_count = ? WHERE id = ?").bind(&sent).bind(attempt).bind(&eid).execute(&st.pool).await;
+                            return;
+                        }
+                        Err(e2) => {
+                            last_err = e2;
+                            let _ = sqlx::query("UPDATE notification_events SET status = 'failed', error = ?, retry_count = ? WHERE id = ?").bind(last_err.chars().take(500).collect::<String>()).bind(attempt).bind(&eid).execute(&st.pool).await;
+                        }
                     }
                 }
+                tracing::error!(channel = %nid, error = %last_err, first_error = %fe, "notification delivery failed after retries");
+                if sv == "critical" { notify_channel_failure_desktop(&st, &nid, &nm, &sv, &last_err).await; }
             });
         }
         return Err(first_err);
@@ -918,6 +929,19 @@ fn ddns_curl_url(provider: &str, update_url: &str, domain: &str, username: &str,
     }
 }
 
+/// Execute a DDNS update with curl using argv directly. A curl config file (-K) is
+/// deliberately avoided because user-supplied values containing newlines could inject
+/// config directives such as `url` or `upload-file`.
+async fn ddns_http_call(state: &AppState, provider: &str, url: &str, domain: &str, password: &str, ip: &str, trace: &str) -> Result<CmdOutput, ApiError> {
+    let mut args: Vec<String> = vec!["-fsS".into(), "--max-time".into(), "15".into(), "--proto".into(), "=http,https".into()];
+    if provider == "cloudflare" {
+        let body = serde_json::json!({"type": "A", "name": domain, "content": ip, "ttl": 120}).to_string();
+        args.extend(["-X".into(), "PATCH".into(), "-H".into(), format!("Authorization: Bearer {password}"), "-H".into(), "Content-Type: application/json".into(), "--data-raw".into(), body]);
+    }
+    args.extend(["--url".into(), url.to_string()]);
+    priv_exec(state, "curl", &args, None, trace).await
+}
+
 pub async fn list_ddns(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
     let rows = sqlx::query("SELECT id, provider, domain, username, update_url, enabled, last_ip, last_status, last_run_at, created_at FROM ddns_configs ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
@@ -936,8 +960,10 @@ pub async fn create_ddns(State(state): State<AppState>, Extension(req): Extensio
     if body.username.len() > 200 || body.username.contains(['\n', '\r', ' ']) { return Err(ApiError::field(trace, "username", "用户名不合法")); }
     if body.provider == "custom" && body.update_url.is_empty() { return Err(ApiError::field(trace, "update_url", "custom 服务商必须提供 update_url")); }
     if !body.update_url.is_empty() && body.update_url.len() > 1024 { return Err(ApiError::field(trace, "update_url", "update_url 过长")); }
+    if body.update_url.chars().any(|c| c.is_control() || c.is_whitespace()) { return Err(ApiError::field(trace, "update_url", "update_url 不得包含空白或控制字符")); }
     let pass = body.password.unwrap_or_default();
     if pass.is_empty() { return Err(ApiError::field(trace, "password", "DDNS 需要鉴权令牌或密码")); }
+    if pass.chars().any(char::is_control) { return Err(ApiError::field(trace, "password", "令牌或密码不得包含换行或其他控制字符")); }
     let enc = state.master_key.seal(pass.as_bytes()).map_err(|_| internal(trace))?;
     let id = new_id(); let now = iso_now();
     sqlx::query("INSERT INTO ddns_configs (id, provider, domain, username, password_enc, update_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -972,16 +998,7 @@ pub async fn run_ddns(State(state): State<AppState>, Extension(req): Extension<R
     let password = row_opt_str(&r, "password_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
     let ip = public_ip(&state, trace).await.map_err(|e| ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-DDNS-IP", "公网 IP 探测失败", e))?;
     let url = ddns_curl_url(&provider, &update_url, &domain, &username, &password, &ip).map_err(|e| ApiError::field(trace, "update_url", e))?;
-    let tmp_cfg = format!("/run/linas/ddns-{id}.cfg");
-    if provider == "noip" {
-        priv_write_file(&state, &tmp_cfg, &format!("url = \"{url}\"\n"), 0o600, trace).await?;
-    } else if provider == "cloudflare" {
-        priv_write_file(&state, &tmp_cfg, &format!("url = \"{url}\"\nrequest = \"PATCH\"\nheader = \"Authorization: Bearer {}\"\nheader = \"Content-Type: application/json\"\ndata = \"{{\\\"type\\\":\\\"A\\\",\\\"name\\\":\\\"{domain}\\\",\\\"content\\\":\\\"{ip}\\\",\\\"ttl\\\":120}}\"\n", password), 0o600, trace).await?;
-    } else {
-        priv_write_file(&state, &tmp_cfg, &format!("url = \"{url}\"\n"), 0o600, trace).await?;
-    }
-    let out = priv_exec(&state, "curl", &["-fsS".into(), "--max-time".into(), "15".into(), "-K".into(), tmp_cfg.clone()], None, trace).await;
-    let _ = tokio::fs::remove_file(&tmp_cfg).await;
+    let out = ddns_http_call(&state, &provider, &url, &domain, &password, &ip, trace).await;
     let (ok, status_text) = match out {
         Ok(o) if o.ok && !o.stdout.to_ascii_lowercase().contains("badauth") && !o.stdout.to_ascii_lowercase().contains("nohost") && !o.stdout.to_ascii_lowercase().contains("\"success\":false") => (true, format!("ok ip={ip} {}", o.stdout.trim().chars().take(120).collect::<String>())),
         Ok(o) => (false, format!("failed {}", o.stderr.trim().chars().take(200).collect::<String>())),
@@ -1009,11 +1026,7 @@ async fn run_ddns_internal(state: &AppState, id: &str) -> Result<(), String> {
     let password = row_opt_str(&r, "password_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
     let ip = public_ip(state, "ddns-tick").await?;
     let url = ddns_curl_url(&provider, &update_url, &domain, &username, &password, &ip)?;
-    let tmp_cfg = format!("/run/linas/ddns-{id}.cfg");
-    let cfg = if provider == "cloudflare" { format!("url = \"{url}\"\nrequest = \"PATCH\"\nheader = \"Authorization: Bearer {password}\"\nheader = \"Content-Type: application/json\"\ndata = \"{{\\\"type\\\":\\\"A\\\",\\\"name\\\":\\\"{domain}\\\",\\\"content\\\":\\\"{ip}\\\",\\\"ttl\\\":120}}\"\n") } else { format!("url = \"{url}\"\n") };
-    priv_write_file(state, &tmp_cfg, &cfg, 0o600, "ddns-tick").await.map_err(|_| "keyfile")?;
-    let out = priv_exec(state, "curl", &["-fsS".into(), "--max-time".into(), "15".into(), "-K".into(), tmp_cfg.clone()], None, "ddns-tick").await;
-    let _ = tokio::fs::remove_file(&tmp_cfg).await;
+    let out = ddns_http_call(state, &provider, &url, &domain, &password, &ip, "ddns-tick").await;
     let (ok, status_text) = match out { Ok(o) if o.ok => (true, format!("ok ip={ip} {}", o.stdout.trim().chars().take(120).collect::<String>())), Ok(o) => (false, format!("failed {}", o.stderr.trim().chars().take(200).collect::<String>())), Err(_) => (false, "curl 执行失败".into()) };
     let now = iso_now();
     let _ = sqlx::query("UPDATE ddns_configs SET last_ip = ?, last_status = ?, last_run_at = ?, updated_at = ? WHERE id = ?").bind(&ip).bind(&status_text).bind(&now).bind(&now).bind(id).execute(&state.pool).await;

@@ -181,6 +181,12 @@ pub async fn publish_service_password(state: &AppState, username: &str, password
 }
 
 pub async fn ensure_os_user(state: &AppState, username: &str, uid: i64, display_name: &str, password: Option<&str>, trace_id: &str) -> bool {
+    //  Defense in depth: the DB username maps to an OS account, so reject invalid or
+    //  privileged names even if an upstream validation is bypassed.
+    if crate::crypto::validate_username(username).is_err() || username == "root" {
+        tracing::error!(username, "refusing to create OS account for invalid or reserved username");
+        return false;
+    }
     let useradd = priv_exec(state, "useradd", &[
         "-M".into(), "-N".into(), "-u".into(), uid.to_string(), "-g".into(), "65534".into(),
         "-s".into(), "/usr/sbin/nologin".into(), "-c".into(), display_name.to_string(), username.to_string(),
@@ -192,10 +198,26 @@ pub async fn ensure_os_user(state: &AppState, username: &str, uid: i64, display_
         }
     }
     if let Some(password) = password {
-        let _ = priv_exec(state, "chpasswd", &[], Some(format!("{username}:{password}\n").as_str()), trace_id).await;
-        publish_service_password(state, username, password, trace_id).await;
+        sync_os_password(state, username, password, trace_id).await;
     }
     useradd_ok
+}
+
+/// Synchronize an existing OS/Samba account password. Returns true when the OS
+/// password was applied; passwords containing control characters are rejected to
+/// prevent chpasswd stdin injection, and reserved names such as root are refused.
+pub async fn sync_os_password(state: &AppState, username: &str, password: &str, trace_id: &str) -> bool {
+    if crate::crypto::validate_username(username).is_err() || password.chars().any(char::is_control) {
+        tracing::error!(username, "refusing to synchronize OS password for invalid input");
+        return false;
+    }
+    let os_ok = match priv_exec(state, "chpasswd", &[], Some(format!("{username}:{password}\n").as_str()), trace_id).await {
+        Ok(out) if out.ok => true,
+        Ok(out) => { tracing::warn!(username, stderr = %out.stderr, "chpasswd failed"); false }
+        Err(error) => { tracing::warn!(username, error = %error.detail, "chpasswd unavailable"); false }
+    };
+    publish_service_password(state, username, password, trace_id).await;
+    os_ok
 }
 
 pub async fn priv_write_file(state: &AppState, path: &str, content: &str, mode: u32, trace_id: &str) -> ApiResult<()> {
@@ -222,9 +244,25 @@ pub async fn priv_write_and_exec(
     priv_exec(state, program, args, None, trace_id).await
 }
 
+/// Resolve the real client IP. Behind the local nginx reverse proxy, nginx sets
+/// X-Real-IP from $remote_addr; X-Forwarded-For is only consulted as a fallback and
+/// its right-most valid entry is used so a client-supplied header cannot spoof the IP.
+pub(crate) fn trusted_client_ip(headers: &HeaderMap, config: &crate::config::Config) -> String {
+    if !config.trust_proxy { return "127.0.0.1".into(); }
+    if let Some(raw) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let candidate = raw.trim();
+        if candidate.parse::<std::net::IpAddr>().is_ok() { return candidate.to_string(); }
+    }
+    if let Some(raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(candidate) = raw.split(',').rev().map(str::trim).find(|c| c.parse::<std::net::IpAddr>().is_ok()) {
+            return candidate.to_string();
+        }
+    }
+    "127.0.0.1".into()
+}
+
 pub async fn audit_action(state: &AppState, headers: &HeaderMap, ctx: &AuthContext, action: &str, resource_type: &str, resource_id: Option<&str>, metadata: Value) {
-    let ip = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next()).map(str::trim).filter(|v| !v.is_empty()).unwrap_or("127.0.0.1").to_string();
+    let ip = trusted_client_ip(headers, &state.config);
     let ua: String = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(512).collect();
     let meta_clone = metadata.clone();
     let _guard = state.audit_lock.lock().await;

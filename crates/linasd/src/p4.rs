@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::io::ReaderStream;
 
 use crate::{AppState, error::{ApiError, ApiResult}, nas_common::{NasJson, audit_action, bad_cmd_error, get_setting, iso_now, new_id, priv_exec, priv_write_file, put_setting, require_cap, row_opt_str, row_str, valid_name}, request_id::RequestId};
 
@@ -371,25 +372,90 @@ fn subtitle_to_vtt(t:&str,format:&str,content:&str)->ApiResult<String>{
     if content.contains('\0'){return Err(ApiError::field(t,"content","字幕包含非法控制字符"));}
     match format { "vtt"=>Ok(content.to_string()), "srt"=>Ok(srt_to_vtt(content)), "ass"|"ssa"=>Err(ApiError::new(t,axum::http::StatusCode::UNPROCESSABLE_ENTITY,"LINAS-SUBTITLE-FORMAT","ASS/SSA 需要转码烧录","文本字幕接口仅支持 SRT/VTT")), _=>Err(ApiError::field(t,"format","字幕格式仅支持 srt、vtt、ass、ssa")) }
 }
+/// Media paths must be absolute, free of control characters/traversal, and located
+/// inside a dataset the caller may read. Owner/Admin bypass the ACL check.
+async fn authorize_media_path(state: &AppState, ctx: &crate::auth::AuthContext, mp: &str, t: &str) -> ApiResult<()> {
+    if mp.is_empty() || mp.len() > 1024 || !mp.starts_with('/') || mp.contains("..") || mp.chars().any(|c| c.is_control()) {
+        return Err(ApiError::field(t, "media_path", "媒体路径不合法"));
+    }
+    let privileged = matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin);
+    if privileged { return Ok(()); }
+    let rows = sqlx::query("SELECT id, mount_path FROM storage_datasets").fetch_all(&state.pool).await.map_err(|_| internal(t))?;
+    for row in rows {
+        let id = row_str(&row, "id");
+        let root = row_str(&row, "mount_path").trim_end_matches('/').to_string();
+        if root.is_empty() { continue; }
+        if mp == root || mp.starts_with(&format!("{root}/")) {
+            let rel = mp.strip_prefix(&root).unwrap_or("").trim_start_matches('/');
+            crate::files::require_dataset_access(state, ctx, &id, rel, false, t).await?;
+            return Ok(());
+        }
+    }
+    Err(ApiError::forbidden(t, "LINAS-AUTHZ-001", "没有该媒体路径所在数据集的访问权限"))
+}
+
 pub async fn list_subtitles(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, Query(q): Query<HashMap<String,String>>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"media.use")?;
-    let rows=if let Some(mp)=q.get("media_path").filter(|s|!s.is_empty()){ sqlx::query("SELECT id,media_path,language,label,format,created_by,created_at,updated_at FROM media_subtitles WHERE media_path=? ORDER BY created_at DESC").bind(mp).fetch_all(&state.pool).await.map_err(|_|internal(t))? } else { sqlx::query("SELECT id,media_path,language,label,format,created_by,created_at,updated_at FROM media_subtitles ORDER BY created_at DESC LIMIT 200").fetch_all(&state.pool).await.map_err(|_|internal(t))? };
+    let privileged=matches!(ctx.effective_role,crate::auth::Role::Owner|crate::auth::Role::Admin);
+    let own_only=if privileged{0}else{1};
+    let rows=if let Some(mp)=q.get("media_path").filter(|s|!s.is_empty()){
+        authorize_media_path(&state,&ctx,mp,t).await?;
+        sqlx::query("SELECT id,media_path,language,label,format,created_by,created_at,updated_at FROM media_subtitles WHERE media_path=? AND (?=0 OR created_by=?) ORDER BY created_at DESC").bind(mp).bind(own_only).bind(&ctx.user.id).fetch_all(&state.pool).await.map_err(|_|internal(t))?
+    } else {
+        sqlx::query("SELECT id,media_path,language,label,format,created_by,created_at,updated_at FROM media_subtitles WHERE (?=0 OR created_by=?) ORDER BY created_at DESC LIMIT 200").bind(own_only).bind(&ctx.user.id).fetch_all(&state.pool).await.map_err(|_|internal(t))?
+    };
     Ok(Json(json!({"items":rows.iter().map(|r|json!({"id":row_str(r,"id"),"media_path":row_str(r,"media_path"),"language":row_str(r,"language"),"label":row_str(r,"label"),"format":row_str(r,"format"),"created_by":row_str(r,"created_by"),"created_at":row_str(r,"created_at"),"updated_at":row_str(r,"updated_at")})).collect::<Vec<_>>()})))
 }
 pub async fn upload_subtitle(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(b): NasJson<SubtitleReq>) -> ApiResult<(StatusCode,Json<Value>)> {
-    let t=&req.0; require_cap(&ctx,t,"media.use")?;
-    if b.media_path.trim().is_empty()||b.media_path.contains("..")||b.media_path.contains('\0')||b.media_path.len()>1024{return Err(ApiError::field(t,"media_path","媒体路径不合法"));}
+    let t=&req.0;
+    upload_subtitle_inner(&state, &headers, &ctx, b, t).await
+}
+async fn upload_subtitle_inner(state: &AppState, headers: &HeaderMap, ctx: &crate::auth::AuthContext, b: SubtitleReq, t: &str) -> ApiResult<(StatusCode,Json<Value>)> {
+    require_cap(ctx,t,"media.use")?;
+    authorize_media_path(state,ctx,&b.media_path,t).await?;
     if b.language.is_empty()||b.language.len()>16||!b.language.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_'){return Err(ApiError::field(t,"language","语言代码不合法"));}
     if b.label.chars().count()>64{return Err(ApiError::field(t,"label","字幕标签过长"));}
     let format=if b.format.is_empty(){"vtt".to_string()}else{b.format.to_ascii_lowercase()};
     let vtt=subtitle_to_vtt(t,&format,&b.content)?; let id=new_id(); let now=iso_now();
     sqlx::query("INSERT INTO media_subtitles (id,media_path,language,label,content,format,created_by,created_at,updated_at) VALUES (?,?,?,?,?, 'vtt', ?,?,?)").bind(&id).bind(&b.media_path).bind(&b.language).bind(&b.label).bind(&vtt).bind(&ctx.user.id).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_|internal(t))?;
-    audit_action(&state,&headers,&ctx,"media.subtitle.upload","media_subtitle",Some(&id),json!({"media_path":b.media_path,"format":format,"vtt_bytes":vtt.len()})).await;
+    audit_action(state,headers,ctx,"media.subtitle.upload","media_subtitle",Some(&id),json!({"media_path":b.media_path,"format":format,"vtt_bytes":vtt.len()})).await;
     Ok((axum::http::StatusCode::CREATED,Json(json!({"id":id,"media_path":b.media_path,"language":b.language,"label":b.label,"format":"vtt","created_at":now}))))
+}
+async fn photo_media_path(state: &AppState, id: &str, t: &str) -> ApiResult<String> {
+    sqlx::query_scalar::<_, String>("SELECT path FROM media_photos WHERE id = ?").bind(id).fetch_optional(&state.pool).await
+        .map_err(|_| internal(t))?.ok_or_else(|| nf(t, "媒体文件"))
+}
+pub async fn list_photo_subtitles(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let t=&req.0; require_cap(&ctx,t,"media.use")?;
+    let mp=photo_media_path(&state,&id,t).await?;
+    authorize_media_path(&state,&ctx,&mp,t).await?;
+    let rows=sqlx::query("SELECT id,media_path,language,label,format,created_by,created_at,updated_at FROM media_subtitles WHERE media_path=? ORDER BY created_at DESC").bind(&mp).fetch_all(&state.pool).await.map_err(|_|internal(t))?;
+    let uploaded:Vec<Value>=rows.iter().map(|r|json!({"id":row_str(r,"id"),"language":row_str(r,"language"),"label":row_str(r,"label"),"format":row_str(r,"format"),"default":false,"bitmap":false,"burn":false})).collect();
+    Ok(Json(json!({"embedded":[],"sidecar":[],"uploaded":uploaded})))
+}
+pub async fn upload_photo_subtitle(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(b): NasJson<SubtitleReq>) -> ApiResult<(StatusCode,Json<Value>)> {
+    let t=&req.0; require_cap(&ctx,t,"media.use")?;
+    let mp=photo_media_path(&state,&id,t).await?;
+    let mut req_body=b; req_body.media_path=mp;
+    upload_subtitle_inner(&state,&headers,&ctx,req_body,t).await
+}
+pub async fn photo_subtitle_vtt(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, AxPath((id, sid)): AxPath<(String,String)>) -> ApiResult<Response> {
+    let t=&req.0; require_cap(&ctx,t,"media.use")?;
+    let mp=photo_media_path(&state,&id,t).await?;
+    authorize_media_path(&state,&ctx,&mp,t).await?;
+    let r=sqlx::query("SELECT content,created_by,media_path FROM media_subtitles WHERE id=? AND media_path=?").bind(&sid).bind(&mp).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"字幕"))?;
+    if !matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin) && row_str(&r,"created_by") != ctx.user.id {
+        return Err(ApiError::forbidden(t,"LINAS-AUTHZ-001","没有访问该字幕的权限"));
+    }
+    Ok(Response::builder().status(axum::http::StatusCode::OK).header(header::CONTENT_TYPE,"text/vtt; charset=utf-8").body(Body::from(row_str(&r,"content"))).unwrap())
 }
 pub async fn get_subtitle_vtt(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Response> {
     let t=&req.0; require_cap(&ctx,t,"media.use")?;
-    let r=sqlx::query("SELECT content FROM media_subtitles WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"字幕"))?;
+    let r=sqlx::query("SELECT content, media_path, created_by FROM media_subtitles WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"字幕"))?;
+    if !matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin) && row_str(&r,"created_by") != ctx.user.id {
+        return Err(ApiError::forbidden(t,"LINAS-AUTHZ-001","没有访问该字幕的权限"));
+    }
+    authorize_media_path(&state,&ctx,&row_str(&r,"media_path"),t).await?;
     Ok(Response::builder().status(axum::http::StatusCode::OK).header(header::CONTENT_TYPE,"text/vtt; charset=utf-8").body(Body::from(row_str(&r,"content"))).unwrap())
 }
 pub async fn delete_subtitle(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
@@ -413,6 +479,7 @@ pub fn parse_lrc(content:&str)->Vec<Value>{
 pub async fn get_lyrics(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, Query(q): Query<HashMap<String,String>>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"media.use")?;
     let mp=q.get("media_path").filter(|s|!s.is_empty()).ok_or_else(||ApiError::field(t,"media_path","缺少 media_path"))?;
+    authorize_media_path(&state,&ctx,mp,t).await?;
     let r=sqlx::query("SELECT language,content,synced,updated_by,updated_at FROM media_lyrics WHERE media_path=?").bind(mp).fetch_optional(&state.pool).await.map_err(|_|internal(t))?;
     let (language,content,synced,source)=if let Some(r)=r{(row_str(&r,"language"),row_str(&r,"content"),r.try_get::<i64,_>("synced").unwrap_or(1)!=0,"database".to_string())} else {
         let side=std::path::Path::new(mp).with_extension("lrc");
@@ -422,7 +489,7 @@ pub async fn get_lyrics(State(state): State<AppState>, Extension(req): Extension
 }
 pub async fn put_lyrics(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(b): NasJson<LyricsReq>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"media.use")?;
-    if b.media_path.trim().is_empty()||b.media_path.contains("..")||b.media_path.contains('\0')||b.media_path.len()>1024{return Err(ApiError::field(t,"media_path","媒体路径不合法"));}
+    authorize_media_path(&state,&ctx,&b.media_path,t).await?;
     if b.content.len()>1024*1024{return Err(ApiError::field(t,"content","歌词超过 1 MiB"));}
     if b.content.contains('\0'){return Err(ApiError::field(t,"content","歌词包含非法字符"));}
     let synced=b.content.lines().any(|l|l.trim_start().starts_with('[')&&l.contains(':'));
@@ -641,15 +708,32 @@ pub async fn cast_stream(State(state): State<AppState>, headers: HeaderMap, conn
     let sid=v["id"].as_str().unwrap_or("");
     { let g=cast_state().lock().map_err(|_|internal(trace))?; let Some(s)=g.get(sid) else { return Err(ApiError::new(trace,axum::http::StatusCode::GONE,"LINAS-DLNA-SESSION-ENDED","投送会话已结束","请重新开始投送")); }; if matches!(s["state"].as_str(),Some("stopped"|"ended")) { return Err(ApiError::new(trace,axum::http::StatusCode::GONE,"LINAS-DLNA-SESSION-ENDED","投送会话已结束","视频已停止，临时链接已释放")); } }
     if chrono::Utc::now().timestamp_millis()>v["exp"].as_i64().unwrap_or(0){return Err(ApiError::new(trace,axum::http::StatusCode::GONE,"LINAS-DLNA-EXPIRED","投送链接已过期","重新投送"));}
-    let forwarded=headers.get("x-forwarded-for").and_then(|x|x.to_str().ok()).and_then(|s|s.split(',').next()).map(str::trim).unwrap_or("").to_string();
-    let peer=if !forwarded.is_empty(){forwarded}else{connect.0.ip().to_string()};
+    // Bind to the actual TCP peer; X-Forwarded-For is client-controlled and must not
+    // bypass the renderer IP binding.
+    let peer=connect.0.ip().to_string();
     if !peer.is_empty() && peer!=v["renderer_ip"].as_str().unwrap_or("") { return Err(ApiError::new(trace,axum::http::StatusCode::FORBIDDEN,"LINAS-DLNA-BIND","该投送链接绑定其他渲染器","")); }
     let path=v["media_path"].as_str().unwrap_or(""); if !path.starts_with('/')||path.contains(".."){return Err(ApiError::new(trace,axum::http::StatusCode::FORBIDDEN,"LINAS-DLNA-PATH","媒体路径无效",""));}
-    let data=tokio::fs::read(path).await.map_err(|_|ApiError::new(trace,axum::http::StatusCode::NOT_FOUND,"LINAS-NOT-FOUND","媒体不存在",""))?;
+    // 以流式方式读取并支持 Range，避免整文件读入内存导致大视频 OOM。
+    let mut file=tokio::fs::File::open(path).await.map_err(|_|ApiError::new(trace,axum::http::StatusCode::NOT_FOUND,"LINAS-NOT-FOUND","媒体不存在",""))?;
+    let total=file.metadata().await.map_err(|_|ApiError::new(trace,axum::http::StatusCode::NOT_FOUND,"LINAS-NOT-FOUND","媒体不存在",""))?.len();
     let mime=mime_for_path(path);
-    let range=headers.get(header::RANGE).and_then(|x|x.to_str().ok()); let total=data.len();
-    if let Some(r)=range { if let Some(spec)=r.strip_prefix("bytes=") { let (a,b)=spec.split_once('-').unwrap_or((spec,"")); let start=a.parse::<usize>().ok().or_else(||b.parse::<usize>().ok().map(|_|0)).unwrap_or(0); let end=if b.is_empty(){total.saturating_sub(1)}else{b.parse::<usize>().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))}; if start>=total||start>end{return Ok(Response::builder().status(axum::http::StatusCode::RANGE_NOT_SATISFIABLE).header(header::CONTENT_RANGE,format!("bytes */{total}")).body(Body::empty()).unwrap());} let slice=data[start..=end].to_vec(); let len=slice.len(); return Ok(Response::builder().status(axum::http::StatusCode::PARTIAL_CONTENT).header(header::CONTENT_TYPE,mime).header(header::ACCEPT_RANGES,"bytes").header(header::CONTENT_RANGE,format!("bytes {start}-{end}/{total}")).header(header::CONTENT_LENGTH,len.to_string()).body(Body::from(slice)).unwrap()); } }
-    Ok(Response::builder().status(axum::http::StatusCode::OK).header(header::CONTENT_TYPE,mime).header(header::ACCEPT_RANGES,"bytes").header(header::CONTENT_LENGTH,total.to_string()).body(Body::from(data)).unwrap())
+    let range=headers.get(header::RANGE).and_then(|x|x.to_str().ok());
+    let (status,start,end)=if let Some(r)=range {
+        if let Some(spec)=r.strip_prefix("bytes=") {
+            let (a,b)=spec.split_once('-').unwrap_or((spec,""));
+            let start:u64=a.parse::<u64>().ok().or_else(||b.parse::<u64>().ok().map(|_|0)).unwrap_or(0);
+            let end:u64=if b.is_empty(){total.saturating_sub(1)}else{b.parse::<u64>().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))};
+            if total==0||start>=total||start>end{return Ok(Response::builder().status(axum::http::StatusCode::RANGE_NOT_SATISFIABLE).header(header::CONTENT_RANGE,format!("bytes */{total}")).body(Body::empty()).unwrap());}
+            (axum::http::StatusCode::PARTIAL_CONTENT,start,end)
+        } else { (axum::http::StatusCode::OK,0,total.saturating_sub(1)) }
+    } else { (axum::http::StatusCode::OK,0,total.saturating_sub(1)) };
+    let len=if total==0{0}else{end-start+1};
+    use tokio::io::AsyncSeekExt;
+    file.seek(std::io::SeekFrom::Start(start)).await.map_err(|_|internal(trace))?;
+    let stream=ReaderStream::new(file.take(len));
+    let mut builder=Response::builder().status(status).header(header::CONTENT_TYPE,mime).header(header::ACCEPT_RANGES,"bytes").header(header::CONTENT_LENGTH,len.to_string());
+    if status==axum::http::StatusCode::PARTIAL_CONTENT { builder=builder.header(header::CONTENT_RANGE,format!("bytes {start}-{end}/{total}")); }
+    Ok(builder.body(Body::from_stream(stream)).unwrap())
 }
 
 // ---------- F-65 registries & images ----------

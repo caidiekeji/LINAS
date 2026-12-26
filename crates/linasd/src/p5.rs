@@ -74,7 +74,7 @@ pub async fn export_metrics(State(state): State<AppState>, Extension(req): Exten
 #[derive(Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct MetricsRetentionReq { pub raw_days:i64, pub rollup_days:i64 }
 fn valid_metric_retention(raw:i64,rollup:i64)->Result<(),&'static str>{ if !(1..=3650).contains(&raw){return Err("原始样本保留天数允许 1–3650");} if !(7..=3650).contains(&rollup)||rollup<raw{return Err("聚合保留天数允许 7–3650 且不小于原始保留");} Ok(()) }
 pub async fn get_metrics_retention(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"monitor.read")?; let v=get_setting(&state.pool,"monitor.metrics_retention").await.unwrap_or_else(||json!({"raw_days":7,"rollup_days":90,"downsample_action":"hourly_avg"})); Ok(Json(json!({"retention":v})))
+    let t=&req.0; require_cap(&ctx,t,"monitor.read")?; let v=get_setting(&state.pool,"monitor.metrics_retention").await.unwrap_or_else(||json!({"raw_days":1,"rollup_days":365,"downsample_action":"hourly_avg"})); Ok(Json(json!({"retention":v})))
 }
 pub async fn put_metrics_retention(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(b): NasJson<MetricsRetentionReq>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"system.manage")?; if let Err(e)=valid_metric_retention(b.raw_days,b.rollup_days){return Err(ApiError::field(t,"raw_days",e));}
@@ -91,7 +91,7 @@ async fn downsample_now(state:&AppState)->Result<u64,sqlx::Error>{
     let mut n=0u64; let now_iso=iso_now(); for ((metric,bs),vals) in buckets { let sum:Vec<f64>=vals.iter().map(|(v,_)|*v).collect(); let avg=sum.iter().sum::<f64>()/sum.len() as f64; let min=sum.iter().cloned().fold(f64::INFINITY,f64::min); let max=sum.iter().cloned().fold(f64::NEG_INFINITY,f64::max); sqlx::query("INSERT INTO metric_rollups (metric,bucket_start,bucket_seconds,avg_value,min_value,max_value,samples,created_at) VALUES (?,?,3600,?,?,?,?,?) ON CONFLICT(metric,bucket_start,bucket_seconds) DO UPDATE SET avg_value=excluded.avg_value,min_value=excluded.min_value,max_value=excluded.max_value,samples=excluded.samples,created_at=excluded.created_at").bind(&metric).bind(&bs).bind(avg).bind(min).bind(max).bind(sum.len() as i64).bind(&now_iso).execute(&state.pool).await?; n+=1; } Ok(n)
 }
 pub async fn metrics_retention_tick(state:&AppState){
-    let r=get_setting(&state.pool,"monitor.metrics_retention").await.unwrap_or_else(||json!({"raw_days":7,"rollup_days":90})); let raw_days=r["raw_days"].as_i64().unwrap_or(7); let rollup_days=r["rollup_days"].as_i64().unwrap_or(90);
+    let r=get_setting(&state.pool,"monitor.metrics_retention").await.unwrap_or_else(||json!({"raw_days":1,"rollup_days":365})); let raw_days=r["raw_days"].as_i64().unwrap_or(1); let rollup_days=r["rollup_days"].as_i64().unwrap_or(365);
     let raw_cut=(chrono::Utc::now()-chrono::Duration::days(raw_days)).to_rfc3339_opts(chrono::SecondsFormat::Millis,true); let roll_cut=(chrono::Utc::now()-chrono::Duration::days(rollup_days)).to_rfc3339_opts(chrono::SecondsFormat::Millis,true);
     let _=sqlx::query("DELETE FROM metric_samples WHERE sampled_at<?").bind(&raw_cut).execute(&state.pool).await;
     let _=sqlx::query("DELETE FROM metric_rollups WHERE bucket_start<?").bind(&roll_cut).execute(&state.pool).await;
@@ -214,7 +214,7 @@ pub fn valid_cron(expr:&str)->bool{
     true
 }
 pub fn cron_matches(expr:&str,dt:chrono::DateTime<chrono::Utc>)->bool{
-    let p:Vec<&str>=expr.split_whitespace().collect(); if p.len()!=5{return false;} let local=dt.with_timezone(&chrono::FixedOffset::east_opt(8*3600).unwrap());
+    let p:Vec<&str>=expr.split_whitespace().collect(); if p.len()!=5{return false;} let local=dt.with_timezone(&chrono::Local);
     let fields=[local.format("%M").to_string().parse::<u32>().unwrap_or(0),local.format("%H").to_string().parse::<u32>().unwrap_or(0),local.format("%d").to_string().parse::<u32>().unwrap_or(1),local.format("%m").to_string().parse::<u32>().unwrap_or(1),local.format("%u").to_string().parse::<u32>().unwrap_or(1)%7];
     for ((spec,val),(min,max)) in p.iter().zip(fields).zip([(0u32,59u32),(0,23),(1,31),(1,12),(0,7)]) { if !cron_part(spec,val,min,max){return false;} } true
 }
@@ -846,7 +846,12 @@ pub async fn emergency_reset_owner_password(State(state): State<AppState>, Exten
     sqlx::query("UPDATE users SET password_hash=?,must_change_password=1,temp_password_expires_at=?,totp_secret_enc=NULL,totp_pending_secret_enc=NULL,totp_pending_expires_at=NULL,totp_last_step=NULL,mfa_required=0,mfa_methods='[]',failed_login_count=0,locked_until=NULL,version=version+1,updated_at=? WHERE id=?").bind(&hash).bind(&exp).bind(&now).bind(&uid).execute(&mut *tx).await.map_err(|_|internal(t))?;
     sqlx::query("UPDATE sessions SET state='revoked',updated_at=? WHERE user_id=?").bind(&now).bind(&uid).execute(&mut *tx).await.map_err(|_|internal(t))?;
     sqlx::query("DELETE FROM webauthn_credentials WHERE user_id=?").bind(&uid).execute(&mut *tx).await.ok();
-    let _=sqlx::query("INSERT INTO audit_events (id,ts,actor_type,actor_id,source_ip,user_agent,action,resource_type,resource_id,outcome,reason,metadata,prev_hash,hash,hmac) VALUES (?,?,'local_console',?,'127.0.0.1','recovery-mode','auth.owner.password.reset','user',?,'success','恢复模式重置 Owner 密码','{}','','','')").bind(new_id()).bind(&now).bind(&username).bind(&uid).execute(&mut *tx).await;
+    // 走统一审计链，保持哈希链连续，防止恢复模式重置造成审计断链。
+    crate::audit::append_tx(&mut tx, crate::audit::AuditEntry {
+        actor_type: "local_console", actor_id: Some(&username), source_ip: Some("127.0.0.1"), user_agent: Some("recovery-mode"),
+        action: "auth.owner.password.reset", resource_type: "user", resource_id: Some(&uid), outcome: "success",
+        reason: Some("恢复模式重置 Owner 密码"), metadata: json!({"mfa_reset": true, "sessions_revoked": true}),
+    }).await.map_err(|_|internal(t))?;
     tx.commit().await.map_err(|_|internal(t))?;
     Ok(Json(json!({"reset":true,"username":username,"must_change_password":true,"temp_password_expires_at":exp,"sessions_revoked":true,"mfa_reset":true})))
 }
@@ -884,7 +889,7 @@ pub async fn data_map(State(state): State<AppState>, Extension(req): Extension<R
     let t=&req.0; require_cap(&ctx,t,"monitor.read")?;
     let db_size=std::fs::metadata("/system-data/linas.db").ok().map(|m|m.len()).unwrap_or(0); let audit:i64=sqlx::query_scalar("SELECT COUNT(*) FROM audit_events").fetch_one(&state.pool).await.unwrap_or(0); let metrics:i64=sqlx::query_scalar("SELECT COUNT(*) FROM metric_samples").fetch_one(&state.pool).await.unwrap_or(0); let photos:i64=sqlx::query_scalar("SELECT COUNT(*) FROM media_photos").fetch_one(&state.pool).await.unwrap_or(0);
     let datasets:Vec<Value>=sqlx::query("SELECT id,name,mount_path,used_bytes,quota_bytes FROM storage_datasets").fetch_all(&state.pool).await.unwrap_or_default().iter().map(|r|json!({"id":row_str(r,"id"),"name":row_str(r,"name"),"mount_path":row_str(r,"mount_path"),"used_bytes":r.try_get::<i64,_>("used_bytes").unwrap_or(0),"quota_bytes":r.try_get::<i64,_>("quota_bytes").unwrap_or(0)})).collect();
-    Ok(Json(json!({"items":[{"category":"控制面数据库","path":"/system-data/linas.db","size_bytes":db_size,"retention":"随系统保留，出厂重置清除","deletion":"系统重置 / 恢复出厂"},{"category":"用户文件","path":"/mnt","datasets":datasets,"retention":"用户控制","deletion":"用户删除 / 回收站清理"},{"category":"缩略图与 AI 索引","path":"/system-data/media","count":photos,"retention":"随媒体文件，可重建","deletion":"暂停/重建索引或删除媒体"},{"category":"审计日志","path":"/system-data/linas.db#audit_events","count":audit,"retention":"按审计保留策略（默认 365 天）","deletion":"保留期自动清理或导出后清理"},{"category":"指标样本","path":"/system-data/linas.db#metric_samples","count":metrics,"retention":"按指标保留策略","deletion":"保留期自动清理"},{"category":"系统日志","path":"/var/log/journal","retention":"journald 配置","deletion":"日志轮转"},{"category":"备份与快照","path":"/system-data/backups","retention":"备份任务保留策略","deletion":"备份保留与手动删除"}]})))
+    Ok(Json(json!({"items":[{"category":"控制面数据库","path":"/system-data/linas.db","size_bytes":db_size,"retention":"随系统保留，出厂重置清除","deletion":"系统重置 / 恢复出厂"},{"category":"用户文件","path":"/mnt","datasets":datasets,"retention":"用户控制","deletion":"用户删除 / 回收站清理"},{"category":"缩略图与 AI 索引","path":"/system-data/media","count":photos,"retention":"随媒体文件，可重建","deletion":"暂停/重建索引或删除媒体"},{"category":"审计日志","path":"/system-data/linas.db#audit_events","count":audit,"retention":"按审计保留策略（默认 180 天，可在 30–3650 天范围内调整）","deletion":"保留期自动清理或导出后清理"},{"category":"指标样本","path":"/system-data/linas.db#metric_samples","count":metrics,"retention":"按指标保留策略","deletion":"保留期自动清理"},{"category":"系统日志","path":"/var/log/journal","retention":"journald 配置","deletion":"日志轮转"},{"category":"备份与快照","path":"/system-data/backups","retention":"备份任务保留策略","deletion":"备份保留与手动删除"}]})))
 }
 async fn nft_run(state:&AppState,args:&[String],t:&str)->ApiResult<()>{ let out=priv_exec(state,"nft",args,None,t).await?; if !out.ok{return Err(ApiError::new(t,StatusCode::INTERNAL_SERVER_ERROR,"LINAS-NFT","防火墙规则更新失败",out.stderr.chars().take(300).collect::<String>()));} Ok(()) }
 pub async fn apply_offline_firewall(state:&AppState, enabled:bool)->ApiResult<()>{

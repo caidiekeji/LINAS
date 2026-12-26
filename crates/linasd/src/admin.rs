@@ -24,16 +24,7 @@ fn iso(dt: DateTime<Utc>) -> String {
 }
 
 fn client_ip(headers: &HeaderMap, state: &AppState) -> String {
-    if state.config.trust_proxy
-        && let Some(raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = raw.split(',').next()
-    {
-        let candidate = first.trim();
-        if candidate.parse::<std::net::IpAddr>().is_ok() {
-            return candidate.to_string();
-        }
-    }
-    "127.0.0.1".into()
+    crate::nas_common::trusted_client_ip(headers, &state.config)
 }
 
 fn user_agent(headers: &HeaderMap) -> String {

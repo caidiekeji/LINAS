@@ -212,6 +212,10 @@ pub fn validate_password(
     if !(10..=128).contains(&count) {
         return Err("密码长度必须为 10–128 个字符".into());
     }
+    // 密码会写入操作系统账户与 Samba 凭据，禁止控制字符以防换行注入。
+    if password.chars().any(char::is_control) {
+        return Err("密码不得包含换行或其他控制字符".into());
+    }
     let lower = password.to_lowercase();
     if lower == username.to_lowercase()
         || lower == display_name.to_lowercase()

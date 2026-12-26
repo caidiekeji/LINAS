@@ -302,16 +302,7 @@ fn client_type_from_request(value: Option<&str>, trace_id: &str) -> Result<Strin
 }
 
 pub(crate) fn client_ip(headers: &HeaderMap, config: &Config) -> String {
-    if config.trust_proxy
-        && let Some(raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = raw.split(',').next()
-    {
-        let candidate = first.trim();
-        if candidate.parse::<std::net::IpAddr>().is_ok() {
-            return candidate.to_string();
-        }
-    }
-    "127.0.0.1".into()
+    crate::nas_common::trusted_client_ip(headers, config)
 }
 
 pub(crate) fn user_agent(headers: &HeaderMap) -> String {
@@ -721,6 +712,23 @@ pub(crate) async fn load_pending_session(
     Ok((session, user))
 }
 
+/// G-03：同一来源 IP 10 分钟内登录失败达到 20 次后暂时拒绝请求。
+fn login_ip_rate_check(ip: &str, record_failure: bool) -> bool {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    static FAILS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<Instant>>>> = std::sync::OnceLock::new();
+    let map = FAILS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if guard.len() > 10_000 { guard.retain(|_, v| v.iter().any(|t| now.duration_since(*t) < Duration::from_secs(600))); }
+    let entry = guard.entry(ip.to_string()).or_default();
+    entry.retain(|t| now.duration_since(*t) < Duration::from_secs(600));
+    if !record_failure { return entry.len() < 20; }
+    if entry.len() >= 20 { return false; }
+    entry.push(now);
+    true
+}
+
 async fn record_login_failure(
     state: &AppState,
     user: Option<&UserRow>,
@@ -730,6 +738,7 @@ async fn record_login_failure(
 ) -> ApiResult<()> {
     let config = &state.config;
     let ip_for_detection = client_ip(headers, config);
+    if reason != "locked" { login_ip_rate_check(&ip_for_detection, true); }
     audit::record(
         &state.pool,
         &state.audit_lock,
@@ -1355,6 +1364,9 @@ pub async fn login(
         .collect();
     let remember = body.remember_device.unwrap_or(false);
     let ip = client_ip(&headers, &state.config);
+    if !login_ip_rate_check(&ip, false) {
+        return Err(ApiError::new(trace_id, StatusCode::TOO_MANY_REQUESTS, "LINAS-RATE-001", "登录尝试过于频繁", "该来源地址登录失败次数过多，请 10 分钟后再试").retryable());
+    }
     let ua = user_agent(&headers);
 
     let policy = policy::load(&state.pool).await.map_err(|e| {
@@ -1407,7 +1419,11 @@ pub async fn login(
     }
 
     let hash = user.password_hash.as_deref().unwrap_or("");
-    let password_ok = if user.auth_source == "directory" { true } else { !hash.is_empty() && verify_password(&body.password, hash) };
+    let password_ok = if user.auth_source == "directory" { true } else if hash.is_empty() { false } else {
+        // Argon2 校验属于 CPU 密集操作，放到阻塞线程池，避免拖慢异步运行时。
+        let pw = body.password.clone(); let h = hash.to_string();
+        tokio::task::spawn_blocking(move || verify_password(&pw, &h)).await.unwrap_or(false)
+    };
     if !password_ok {
         let base_count = if user.locked_until.is_some() {
             0
@@ -1899,7 +1915,11 @@ pub async fn change_password(
         return Err(ApiError::new(trace_id, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DIRECTORY-PASSWORD", "目录账户不能在本机修改密码", "请在目录服务器修改密码；MFA 仍可在本机管理"));
     }
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
-    if hash.is_empty() || !verify_password(&body.current_password, hash) {
+    let current_ok = if hash.is_empty() { false } else {
+        let pw = body.current_password.clone(); let h = hash.to_string();
+        tokio::task::spawn_blocking(move || verify_password(&pw, &h)).await.unwrap_or(false)
+    };
+    if !current_ok {
         let _ = record_login_failure(&state, Some(&ctx.user), &headers, "reauth_failed", trace_id)
             .await;
         return Err(ApiError::forbidden(
@@ -1991,7 +2011,7 @@ pub async fn change_password(
         ApiError::internal(trace_id)
     })?;
     drop(_guard);
-    crate::nas_common::publish_service_password(&state, &ctx.user.username, &body.new_password, trace_id).await;
+    crate::nas_common::sync_os_password(&state, &ctx.user.username, &body.new_password, trace_id).await;
 
     Ok(with_cookie(
         StatusCode::OK,
@@ -2422,7 +2442,11 @@ pub async fn regenerate_recovery_codes(
         return Err(ApiError::new(trace_id, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DIRECTORY-PASSWORD", "目录账户不能在本机修改密码", "请在目录服务器修改密码；MFA 仍可在本机管理"));
     }
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
-    if hash.is_empty() || !verify_password(&body.current_password, hash) {
+    let current_ok = if hash.is_empty() { false } else {
+        let pw = body.current_password.clone(); let h = hash.to_string();
+        tokio::task::spawn_blocking(move || verify_password(&pw, &h)).await.unwrap_or(false)
+    };
+    if !current_ok {
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-AUTH-001",
@@ -2882,7 +2906,7 @@ pub async fn init_app(
         )
         .route(
             "/api/v1/account/preferences",
-            axum::routing::put(crate::account::update_preferences),
+            get(crate::account::get_preferences).put(crate::account::update_preferences),
         )
         .route("/api/v1/account/recovery-codes/regenerate", post(crate::account::regenerate_recovery_codes))
         .route("/api/v1/account/usage", get(crate::account::get_usage))
@@ -3026,7 +3050,7 @@ pub async fn init_app(
         .route("/api/v1/files/extract", post(crate::files::extract_archive))
         .route("/api/v1/files/usage", get(crate::files::storage_usage))
         .route("/api/v1/shares/links", get(crate::files::list_links).post(crate::files::create_link))
-        .route("/api/v1/shares/links/{id}", axum::routing::delete(crate::files::delete_link))
+        .route("/api/v1/shares/links/{id}", axum::routing::patch(crate::files::update_link).delete(crate::files::delete_link))
         .route("/api/v1/file-requests", get(crate::completion::list_file_requests).post(crate::completion::create_file_request))
         .route("/api/v1/file-requests/{id}", axum::routing::put(crate::completion::update_file_request))
         .route("/api/v1/file-requests/{id}/revoke", post(crate::completion::revoke_file_request))
@@ -3049,6 +3073,7 @@ pub async fn init_app(
         .route("/api/v1/network/management-ports", get(crate::network::get_management_ports).put(crate::network::set_management_ports))
         .route("/api/v1/network/upnp", get(crate::advanced::upnp_status).post(crate::advanced::upnp_add))
         .route("/api/v1/network/upnp/{id}", axum::routing::delete(crate::advanced::upnp_delete))
+        .route("/api/v1/network/interfaces", get(crate::network::list_physical_interfaces))
         .route("/api/v1/network/interfaces/{name}", axum::routing::put(crate::network::update_interface).delete(crate::network::delete_logical_interface))
         .route("/api/v1/network/interfaces/logical", get(crate::network::list_logical_interfaces).post(crate::network::create_logical_interface))
         .route("/api/v1/network/trials/active", get(crate::network::active_network_trial))
@@ -3409,6 +3434,8 @@ pub async fn init_app(
         .route("/api/v1/media/ai/index", get(crate::p4::ai_index_state))
         .route("/api/v1/media/ai/index/pause", post(crate::p4::set_ai_index_pause))
         .route("/api/v1/media/subtitles", get(crate::p4::list_subtitles).post(crate::p4::upload_subtitle))
+        .route("/api/v1/media/photos/{id}/subtitles", get(crate::p4::list_photo_subtitles).post(crate::p4::upload_photo_subtitle))
+        .route("/api/v1/media/photos/{id}/subtitles/{sid}/vtt", get(crate::p4::photo_subtitle_vtt))
         .route("/api/v1/media/subtitles/{id}", axum::routing::delete(crate::p4::delete_subtitle))
         .route("/api/v1/media/subtitles/{id}/vtt", get(crate::p4::get_subtitle_vtt))
         .route("/api/v1/media/lyrics", get(crate::p4::get_lyrics).put(crate::p4::put_lyrics))

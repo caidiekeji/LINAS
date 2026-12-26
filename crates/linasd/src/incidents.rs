@@ -76,7 +76,7 @@ pub async fn ban_ip(State(state): State<AppState>, Extension(req): Extension<Req
     let details: Value = incident.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| json!({}));
     let source_ip = details["source_ip"].as_str().and_then(|s| s.parse::<IpAddr>().ok()).ok_or_else(|| ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BAN-NO-SOURCE", "事件没有可用的来源 IP", "仅含来源 IP 的事件支持按来源封禁；缺少来源时请人工处理"))?;
     if source_ip != ip { return Err(ApiError::field(trace, "ip", "封禁 IP 必须与事件来源 IP 一致")); }
-    let current = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()).and_then(|s| s.trim().parse::<IpAddr>().ok()).or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok()));
+    let current = crate::nas_common::trusted_client_ip(&headers, &state.config).parse::<IpAddr>().ok();
     if current == Some(ip) { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-BAN-SELF", "不能封禁当前管理会话来源", "请从其他管理入口执行封禁")); }
     if ip.is_loopback() || ip.is_unspecified() { return Err(ApiError::field(trace, "ip", "不能封禁回环、未指定或本机地址")); }
     let family = if ip.is_ipv4() { "inet" } else { "inet6" };

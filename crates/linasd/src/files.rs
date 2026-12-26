@@ -102,7 +102,6 @@ fn acl_forbidden(trace: &str) -> ApiError {
 #[derive(Clone)]
 pub(crate) struct DatasetAcl {
     pub(crate) privileged: bool,
-    has_shares: bool,
     scopes: Vec<(String, bool, bool)>,
 }
 
@@ -112,7 +111,7 @@ fn share_prefix_match(rel: &str, sub: &str) -> bool {
 
 impl DatasetAcl {
     pub(crate) fn can_read(&self, rel: &str) -> bool {
-        if self.privileged || !self.has_shares { return true; }
+        if self.privileged { return true; }
         self.scopes.iter().any(|(sub, r, _)| *r && share_prefix_match(rel, sub))
             || self.scopes.iter().any(|(sub, r, _)| *r && !sub.is_empty() && (rel.is_empty() || sub.starts_with(&format!("{rel}/"))))
     }
@@ -120,17 +119,17 @@ impl DatasetAcl {
         self.privileged || self.scopes.iter().any(|(sub, _, w)| *w && share_prefix_match(rel, sub))
     }
     pub(crate) fn can_browse_root(&self) -> bool {
-        self.privileged || !self.has_shares || self.scopes.iter().any(|(_, r, _)| *r)
+        self.privileged || self.scopes.iter().any(|(_, r, _)| *r)
     }
     pub(crate) fn visible_in_listing(&self, child_rel: &str) -> bool {
-        self.privileged || !self.has_shares || self.can_read(child_rel)
+        self.privileged || self.can_read(child_rel)
     }
 }
 
 pub(crate) async fn dataset_acl(state: &AppState, ctx: &crate::auth::AuthContext, dataset_id: &str, trace: &str) -> ApiResult<DatasetAcl> {
     let privileged = matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin);
     if privileged {
-        return Ok(DatasetAcl { privileged: true, has_shares: false, scopes: Vec::new() });
+        return Ok(DatasetAcl { privileged: true, scopes: Vec::new() });
     }
     let share_rows = sqlx::query("SELECT id, subpath, read_only, worm FROM shares WHERE dataset_id = ? AND enabled = 1")
         .bind(dataset_id).fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
@@ -138,7 +137,6 @@ pub(crate) async fn dataset_acl(state: &AppState, ctx: &crate::auth::AuthContext
         .bind(&ctx.user.id).fetch_all(&state.pool).await.unwrap_or_default();
     let group_names: Vec<String> = sqlx::query_scalar("SELECT g.name FROM groups g JOIN group_members gm ON gm.group_id = g.id WHERE gm.user_id = ?")
         .bind(&ctx.user.id).fetch_all(&state.pool).await.unwrap_or_default();
-    let has_shares = !share_rows.is_empty();
     let mut scopes = Vec::new();
     for row in &share_rows {
         let sid = row_str(row, "id");
@@ -146,8 +144,8 @@ pub(crate) async fn dataset_acl(state: &AppState, ctx: &crate::auth::AuthContext
         let ro = row.try_get::<i64, _>("read_only").unwrap_or(0) != 0 || row.try_get::<i64, _>("worm").unwrap_or(0) != 0;
         let acls = sqlx::query("SELECT subject_type, subject_id, permission FROM share_acls WHERE share_id = ?")
             .bind(&sid).fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+        // 共享目录默认仅对 Owner/Admin 以及显式 ACL 授权的用户开放；无 ACL 时不授予任何权限。
         if acls.is_empty() {
-            scopes.push((sub, true, !ro));
             continue;
         }
         let mut can_read = false;
@@ -162,7 +160,7 @@ pub(crate) async fn dataset_acl(state: &AppState, ctx: &crate::auth::AuthContext
         }
         scopes.push((sub, can_read, can_write && !ro));
     }
-    Ok(DatasetAcl { privileged, has_shares, scopes })
+    Ok(DatasetAcl { privileged, scopes })
 }
 
 pub(crate) async fn require_dataset_access(state: &AppState, ctx: &crate::auth::AuthContext, dataset_id: &str, rel: &str, write: bool, trace: &str) -> ApiResult<DatasetAcl> {
@@ -210,18 +208,20 @@ impl Drop for CleanupStream {
     fn drop(&mut self) { if self.remove_after { let _ = std::fs::remove_file(&self.path); } }
 }
 
+/// 同一外链 + 同一来源 IP 10 分钟内最多允许 5 次密码错误（PRD E-43）。
 fn link_rate_check(link_id: &str, client: &str, record_failure: bool) -> bool {
     static FAILS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<std::time::Instant>>>> = std::sync::OnceLock::new();
     let map = FAILS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
-    if guard.len() > 10_000 { guard.retain(|_, v| v.iter().any(|t| now.duration_since(*t) < Duration::from_secs(300))); }
+    if guard.len() > 10_000 { guard.retain(|_, v| v.iter().any(|t| now.duration_since(*t) < Duration::from_secs(600))); }
     let key = format!("{link_id}:{client}");
     let entry = guard.entry(key).or_default();
-    entry.retain(|t| now.duration_since(*t) < Duration::from_secs(300));
-    if !record_failure { return entry.len() < 10; }
+    entry.retain(|t| now.duration_since(*t) < Duration::from_secs(600));
+    if !record_failure { return entry.len() < 5; }
+    if entry.len() >= 5 { return false; }
     entry.push(now);
-    entry.len() <= 10
+    true
 }
 
 fn mime_for(path: &str) -> &'static str {
@@ -802,10 +802,33 @@ pub async fn download_archive(State(state): State<AppState>, Extension(req): Ext
 pub struct CreateLinkReq {
     pub dataset_id: String,
     #[serde(default)] pub subpath: String,
+    #[serde(default)] pub title: String,
     pub password: Option<String>,
     pub expires_at: Option<String>,
     pub max_downloads: Option<i64>,
     #[serde(default)] pub allow_upload: bool,
+    pub permission: Option<String>,
+}
+
+fn validate_link_title(raw: &str, fallback: &str, trace: &str) -> ApiResult<String> {
+    let title = if raw.trim().is_empty() { fallback.to_string() } else { raw.trim().to_string() };
+    let count = title.chars().count();
+    if !(1..=128).contains(&count) || title.chars().any(char::is_control) {
+        return Err(ApiError::field(trace, "title", "标题长度必须为 1–128 个字符且不含控制字符"));
+    }
+    Ok(title)
+}
+
+fn validate_link_expiry(raw: &str, created_at: DateTime<Utc>, trace: &str) -> ApiResult<DateTime<Utc>> {
+    let exp = DateTime::parse_from_rfc3339(raw).map(|d| d.with_timezone(&Utc))
+        .map_err(|_| ApiError::field(trace, "expires_at", "过期时间必须是 RFC3339 时间"))?;
+    if exp <= created_at {
+        return Err(ApiError::field(trace, "expires_at", "过期时间必须晚于当前时间"));
+    }
+    if exp > created_at + chrono::Duration::days(90) {
+        return Err(ApiError::field(trace, "expires_at", "有效期最长 90 天"));
+    }
+    Ok(exp)
 }
 
 pub async fn create_link(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<CreateLinkReq>) -> ApiResult<(StatusCode, Json<Value>)> {
@@ -813,46 +836,70 @@ pub async fn create_link(State(state): State<AppState>, Extension(req): Extensio
     require_cap(&ctx, trace, "files.use")?;
     let (_, root, _) = dataset_info(&state, &body.dataset_id, trace).await?;
     let rel = clean_rel(&body.subpath)?;
-    require_dataset_access(&state, &ctx, &body.dataset_id, &rel, false, trace).await?;
-    if body.allow_upload {
-        require_dataset_access(&state, &ctx, &body.dataset_id, &rel, true, trace).await?;
+    let acl = require_dataset_access(&state, &ctx, &body.dataset_id, &rel, false, trace).await?;
+    let permission = match body.permission.as_deref().unwrap_or(if body.allow_upload { "upload" } else { "download" }) {
+        "download" => "download",
+        "upload" => "upload",
+        other => return Err(ApiError::field(trace, "permission", &format!("不支持的外链权限: {other}"))),
+    };
+    if !acl.privileged && !acl.can_write(&rel) {
+        return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "创建外链需要该目录的管理权限"));
+    }
+    if permission == "upload" {
+        if !acl.can_write(&rel) {
+            return Err(acl_forbidden(trace));
+        }
         if worm_protected(&state, &body.dataset_id, &rel, trace).await? {
             return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "WORM 保护路径不能创建允许上传的公开链接"));
         }
     }
     let target = safe_join(&root, &rel)?;
-    if !target.exists() { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享路径不存在")); }
-    if let Some(exp) = &body.expires_at { if DateTime::parse_from_rfc3339(exp).is_err() { return Err(ApiError::field(trace, "expires_at", "过期时间必须是 RFC3339 时间")); } }
-    if let Some(m) = body.max_downloads && m <= 0 { return Err(ApiError::field(trace, "max_downloads", "最大下载次数必须大于 0")); }
+    let meta = tokio::fs::metadata(&target).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享路径不存在"))?;
+    if permission == "upload" && !meta.is_dir() {
+        return Err(ApiError::field(trace, "permission", "仅上传外链只能指向文件夹"));
+    }
+    let fallback_title = target.file_name().and_then(|n| n.to_str()).unwrap_or("外部分享");
+    let title = validate_link_title(&body.title, fallback_title, trace)?;
+    let current = Utc::now();
+    if let Some(exp) = &body.expires_at { validate_link_expiry(exp, current, trace)?; }
+    if let Some(m) = body.max_downloads && !(1..=100000).contains(&m) { return Err(ApiError::field(trace, "max_downloads", "最大下载次数必须在 1–100000 之间")); }
+    let active_links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM share_links WHERE created_by = ? AND dataset_id = ? AND subpath = ? AND state = 'active'")
+        .bind(&ctx.user.id).bind(&body.dataset_id).bind(&rel).fetch_one(&state.pool).await.map_err(|_| internal(trace))?;
+    if active_links >= 20 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-LINK-LIMIT", "活动外链数量已达上限", "同一资源最多保留 20 条有效外链，请先撤销不再使用的外链")); }
     let password_hash = match body.password.as_deref() {
         Some(p) if !p.is_empty() => {
-            if p.len() < 6 || p.len() > 128 { return Err(ApiError::field(trace, "password", "分享密码长度必须为 6–128")); }
+            if p.chars().count() < 6 || p.chars().count() > 128 { return Err(ApiError::field(trace, "password", "分享密码长度必须为 6–128")); }
+            if p.chars().any(char::is_control) { return Err(ApiError::field(trace, "password", "分享密码不得包含控制字符")); }
             let owned = p.to_string();
             let hashed = tokio::task::spawn_blocking(move || hash_password(&owned)).await.map_err(|_| internal(trace))?;
             Some(hashed.map_err(|_| internal(trace))?)
         }
         _ => None,
     };
-    let token = random_token(24); let id = new_id(); let now = iso_now();
-    sqlx::query("INSERT INTO share_links (id, token, dataset_id, subpath, password_hash, expires_at, max_downloads, download_count, allow_upload, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)")
-        .bind(&id).bind(&token).bind(&body.dataset_id).bind(&rel).bind(&password_hash).bind(&body.expires_at).bind(body.max_downloads)
-        .bind(if body.allow_upload { 1 } else { 0 }).bind(&ctx.user.id).bind(&now).bind(&now)
+    let token = random_token(16); let id = new_id(); let now = current.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("INSERT INTO share_links (id, token, dataset_id, subpath, title, password_hash, expires_at, max_downloads, download_count, allow_upload, state, version, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'active', 1, ?, ?, ?)")
+        .bind(&id).bind(&token).bind(&body.dataset_id).bind(&rel).bind(&title).bind(&password_hash).bind(&body.expires_at).bind(body.max_downloads)
+        .bind(if permission == "upload" { 1 } else { 0 }).bind(&ctx.user.id).bind(&now).bind(&now)
         .execute(&state.pool).await.map_err(|e| { tracing::error!(error = %e, "create share link failed"); internal(trace) })?;
-    audit_action(&state, &headers, &ctx, "files.link.create", "share_link", Some(&id), json!({"dataset_id": body.dataset_id, "subpath": rel})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id": id, "token": token, "url": format!("/s/{token}"), "dataset_id": body.dataset_id, "subpath": rel, "expires_at": body.expires_at, "max_downloads": body.max_downloads, "allow_upload": body.allow_upload}))))
+    audit_action(&state, &headers, &ctx, "files.link.create", "share_link", Some(&id), json!({"dataset_id": body.dataset_id, "subpath": rel, "title": title, "permission": permission})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "token": token, "url": format!("/s/{token}"), "dataset_id": body.dataset_id, "subpath": rel, "title": title, "permission": permission, "state": "active", "expires_at": body.expires_at, "max_downloads": body.max_downloads, "allow_upload": permission == "upload", "version": 1}))))
 }
 
 pub async fn list_links(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "files.use")?;
-    let rows = sqlx::query("SELECT id, token, dataset_id, subpath, expires_at, max_downloads, download_count, allow_upload, created_by, created_at FROM share_links WHERE created_by = ? OR ? = 'owner' ORDER BY created_at DESC")
-        .bind(&ctx.user.id).bind(ctx.effective_role.as_str())
+    let privileged = matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin);
+    let rows = sqlx::query("SELECT id, token, dataset_id, subpath, title, expires_at, max_downloads, download_count, allow_upload, state, revoked_at, version, created_by, created_at FROM share_links WHERE (? = 1 OR created_by = ?) ORDER BY created_at DESC")
+        .bind(if privileged { 1 } else { 0 }).bind(&ctx.user.id)
         .fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
     let items: Vec<Value> = rows.into_iter().map(|row| json!({
         "id": row_str(&row, "id"), "token": row_str(&row, "token"), "url": format!("/s/{}", row_str(&row, "token")),
-        "dataset_id": row_str(&row, "dataset_id"), "subpath": row_str(&row, "subpath"),
+        "dataset_id": row_str(&row, "dataset_id"), "subpath": row_str(&row, "subpath"), "title": row_str(&row, "title"),
+        "permission": if row.try_get::<i64, _>("allow_upload").unwrap_or(0) != 0 { "upload" } else { "download" },
+        "state": row_str(&row, "state"), "revoked_at": row_opt_str(&row, "revoked_at"),
         "expires_at": row_opt_str(&row, "expires_at"), "max_downloads": row.try_get::<Option<i64>, _>("max_downloads").unwrap_or(None),
         "download_count": row.try_get::<i64, _>("download_count").unwrap_or(0), "allow_upload": row.try_get::<i64, _>("allow_upload").unwrap_or(0) != 0,
+        "version": row.try_get::<i64, _>("version").unwrap_or(1),
         "created_by": row_str(&row, "created_by"), "created_at": row_str(&row, "created_at")
     })).collect();
     Ok(Json(json!({"items": items})))
@@ -861,25 +908,108 @@ pub async fn list_links(State(state): State<AppState>, Extension(req): Extension
 pub async fn delete_link(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "files.use")?;
-    let res = sqlx::query("DELETE FROM share_links WHERE id = ? AND (created_by = ? OR ? = 'owner')").bind(&id).bind(&ctx.user.id).bind(ctx.effective_role.as_str())
-        .execute(&state.pool).await.map_err(|_| internal(trace))?;
-    if res.rows_affected() == 0 { return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享链接不存在")); }
-    audit_action(&state, &headers, &ctx, "files.link.delete", "share_link", Some(&id), json!({})).await;
-    Ok(Json(json!({"deleted": true})))
+    let privileged = matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin);
+    let row = sqlx::query("SELECT created_by, state FROM share_links WHERE id = ?").bind(&id)
+        .fetch_optional(&state.pool).await.map_err(|_| internal(trace))?
+        .ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享链接不存在"))?;
+    if !privileged && row_str(&row, "created_by") != ctx.user.id {
+        return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享链接不存在"));
+    }
+    let now = iso_now();
+    let res = sqlx::query("UPDATE share_links SET state = 'revoked', revoked_at = ?, version = version + 1, updated_at = ? WHERE id = ? AND state <> 'revoked'")
+        .bind(&now).bind(&now).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    if res.rows_affected() > 0 {
+        audit_action(&state, &headers, &ctx, "files.link.revoke", "share_link", Some(&id), json!({})).await;
+    }
+    Ok(Json(json!({"deleted": true, "id": id, "state": "revoked", "revoked_at": now})))
 }
 
-struct LinkRow { id: String, dataset_id: String, subpath: String, password_hash: Option<String>, expires_at: Option<String>, max_downloads: Option<i64>, download_count: i64, allow_upload: bool }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateLinkReq {
+    pub title: Option<String>,
+    pub expires_at: Option<String>,
+    pub max_downloads: Option<i64>,
+    pub password: Option<String>,
+    #[serde(default)] pub clear_password: bool,
+}
+
+pub async fn update_link(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<UpdateLinkReq>) -> ApiResult<Json<Value>> {
+    let trace = &req.0;
+    require_cap(&ctx, trace, "files.use")?;
+    let privileged = matches!(ctx.effective_role, crate::auth::Role::Owner | crate::auth::Role::Admin);
+    let row = sqlx::query("SELECT created_by, state, title, password_hash, expires_at, max_downloads, version, created_at FROM share_links WHERE id = ?").bind(&id)
+        .fetch_optional(&state.pool).await.map_err(|_| internal(trace))?
+        .ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享链接不存在"))?;
+    if !privileged && row_str(&row, "created_by") != ctx.user.id {
+        return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享链接不存在"));
+    }
+    if row_str(&row, "state") != "active" {
+        return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-GONE", "链接已失效", "仅有效状态的外链可以修改"));
+    }
+    let version = row.try_get::<i64, _>("version").unwrap_or(1);
+    let raw = headers.get("if-match").and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::new(trace, StatusCode::PRECONDITION_REQUIRED, "LINAS-VERSION-001", "缺少版本号", "修改外链必须携带 If-Match 版本号"))?;
+    let wanted = raw.trim().trim_start_matches("W/").trim_matches('"').trim();
+    if wanted.parse::<i64>().ok() != Some(version) {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-VERSION-001", "版本冲突", format!("外链已被其他操作修改（当前版本 {version}），请刷新后重试")));
+    }
+    let created = DateTime::parse_from_rfc3339(&row_str(&row, "created_at")).map(|d| d.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now());
+    let title = match body.title.as_deref() {
+        Some(t) => validate_link_title(t, &row_str(&row, "title"), trace)?,
+        None => row_str(&row, "title"),
+    };
+    let expires_at = match body.expires_at.as_deref() {
+        Some(exp) => {
+            let e = DateTime::parse_from_rfc3339(exp).map(|d| d.with_timezone(&Utc)).map_err(|_| ApiError::field(trace, "expires_at", "过期时间必须是 RFC3339 时间"))?;
+            if e > created + chrono::Duration::days(90) { return Err(ApiError::field(trace, "expires_at", "有效期最长 90 天")); }
+            Some(e.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        }
+        None => row_opt_str(&row, "expires_at"),
+    };
+    let max_downloads = match body.max_downloads {
+        Some(m) => { if !(1..=100000).contains(&m) { return Err(ApiError::field(trace, "max_downloads", "最大下载次数必须在 1–100000 之间")); } Some(m) }
+        None => row.try_get::<Option<i64>, _>("max_downloads").unwrap_or(None),
+    };
+    let password_hash = if body.clear_password {
+        None
+    } else if let Some(p) = body.password.as_deref().filter(|p| !p.is_empty()) {
+        if p.chars().count() < 6 || p.chars().count() > 128 { return Err(ApiError::field(trace, "password", "分享密码长度必须为 6–128")); }
+        if p.chars().any(char::is_control) { return Err(ApiError::field(trace, "password", "分享密码不得包含控制字符")); }
+        let owned = p.to_string();
+        let hashed = tokio::task::spawn_blocking(move || hash_password(&owned)).await.map_err(|_| internal(trace))?;
+        Some(hashed.map_err(|_| internal(trace))?)
+    } else {
+        row_opt_str(&row, "password_hash")
+    };
+    let now = iso_now();
+    let res = sqlx::query("UPDATE share_links SET title = ?, expires_at = ?, max_downloads = ?, password_hash = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?")
+        .bind(&title).bind(&expires_at).bind(max_downloads).bind(&password_hash).bind(&now).bind(&id).bind(version)
+        .execute(&state.pool).await.map_err(|_| internal(trace))?;
+    if res.rows_affected() != 1 {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-VERSION-001", "版本冲突", format!("外链已被其他操作修改（当前版本 {version}），请刷新后重试")));
+    }
+    audit_action(&state, &headers, &ctx, "files.link.update", "share_link", Some(&id), json!({"title": title})).await;
+    Ok(Json(json!({"id": id, "title": title, "expires_at": expires_at, "max_downloads": max_downloads, "password_set": password_hash.is_some(), "version": version + 1})))
+}
+
+struct LinkRow { id: String, dataset_id: String, subpath: String, title: String, password_hash: Option<String>, expires_at: Option<String>, max_downloads: Option<i64>, download_count: i64, allow_upload: bool, state: String, revoked_at: Option<String> }
 
 async fn resolve_link(state: &AppState, token: &str, trace: &str) -> ApiResult<LinkRow> {
-    let row = sqlx::query("SELECT id, dataset_id, subpath, password_hash, expires_at, max_downloads, download_count, allow_upload FROM share_links WHERE token = ?")
+    let row = sqlx::query("SELECT id, dataset_id, subpath, title, password_hash, expires_at, max_downloads, download_count, allow_upload, state, revoked_at FROM share_links WHERE token = ?")
         .bind(token).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?
-        .ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享链接不存在"))?;
-    let link = LinkRow { id: row_str(&row, "id"), dataset_id: row_str(&row, "dataset_id"), subpath: row_str(&row, "subpath"), password_hash: row_opt_str(&row, "password_hash"), expires_at: row_opt_str(&row, "expires_at"), max_downloads: row.try_get::<Option<i64>, _>("max_downloads").unwrap_or(None), download_count: row.try_get::<i64, _>("download_count").unwrap_or(0), allow_upload: row.try_get::<i64, _>("allow_upload").unwrap_or(0) != 0 };
-    if let Some(exp) = &link.expires_at && DateTime::parse_from_rfc3339(exp).map(|d| d.with_timezone(&Utc) <= Utc::now()).unwrap_or(true) {
-        return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-LINK-EXPIRED", "分享已过期", "分享链接已过期"));
+        .ok_or_else(|| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "链接已失效或不存在"))?;
+    let link = LinkRow { id: row_str(&row, "id"), dataset_id: row_str(&row, "dataset_id"), subpath: row_str(&row, "subpath"), title: row_str(&row, "title"), password_hash: row_opt_str(&row, "password_hash"), expires_at: row_opt_str(&row, "expires_at"), max_downloads: row.try_get::<Option<i64>, _>("max_downloads").unwrap_or(None), download_count: row.try_get::<i64, _>("download_count").unwrap_or(0), allow_upload: row.try_get::<i64, _>("allow_upload").unwrap_or(0) != 0, state: row_str(&row, "state"), revoked_at: row_opt_str(&row, "revoked_at") };
+    if link.state == "revoked" || link.revoked_at.is_some() {
+        return Err(ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "链接已失效或不存在", "链接已撤销"));
     }
-    if let Some(max) = link.max_downloads && link.download_count >= max {
-        return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-LINK-EXHAUSTED", "分享次数已用尽", "分享链接下载次数已达上限"));
+    if link.state == "expired" || (link.expires_at.as_deref().is_some_and(|exp| DateTime::parse_from_rfc3339(exp).map(|d| d.with_timezone(&Utc) <= Utc::now()).unwrap_or(true))) {
+        let _ = sqlx::query("UPDATE share_links SET state = 'expired', updated_at = ? WHERE id = ? AND state = 'active'").bind(iso_now()).bind(&link.id).execute(&state.pool).await;
+        return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-LINK-EXPIRED", "链接已失效或不存在", "分享链接已过期"));
+    }
+    if link.state == "exhausted" || (link.max_downloads.is_some_and(|max| link.download_count >= max)) {
+        let _ = sqlx::query("UPDATE share_links SET state = 'exhausted', updated_at = ? WHERE id = ? AND state = 'active'").bind(iso_now()).bind(&link.id).execute(&state.pool).await;
+        return Err(ApiError::new(trace, StatusCode::GONE, "LINAS-LINK-EXHAUSTED", "链接已失效或不存在", "分享链接下载次数已达上限"));
     }
     Ok(link)
 }
@@ -888,18 +1018,18 @@ fn link_password(headers: &HeaderMap, q: &HashMap<String, String>) -> Option<Str
     headers.get("x-link-password").and_then(|v| v.to_str().ok()).map(str::to_string).or_else(|| q.get("password").cloned())
 }
 
-async fn check_link_password(link: &LinkRow, headers: &HeaderMap, q: &HashMap<String, String>, trace: &str) -> ApiResult<()> {
+async fn check_link_password(state: &AppState, link: &LinkRow, headers: &HeaderMap, q: &HashMap<String, String>, trace: &str) -> ApiResult<()> {
     if let Some(hash) = &link.password_hash {
-        let client = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|s| s.split(',').next()).unwrap_or("local").trim().to_string();
+        let client = crate::nas_common::trusted_client_ip(headers, &state.config);
         if !link_rate_check(&link.id, &client, false) {
-            return Err(ApiError::new(trace, StatusCode::TOO_MANY_REQUESTS, "LINAS-RATE-LIMIT", "尝试次数过多", "分享密码错误次数过多，请 5 分钟后再试"));
+            return Err(ApiError::new(trace, StatusCode::TOO_MANY_REQUESTS, "LINAS-RATE-001", "尝试次数过多", "分享密码错误次数过多，请 10 分钟后再试"));
         }
         let supplied = link_password(headers, q).unwrap_or_default();
         let hash_owned = hash.clone();
         let ok = tokio::task::spawn_blocking(move || verify_password(&supplied, &hash_owned)).await.unwrap_or(false);
         if !ok {
             link_rate_check(&link.id, &client, true);
-            return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-LINK-PASSWORD", "需要分享密码", "分享密码错误或未提供"));
+            return Err(ApiError::new(trace, StatusCode::UNAUTHORIZED, "LINAS-SHARE-002", "需要分享密码", "分享密码错误或未提供"));
         }
     }
     Ok(())
@@ -910,17 +1040,22 @@ pub async fn public_link_info(State(state): State<AppState>, Extension(req): Ext
     let link = resolve_link(&state, &token, trace).await?;
     let (_, root, _) = dataset_info(&state, &link.dataset_id, trace).await?;
     let target = safe_join(&root, &link.subpath)?;
-    let meta = tokio::fs::metadata(&target).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享内容不存在"))?;
+    let meta = tokio::fs::metadata(&target).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "链接已失效或不存在"))?;
     if link.password_hash.is_some() {
-        return Ok(Json(json!({"requires_password": true, "allow_upload": link.allow_upload, "expires_at": link.expires_at})));
+        return Ok(Json(json!({"requires_password": true, "title": link.title, "allow_upload": link.allow_upload, "permission": if link.allow_upload { "upload" } else { "download" }, "expires_at": link.expires_at})));
     }
-    Ok(Json(json!({"requires_password": false, "kind": if meta.is_dir() { "directory" } else { "file" }, "name": target.file_name().and_then(|n| n.to_str()).unwrap_or(""), "size": if meta.is_dir() { 0 } else { meta.len() }, "allow_upload": link.allow_upload, "expires_at": link.expires_at})))
+    if link.allow_upload {
+        // 仅上传链接不暴露目录内容。
+        return Ok(Json(json!({"requires_password": false, "title": link.title, "kind": "upload", "name": "", "size": 0, "allow_upload": true, "permission": "upload", "expires_at": link.expires_at})));
+    }
+    Ok(Json(json!({"requires_password": false, "title": link.title, "kind": if meta.is_dir() { "directory" } else { "file" }, "name": target.file_name().and_then(|n| n.to_str()).unwrap_or(""), "size": if meta.is_dir() { 0 } else { meta.len() }, "allow_upload": link.allow_upload, "permission": "download", "expires_at": link.expires_at})))
 }
 
 pub async fn public_link_download(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, AxPath(token): AxPath<String>) -> ApiResult<Response> {
     let trace = &req.0;
     let link = resolve_link(&state, &token, trace).await?;
-    check_link_password(&link, &headers, &q, trace).await?;
+    check_link_password(&state, &link, &headers, &q, trace).await?;
+    if link.allow_upload { return Err(ApiError::forbidden(trace, "LINAS-SHARE-003", "该分享仅允许上传，不提供下载")); }
     let (_, root, _) = dataset_info(&state, &link.dataset_id, trace).await?;
     let target = safe_join(&root, &link.subpath)?;
     let meta = tokio::fs::metadata(&target).await.map_err(|_| ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", "分享内容不存在"))?;
@@ -948,7 +1083,7 @@ pub async fn public_link_download(State(state): State<AppState>, Extension(req):
 pub async fn public_link_upload(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, AxPath(token): AxPath<String>, body: Body) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0;
     let link = resolve_link(&state, &token, trace).await?;
-    check_link_password(&link, &headers, &q, trace).await?;
+    check_link_password(&state, &link, &headers, &q, trace).await?;
     if !link.allow_upload { return Err(ApiError::forbidden(trace, "LINAS-LINK-UPLOAD", "该分享不允许上传")); }
     let name = q.get("name").or_else(|| q.get("filename")).map(String::as_str).unwrap_or("");
     if !valid_name(name, 255) { return Err(ApiError::field(trace, "name", "文件名不合法")); }
@@ -957,23 +1092,44 @@ pub async fn public_link_upload(State(state): State<AppState>, Extension(req): E
     crate::backup::ensure_dataset_writable(&state, &link.dataset_id, trace).await?;
     let base = safe_join(&root, &link.subpath)?;
     if !base.is_dir() { return Err(ApiError::conflict(trace, "分享目标不是目录，无法接收上传")); }
-    let target_rel = format!("{}/{}", link.subpath.trim_matches('/'), name).trim_start_matches('/').to_string();
+    // 上传文件统一落入“上传收件箱/<链接 ID>/”，避免访客直接污染共享目录顶层。
+    let inbox_sub = format!("{}/上传收件箱/{}", link.subpath.trim_matches('/'), link.id).trim_start_matches('/').to_string();
+    let inbox = safe_join(&root, &inbox_sub)?;
+    tokio::fs::create_dir_all(&inbox).await.map_err(|_| internal(trace))?;
+    // 重名自动加序号（PRD F-21），并检查 WORM 保护。
+    let mut target_name = name.to_string();
+    let mut target = inbox.join(&target_name);
+    if target.exists() {
+        let mut chosen = None;
+        for i in 1..=999u32 {
+            let candidate_name = name.rsplit_once('.').map(|(s, e)| format!("{s} ({i}).{e}")).unwrap_or_else(|| format!("{name} ({i})"));
+            let candidate = inbox.join(&candidate_name);
+            if !candidate.exists() { chosen = Some((candidate_name, candidate)); break; }
+        }
+        match chosen { Some((n, p)) => { target_name = n; target = p; } None => return Err(ApiError::conflict(trace, "同名文件已存在")) }
+    }
+    let target_rel = format!("{inbox_sub}/{target_name}");
     if worm_protected(&state, &link.dataset_id, &target_rel, trace).await? {
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-WORM-IMMUTABLE", "WORM 保护", "WORM 路径不通过公开链接接收上传"));
     }
-    let target = safe_join(&root, &target_rel)?;
-    if target.exists() { return Err(ApiError::conflict(trace, "同名文件已存在")); }
-    let tmp = base.join(format!(".linas-upload-{}", Uuid::new_v4()));
+    let tmp = inbox.join(format!(".linas-upload-{}", Uuid::new_v4()));
     let mut file = tokio::fs::File::create(&tmp).await.map_err(|_| internal(trace))?;
-    let mut stream = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
-    let bytes = tokio::io::copy(&mut stream, &mut file).await.map_err(|_| { let _ = std::fs::remove_file(&tmp); bad_request(trace, "上传数据流中断") })?;
+    const PUBLIC_UPLOAD_MAX: u64 = 50 * 1024 * 1024 * 1024;
+    let stream = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
+    // 读取上限多 1 字节即可判定超限，避免恶意超长上传写满磁盘。
+    let mut limited = tokio::io::AsyncReadExt::take(stream, PUBLIC_UPLOAD_MAX + 1);
+    let bytes = tokio::io::copy(&mut limited, &mut file).await.map_err(|_| { let _ = std::fs::remove_file(&tmp); bad_request(trace, "上传数据流中断") })?;
     file.flush().await.map_err(|_| internal(trace))?; drop(file);
+    if bytes > PUBLIC_UPLOAD_MAX { let _ = tokio::fs::remove_file(&tmp).await; return Err(ApiError::new(trace, StatusCode::PAYLOAD_TOO_LARGE, "LINAS-QUOTA-001", "文件超过上限", "公开上传单文件最大 50 GiB")); }
     if let Err(e) = ensure_quota_space(&state, &link.dataset_id, &root, bytes, None, trace).await { let _ = tokio::fs::remove_file(&tmp).await; return Err(e); }
     let tmp_for_job = tmp.clone(); let target_for_job = target.clone();
-    tokio::task::spawn_blocking(move || rename_noreplace(&tmp_for_job, &target_for_job)).await.map_err(|_| internal(trace))?.map_err(|e| {
-        if e.raw_os_error() == Some(libc::EEXIST) { ApiError::conflict(trace, "同名文件已存在") } else { internal(trace) }
-    })?;
-    Ok((StatusCode::CREATED, Json(json!({"uploaded": true, "name": name, "size": bytes}))))
+    let moved = tokio::task::spawn_blocking(move || rename_noreplace(&tmp_for_job, &target_for_job)).await.map_err(|_| internal(trace))?;
+    if let Err(e) = moved {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(if e.raw_os_error() == Some(libc::EEXIST) { ApiError::conflict(trace, "同名文件已存在") } else { internal(trace) });
+    }
+    let _ = sqlx::query("UPDATE share_links SET upload_count = upload_count + 1, updated_at = ? WHERE id = ?").bind(iso_now()).bind(&link.id).execute(&state.pool).await;
+    Ok((StatusCode::CREATED, Json(json!({"uploaded": true, "name": target_name, "size": bytes}))))
 }
 
 pub async fn storage_usage(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {

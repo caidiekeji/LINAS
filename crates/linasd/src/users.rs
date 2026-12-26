@@ -30,16 +30,7 @@ fn iso(dt: DateTime<Utc>) -> String {
 }
 
 fn client_ip(headers: &HeaderMap, state: &AppState) -> String {
-    if state.config.trust_proxy
-        && let Some(raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = raw.split(',').next()
-    {
-        let candidate = first.trim();
-        if candidate.parse::<std::net::IpAddr>().is_ok() {
-            return candidate.to_string();
-        }
-    }
-    "127.0.0.1".into()
+    crate::nas_common::trusted_client_ip(headers, &state.config)
 }
 
 fn user_agent(headers: &HeaderMap) -> String {
@@ -230,6 +221,7 @@ async fn load_user_detail(state: &AppState, id: &str, trace_id: &str) -> ApiResu
         "effective_role": effective,
         "auth_source": row.try_get::<String, _>("auth_source").unwrap_or_default(),
         "status": row.try_get::<String, _>("status").unwrap_or_default(),
+        "enabled": row.try_get::<String, _>("status").map(|v| v == "active").unwrap_or(false),
         "uid": row.try_get::<i64, _>("uid").unwrap_or_default(),
         "gid": row.try_get::<i64, _>("gid").unwrap_or_default(),
         "home_dataset_id": row.try_get::<Option<String>, _>("home_dataset_id").unwrap_or(None),
@@ -979,10 +971,9 @@ pub async fn create_user(
     let trace_id = &req_id.0;
     require_write(&ctx, trace_id)?;
     let uname = body.username.trim();
-    let valid_username = (3..=32).contains(&uname.len())
-        && uname.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-        && uname.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
-    if !valid_username { return Err(ApiError::field(trace_id, "username", "用户名需为 3–32 位小写字母、数字、下划线或连字符，且以字母开头")); }
+    if let Err(reason) = crate::crypto::validate_username(uname) {
+        return Err(ApiError::field(trace_id, "username", &reason));
+    }
     if let Err(e) = validate_display_name(&body.display_name) { return Err(ApiError::field(trace_id, "display_name", e)); }
     let role = match body.role.as_str() {
         "admin" => Role::Admin,

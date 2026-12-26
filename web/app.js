@@ -13,11 +13,15 @@ const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const js = v => esc(JSON.stringify(v));
-const fmtBytes = n => { n = Number(n)||0; const u=['B','KB','MB','GB','TB','PB']; let i=0; while(n>=1024&&i<u.length-1){n/=1024;i++} return (i?n.toFixed(1):n)+' '+u[i]; };
-const fmtDate = s => s ? String(s).replace('T',' ').replace(/\.\d+Z?$/,'').replace(/Z$/,'') : '—';
+// G-06：按 1024 换算并使用 IEC 单位（KiB/MiB/GiB/TiB/PiB），保留 1 位小数。
+const fmtBytes = n => { n = Number(n)||0; const u=['B','KiB','MiB','GiB','TiB','PiB']; let i=0; while(n>=1024&&i<u.length-1){n/=1024;i++} return (i?n.toFixed(1):n)+' '+u[i]; };
+// 统一按浏览器本地时区显示时间，避免 UTC 时间直接展示造成 8 小时偏差。
+const fmtDate = s => { if(!s) return '—'; const d=new Date(s); if(Number.isNaN(d.getTime())) return String(s); const p=n=>String(n).padStart(2,'0'); return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+const ENUM_CN = { active:'运行中', inactive:'未启用', disabled:'已停用', enabled:'已启用', healthy:'正常', degraded:'降级', online:'在线', offline:'离线', running:'运行中', stopped:'已停止', error:'异常', ok:'正常', failed:'失败', success:'成功', pending:'等待中', queued:'排队中', paused:'已暂停', warn:'警告', warning:'警告', critical:'严重', fatal:'严重', info:'提示', unknown:'未知', revoked:'已撤销', expired:'已过期', exhausted:'已用尽', acknowledged:'已确认', resolved:'已解决', open:'待处理', acked:'已确认', starting:'启动中', stopping:'停止中', restarting:'重启中', installing:'安装中', upgrading:'升级中', skipped:'已跳过', unstable:'不稳定', updating:'更新中', paired:'已配对', unread:'未读', success_count:'成功', low:'低', medium:'中', high:'高', auth_spray:'撞库尝试', brute_force:'暴力破解', intrusion:'入侵行为', malware:'恶意软件', tamper:'篡改告警', owner:'所有者', admin:'管理员', operator:'运维', user:'普通用户', download:'仅下载', upload:'仅上传', local:'本地账户', directory:'目录账户', read:'只读', write:'读写', rw:'读写', ro:'只读' };
+const enumCn = v => { const k=String(v??''); return ENUM_CN[k] || ENUM_CN[k.toLowerCase()] || k; };
 const fmtUptime = s => { s=Number(s)||0; const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60); return (d?d+'天 ':'')+h+'小时 '+m+'分'; };
 const tag = (text, cls='') => `<span class="tag ${esc(cls)}">${esc(text)}</span>`;
-const stateTag = s => { const m={active:'ok',success:'ok',ok:'ok',pass:'ok',running:'warn',degraded:'warn',warn:'warn',failed:'err',fail:'err',critical:'err',fatal:'err'}; return tag(s, m[s]||'info'); };
+const stateTag = raw => { const s=String(raw??''); const k=s.toLowerCase(); const m={active:'ok',success:'ok',ok:'ok',pass:'ok',resolved:'ok',settled:'ok',running:'warn',degraded:'warn',warn:'warn',warning:'warn',pending:'warn',paused:'warn',failed:'err',fail:'err',critical:'err',fatal:'err',error:'err',offline:'err',expired:'err',exhausted:'err'}; return tag(enumCn(k), m[k]||'info'); };
 let ME = null, CURRENT = 'dashboard', REFRESH = null;
 const NAV_ICONS = {
   dashboard:'i-home', alerts:'i-bell', files:'i-folder', shares:'i-share', storage:'i-database', datasets:'i-layers', disks:'i-hard-drive',
@@ -252,7 +256,8 @@ document.addEventListener('click', e => {
 if (window.MutationObserver) new MutationObserver(ms => {
   for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) associateLabels(n);
 }).observe(document.documentElement, {childList: true, subtree: true});
-function errText(p) { if(!p) return '请求失败'; let s=p.title||p.message||'请求失败'; if(p.detail) s+='：'+p.detail; const fe=Array.isArray(p.field_errors)?p.field_errors:(Array.isArray(p.errors)?p.errors:[]); if(fe.length) s+='；'+fe.map(e=>`${e.field||''} ${e.reason||e.message||e.detail||''}`.trim()).join('；'); if(p.code) s+=`（${p.code}）`; return s; }
+const FIELD_CN = { username:'用户名', display_name:'显示名', password:'密码', new_password:'新密码', current_password:'当前密码', role:'角色', quota_bytes:'配额', title:'标题', expires_at:'有效期', media_path:'媒体路径', name:'名称', dataset_id:'数据集', subpath:'子路径', hostname:'主机名', locale:'语言', timezone:'时区', device_name:'设备名称', confirm:'确认文本', code:'验证码', content:'内容' };
+function errText(p) { if(!p) return '请求失败'; let s=p.title||p.message||'请求失败'; if(p.detail && p.detail!==s) s+='：'+p.detail; const fe=Array.isArray(p.field_errors)?p.field_errors:(Array.isArray(p.errors)?p.errors:[]); if(fe.length) s+='；'+fe.map(e=>{ const f=e.field? (FIELD_CN[e.field]||''):''; const r=String(e.reason||e.message||e.detail||''); return (f?f+'：':'')+r; }).join('；'); if(p.code) console.warn('[LINAS] 接口错误码', p.code); return s; }
 async function api(path, opts={}) {
   const method=String(opts.method||'GET').toUpperCase();
   if(window._LINAS_OFFLINE && method!=='GET') throw new Error('实时连接中断，正在重连，写操作已暂停');
@@ -260,9 +265,11 @@ async function api(path, opts={}) {
   const consoleToken=sessionStorage.getItem('linas_console'); if(consoleToken) init.headers['X-Linas-Console']=consoleToken;
   if(opts.body !== undefined && !(opts.body instanceof Blob) && typeof opts.body !== 'string') { init.headers['Content-Type']='application/json'; init.body=JSON.stringify(opts.body); }
   else if(opts.body !== undefined) init.body=opts.body;
-  if(opts.raw) return fetch('/api/v1'+path, init);
+  const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), Number(opts.timeoutMs) || 15000); init.signal = opts.signal || ctl.signal;
+  if(opts.raw) { try { return await fetch('/api/v1'+path, init); } finally { clearTimeout(timer); } }
   let res;
-  try { res = await fetch('/api/v1'+path, init); } catch(e) { throw new Error('无法连接到 LINAS 服务'); }
+  try { res = await fetch('/api/v1'+path, init); } catch(e) { clearTimeout(timer); throw new Error(e.name === 'AbortError' ? '请求超时，请检查网络连接后重试' : '无法连接到 LINAS 服务'); }
+  clearTimeout(timer);
   let data=null; const ct=res.headers.get('content-type')||'';
   if(ct.includes('json')) { try{data=await res.json()}catch(_){data=null} } else if(opts.text) data=await res.text();
   if(!res.ok) {
@@ -853,7 +860,7 @@ async function loadShares() {
   ]), '尚未创建共享');
 }
 window.loadShares=loadShares;
-window.showCreateShare=async()=>{ try{ const ds=await api('/files/datasets'); modal('新建共享',`<div class="form-row"><div><label>共享名称</label><input id="sh-name" placeholder="documents"></div><div><label>协议</label><select id="sh-proto" onchange="shareProtoChange()"><option value="smb">SMB / Samba</option><option value="nfs">NFS</option><option value="webdav">WebDAV</option><option value="ftp">FTP / FTPS</option><option value="afp">AFP（macOS 文件共享）</option><option value="rsync">rsync 后台服务</option></select><div class="sub" style="margin-top:4px">仅 SMB 支持访客访问；AFP/FTP 使用 LINAS 账户密码，rsync 使用同步的服务凭据。未配置 ACL 的共享默认不对外开放，创建后请在 ACL 中添加授权。</div></div></div><label>数据集</label><select id="sh-ds">${(ds.items||[]).map(d=>`<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}</select><label>子路径（可选）</label><input id="sh-sub"><label>备注</label><input id="sh-comment"><div class="form-row"><div><label>权限（WORM 强制只读）</label><select id="sh-ro"><option value="0">读写</option><option value="1">只读</option></select></div><div><label>访客访问</label><select id="sh-guest"><option value="0">不允许（需认证）</option><option value="1">允许（只读）</option></select></div></div><label class="acc-check"><input id="sh-worm" type="checkbox" onchange="shareProtoChange()"><span>WORM 一次性写入不可变（仅 SMB/NFS，创建后不可更改或删除共享；文件写入后 chattr +i 锁定，禁止覆盖/删除/移动/版本恢复）</span></label><div class="form-actions"><button class="btn primary" onclick="doCreateShare()">创建并应用</button></div>`); }catch(e){showErr(e)} };
+window.showCreateShare=async()=>{ try{ const ds=await api('/files/datasets'); modal('新建共享',`<div class="form-row"><div><label>共享名称</label><input id="sh-name" placeholder="documents"></div><div><label>协议</label><select id="sh-proto" onchange="shareProtoChange()"><option value="smb">SMB / Samba</option><option value="nfs">NFS</option><option value="webdav">WebDAV</option></select><div class="sub" style="margin-top:4px">仅 SMB 支持访客访问；WebDAV 使用 LINAS 账户 + API Token；不提供 FTP。未配置 ACL 的共享默认不对外开放，创建后请在 ACL 中添加授权。</div></div></div><label>数据集</label><select id="sh-ds">${(ds.items||[]).map(d=>`<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}</select><label>子路径（可选）</label><input id="sh-sub"><label>备注</label><input id="sh-comment"><div class="form-row"><div><label>权限（WORM 强制只读）</label><select id="sh-ro"><option value="0">读写</option><option value="1">只读</option></select></div><div><label>访客访问</label><select id="sh-guest"><option value="0">不允许（需认证）</option><option value="1">允许（只读）</option></select></div></div><label class="acc-check"><input id="sh-worm" type="checkbox" onchange="shareProtoChange()"><span>WORM 一次性写入不可变（仅 SMB/NFS，创建后不可更改或删除共享；文件写入后 chattr +i 锁定，禁止覆盖/删除/移动/版本恢复）</span></label><div class="form-actions"><button class="btn primary" onclick="doCreateShare()">创建并应用</button></div>`); }catch(e){showErr(e)} };
 window.doCreateShare=async()=>{ const proto=field('sh-proto'), name=field('sh-name'), ds=field('sh-ds'); if(!name) return toast('请填写共享名称','err'); if(!ds) return toast('请选择数据集','err'); const guest=proto==='smb'&&field('sh-guest')==='1'; const worm=checked('sh-worm'); if(worm && !['smb','nfs'].includes(proto)) return toast('WORM 仅支持 SMB 或 NFS','err'); try{await api('/shares',{method:'POST',body:{name,protocol:proto,dataset_id:ds,subpath:field('sh-sub'),comment:field('sh-comment'),read_only:worm||field('sh-ro')==='1',guest_ok:guest,worm,enabled:true}});closeModal();toast('共享已创建','ok');loadShares();}catch(e){showErr(e)} };
 window.shareProtoChange=()=>{ const proto=field('sh-proto'), guest=$('#sh-guest'), worm=$('#sh-worm'), ro=$('#sh-ro'); if(guest){ const smb=proto==='smb'; guest.disabled=!smb; if(!smb) guest.value='0'; } if(worm){ const allowed=proto==='smb'||proto==='nfs'; worm.disabled=!allowed; if(!allowed) worm.checked=false; } if(ro) ro.disabled=checked('sh-worm'); };
 window.toggleShare=async s=>{ try{await api('/shares/'+s.id,{method:'PATCH',body:{enabled:!s.enabled}});toast('已更新','ok');loadShares();}catch(e){showErr(e)} };

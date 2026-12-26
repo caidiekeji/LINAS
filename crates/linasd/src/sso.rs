@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::process::Command;
 
 use crate::{
     AppState,
@@ -37,18 +37,19 @@ async fn curl_json(url: &str, trace: &str) -> ApiResult<Value> {
 }
 
 async fn curl_token(token_endpoint: &str, fields: &[(&str, String)], trace: &str) -> ApiResult<Value> {
-    let mut stdin_data = String::new();
+    if !token_endpoint.starts_with("https://") { return Err(bad_gateway(trace, "令牌端点必须为 HTTPS 地址".into())); }
+    // Pass every form field as its own argv entry; a curl --config stream would let a
+    // newline inside `code` inject directives such as `url` or `upload-file`.
+    let mut args: Vec<String> = vec!["-sS".into(), "--fail".into(), "--max-time".into(), "25".into(), "--proto".into(), "=https".into(), "-X".into(), "POST".into(), "-H".into(), "Content-Type: application/x-www-form-urlencoded".into()];
     for (key, value) in fields {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        stdin_data.push_str(&format!("data-urlencode = \"{}={}\"\n", key, escaped));
+        if key.is_empty() || key.contains('=') || key.chars().any(char::is_control) { return Err(bad_gateway(trace, "令牌请求字段名不合法".into())); }
+        args.push("--data-urlencode".into());
+        args.push(format!("{key}={value}"));
     }
-    let mut child = Command::new("curl").args(["-sS", "--fail", "--max-time", "25", "--proto", "=https", "-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded", "--config", "-", token_endpoint])
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()
+    args.push("--url".into());
+    args.push(token_endpoint.to_string());
+    let out = Command::new("curl").args(&args).output().await
         .map_err(|e| { tracing::error!(error = %e, "spawn curl token failed"); bad_gateway(trace, "无法启动 curl".into()) })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_data.as_bytes()).await.map_err(|_| bad_gateway(trace, "发送令牌请求失败".into()))?;
-    }
-    let out = child.wait_with_output().await.map_err(|_| bad_gateway(trace, "等待令牌响应失败".into()))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(bad_gateway(trace, format!("令牌交换失败：{}", err.chars().take(240).collect::<String>())));

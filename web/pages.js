@@ -32,7 +32,7 @@
   const kvValue = (k, v) => {
     if (v === null || v === undefined || v === '') return '—';
     if (typeof v === 'boolean') return v ? '是' : '否';
-    const KV_ENUM = { unknown:'未知', active:'正常', inactive:'未启用', disabled:'已禁用', enabled:'已启用', healthy:'健康', degraded:'降级', online:'在线', offline:'离线', running:'运行中', stopped:'已停止', error:'异常', ok:'正常', stable:'稳定版', beta:'测试版', nightly:'每日构建', production:'正式版', staging:'预发布' };
+    const KV_ENUM = { unknown:'未知', active:'运行中', inactive:'未启用', disabled:'已停用', enabled:'已启用', healthy:'正常', degraded:'降级', online:'在线', offline:'离线', running:'运行中', stopped:'已停止', error:'异常', ok:'正常', failed:'失败', success:'成功', pending:'等待中', revoked:'已撤销', expired:'已过期', exhausted:'已用尽', stable:'稳定版', beta:'测试版', nightly:'每日构建', production:'正式版', staging:'预发布' };
     if (typeof v === 'string' && KV_ENUM[v.toLowerCase()]) return KV_ENUM[v.toLowerCase()];
     if (/(_at|_time)$/.test(k) && typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(v) && typeof fmtDate === 'function') return fmtDate(v);
     return String(v);
@@ -48,11 +48,16 @@
   });
   window.pgJsonModal = async (title, path, method='PUT', initial) => {
     try { if (initial === undefined || initial === null) initial = await api(path); } catch (e) { initial = {}; }
-    modal(title, `<p class="sub">直接编辑 <span class="code">${E(path)}</span> 的请求体；保存后由后端校验并持久化。</p><textarea id="pg-json" rows="16" spellcheck="false">${J(initial)}</textarea><div class="form-actions"><button class="btn primary" onclick="pgSaveJson(${js(method)},${js(path)})">保存</button></div>`);
+    if (initial && typeof initial === 'object' && initial.policy && method === 'PUT') initial = initial.policy;
+    modal(title, `<p class="sub">编辑<strong>${E(title.replace(/^修改|^编辑|^新建|^新增/, '') || '配置')}</strong>并保存；系统会自动校验格式与版本号。</p><textarea id="pg-json" rows="16" spellcheck="false">${J(initial)}</textarea><div class="form-actions"><button class="btn primary" onclick="pgSaveJson(${js(method)},${js(path)})">保存</button></div>`);
   };
   window.pgSaveJson = (method, path) => run(async () => {
-    let v; try { v = JSON.parse($('#pg-json').value || '{}'); } catch (_) { throw new Error('必须是合法 JSON'); }
-    await api(path, { method, body: v }); closeModal(); toast('已保存', 'ok'); pgReload();
+    let v; try { v = JSON.parse($('#pg-json').value || '{}'); } catch (_) { throw new Error('请检查填写内容是否为合法 JSON'); }
+    const headers = {};
+    if (method !== 'POST') {
+      try { const cur = await api(path); const version = (cur && (cur.version ?? cur.policy?.version)); if (version !== undefined && version !== null) headers['If-Match'] = `"${version}"`; } catch (_) {}
+    }
+    await api(path, { method, headers, body: v }); closeModal(); toast('已保存', 'ok'); pgReload();
   });
   window.pgBind = async () => {
     const list = (await api('/network/interfaces')).items || [];
@@ -169,7 +174,7 @@
   define('users', '用户与群组', '用户、群组、成员与角色分别管理；创建用户和群组不会混在同一张表单里。', [
     { label:'用户', render: async el => {
       const [u, g] = await Promise.all([S('/users?page_size=200',{items:[]}), S('/groups',{items:[]})]);
-      const rows = R(u).map(x=>[E(x.username),E(x.display_name||'-'),tag(x.role||'user',x.role==='owner'?'warn':'info'),x.enabled===false?tag('停用','warn'):tag('启用','ok'),x.quota_bytes?fmtBytes(x.quota_bytes):'不限',fmtDate(x.created_at),`<div class="row-actions">${B(x.enabled===false?'启用':'停用','pgAct(\'POST\',\'/users/'+encodeURIComponent(x.id)+(x.enabled===false?'/enable':'/disable')+'\',{},\'确认切换该用户状态？\',\'状态已更新\')')}${B('重置密码','pgResetUser('+js(String(x.id))+')')}${B('强制下线','pgAct(\'POST\',\'/users/'+encodeURIComponent(x.id)+'/revoke-sessions\',{},\'强制该用户全部会话下线？\',\'已下线\')')}${B('删除','pgAct(\'DELETE\',\'/users/'+encodeURIComponent(x.id)+'\',null,\'删除该用户？\',\'已删除\')','sm danger')}</div>`]);
+      const rows = R(u).map(x=>{ const disabled = x.status ? x.status !== 'active' : x.enabled === false; return [E(x.username),E(x.display_name||'-'),tag(enumCn(x.role||'user'),x.role==='owner'?'warn':'info'),disabled?tag('已停用','warn'):tag('已启用','ok'),x.quota_bytes?fmtBytes(x.quota_bytes):'不限',fmtDate(x.created_at),`<div class="row-actions">${B(disabled?'启用':'停用','pgAct(\'POST\',\'/users/'+encodeURIComponent(x.id)+(disabled?'/enable':'/disable')+'\',{},\'确认切换该用户状态？\',\'状态已更新\')')}${B('重置密码','pgResetUser('+js(String(x.id))+')')}${B('强制下线','pgAct(\'POST\',\'/users/'+encodeURIComponent(x.id)+'/revoke-sessions\',{},\'强制该用户全部会话下线？\',\'已下线\')')}${B('删除','pgAct(\'DELETE\',\'/users/'+encodeURIComponent(x.id)+'\',null,\'删除该用户？\',\'已删除\')','sm danger')}</div>`]; });
       el.innerHTML = `<div class="card"><div class="toolbar"><h3>创建用户</h3><button class="btn sm primary" onclick="pgCreateUser()">新建用户</button></div>${table(['用户名','显示名','角色','状态','配额','创建时间','操作'],rows,'暂无用户')}</div>${PRE('群组概览',g)}`;
     }},
     { label:'群组与成员', render: async el => {
@@ -204,7 +209,7 @@
   define('security', '安全中心', '入侵事件、病毒扫描、隔离区、令牌、Webhook 与系统日志逐页管理。', [
     { label:'安全总览', render: async el => { const o = await S('/security/overview'); el.innerHTML = `<div class="card"><h3>安全总览</h3>${KV(o)}${PRE('完整概览',o)}</div>`; }},
     { label:'入侵与封禁', render: async el => {
-      const r = await S('/security/incidents',{items:[]}); const rows = R(r).map(x=>[fmtDate(x.created_at),E(x.kind||x.type||'-'),E(x.severity||'-'),E(x.source_ip||x.ip||'-'),E(x.summary||x.message||'-'),tag(x.state||x.status||'open',(x.state||x.status)==='resolved'?'ok':'warn'),`<div class="row-actions">${B('确认','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/ack\',{},\'确认该事件？\',\'已确认\')')}${B('解决','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/resolve\',{},\'标记为已解决？\',\'已解决\')')}${B('封禁 IP','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/ban\',{},\'封禁关联来源 IP？\',\'已封禁\')','sm danger')}${B('注销用户会话','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/revoke-user\',{},\'注销关联用户的全部会话？\',\'已注销\')','sm danger')}</div>`]);
+      const r = await S('/security/incidents',{items:[]}); const rows = R(r).map(x=>[fmtDate(x.created_at),E(enumCn(x.kind||x.type||'unknown')),tag(enumCn(x.severity||'unknown'),['critical','fatal','high'].includes(x.severity)?'err':'warn'),E(x.source_ip||x.ip||'-'),E(x.summary||x.message||'-'),stateTag(x.state||x.status||'open'),`<div class="row-actions">${B('确认','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/ack\',{},\'确认该事件？\',\'已确认\')')}${B('解决','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/resolve\',{},\'标记为已解决？\',\'已解决\')')}${B('封禁 IP','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/ban\',{},\'封禁关联来源 IP？\',\'已封禁\')','sm danger')}${B('注销用户会话','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/revoke-user\',{},\'注销关联用户的全部会话？\',\'已注销\')','sm danger')}</div>`]);
       el.innerHTML = `<div class="card"><h3>安全事件</h3>${table(['时间','类型','级别','来源','摘要','状态','操作'],rows,'暂无安全事件')}</div>`;
     }},
     { label:'病毒扫描', render: async el => {
@@ -235,7 +240,7 @@
   // ================= 审计 =================
   define('audit', '审计中心', '审计事件检索、链式校验与导出；保留期限与基线检查在“能力与治理 → 审计导出与保留”。', [
     { label:'审计事件', render: async el => {
-      const r = await S('/audit/events?limit=200',{items:[]}); const rows = R(r).map(e=>[fmtDate(e.created_at||e.at),E(e.actor_name||e.username||e.user_id||'-'),E(e.action),E(e.resource_type||e.resource||'-'),E(e.resource_id||e.target||'-'),e.outcome==='success'?tag('成功','ok'):(e.outcome?tag(e.outcome,'warn'):'-')]);
+      const r = await S('/audit/events?limit=200',{items:[]}); const rows = R(r).map(e=>[fmtDate(e.created_at||e.at),E(e.actor_name||e.username||e.user_id||'-'),E(enumCn(e.action)),E(enumCn(e.resource_type||e.resource||'-')),E(e.resource_id||e.target||'-'),e.outcome==='success'?tag('成功','ok'):(e.outcome?tag(e.outcome,'warn'):'-')]);
       el.innerHTML = `<div class="card"><div class="toolbar"><h3>审计事件</h3><a class="btn sm" href="/api/v1/audit/export?format=csv&limit=100000" target="_blank">导出 CSV</a><a class="btn sm" href="/api/v1/audit/export?format=json&limit=100000" target="_blank">导出 JSON</a></div>${table(['时间','操作者','动作','资源类型','资源 ID','结果'],rows,'暂无审计事件')}</div>`;
     }},
     { label:'完整性校验', render: async el => {
@@ -365,7 +370,7 @@
       el.innerHTML = `<div class="card"><div class="toolbar"><h3>诊断包</h3><button class="btn sm primary" onclick="pgMakeDiag()">生成诊断包</button></div>${table(['ID','类型','大小','创建时间','操作'],rows,'暂无诊断包')}</div>`;
     }}
   ]);
-  window.pgMakeDiag = () => run(async()=>{ const res = await fetch('/api/v1/system/diagnostics',{method:'POST',credentials:'same-origin'}); if(!res.ok){ const d=await res.json().catch(()=>({})); throw new Error(errText(d)); } const blob=await res.blob(); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='linas-diagnostics.tar.gz'; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),4000); toast('诊断包已生成并开始下载','ok'); pgReload(); });
+  window.pgMakeDiag = () => run(async()=>{ const res = await fetch('/api/v1/system/diagnostics',{method:'GET',credentials:'same-origin'}); if(!res.ok){ const d=await res.json().catch(()=>({})); throw new Error(errText(d)); } const blob=await res.blob(); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='linas-diagnostics.zip'; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),4000); toast('诊断包已生成并开始下载','ok'); pgReload(); });
 
   // ================= 系统更新与生命周期 =================
   define('ops', '系统更新与运行模式', '更新检查、前置检查/应用/确认/回滚、自动更新与系统模式按单功能分页。', [

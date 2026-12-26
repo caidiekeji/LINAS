@@ -80,13 +80,13 @@ fn default_true() -> bool { true }
 fn valid_share_name(name: &str) -> bool {
     valid_name(name, 64) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
-fn valid_protocol(p: &str) -> bool { matches!(p, "smb" | "nfs" | "webdav" | "afp" | "ftp" | "rsync") }
+fn valid_protocol(p: &str) -> bool { matches!(p, "smb" | "nfs" | "webdav") }
 
 pub async fn create_share(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<ShareReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0;
     require_cap(&ctx, trace, "shares.manage")?;
     if !valid_share_name(&body.name) { return Err(ApiError::field(trace, "name", "共享名仅允许字母、数字、_、-、.，最长 64 字符")); }
-    if !valid_protocol(&body.protocol) { return Err(ApiError::field(trace, "protocol", "protocol 允许 smb、nfs、webdav、afp、ftp、rsync")); }
+    if !valid_protocol(&body.protocol) { return Err(ApiError::field(trace, "protocol", "protocol 仅支持 smb、nfs、webdav（不提供 FTP）")); }
     if body.protocol != "smb" && body.guest_ok { return Err(ApiError::field(trace, "guest_ok", "仅 SMB 协议支持来宾访问")); }
     if body.guest_ok && !body.read_only { return Err(ApiError::field(trace, "guest_ok", "来宾共享必须为只读")); }
     if body.worm && !matches!(body.protocol.as_str(), "smb" | "nfs") { return Err(ApiError::field(trace, "worm", "WORM 共享目前仅支持 SMB/NFS 只读协议；写入需通过 LINAS 文件 API 一次性上传，避免协议层绕过不可变保护")); }
@@ -263,7 +263,7 @@ async fn protocol_cfg(state: &AppState, key: &str) -> Value {
     let raw: Option<String> = sqlx::query_scalar("SELECT value_json FROM protocol_settings WHERE key = ?").bind(key).fetch_optional(&state.pool).await.unwrap_or(None);
     raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| match key {
         "smb" => json!({"enabled": true, "signing": "mandatory", "encryption": false, "multichannel": true, "time_machine": false, "network_discovery": true}),
-        "nfs" => json!({"enabled": true, "nfsv4_1": true, "nfsv3": false, "allowed_cidrs": []}),
+        "nfs" => json!({"enabled": false, "nfsv4_1": true, "nfsv3": false, "allowed_cidrs": []}),
         "webdav" => json!({"enabled": true, "request_body_limit_bytes": 21474836480i64, "read_only": false, "idle_timeout_seconds": 3600}),
         _ => json!({}),
     })

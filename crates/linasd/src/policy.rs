@@ -31,7 +31,7 @@ impl AuthPolicy {
     pub fn default_policy() -> Self {
         Self {
             login_failure_threshold: 5,
-            lock_minutes: 30,
+            lock_minutes: 15,
             owner_local_unlock: true,
             admin_mfa_required: false,
             operator_mfa_required: false,

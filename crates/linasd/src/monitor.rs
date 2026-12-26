@@ -228,6 +228,8 @@ pub const RULE_MEM_HIGH: &str = "019a0000-0000-7000-8000-000000000101";
 pub const RULE_ROOTFS_HIGH: &str = "019a0000-0000-7000-8000-000000000102";
 pub const RULE_TEMPERATURE_CRIT: &str = "019a0000-0000-7000-8000-000000000103";
 pub const RULE_DISK_SMART_FAIL: &str = "019a0000-0000-7000-8000-000000000104";
+pub const RULE_DISK_TEMP_WARN: &str = "019a0000-0000-7000-8000-000000000105";
+pub const RULE_DISK_TEMP_CRIT: &str = "019a0000-0000-7000-8000-000000000106";
 pub const RULE_SERVICE_DOWN: &str = "019a0000-0000-7000-8000-000000000201";
 pub const RULE_POOL_FAULTED: &str = "019a0000-0000-7000-8000-000000000301";
 pub const RULE_POOL_USAGE_WARN: &str = "019a0000-0000-7000-8000-000000000302";
@@ -330,6 +332,13 @@ pub async fn collect_and_store(state: &AppState) {
     evaluate_threshold(state, RULE_MEM_HIGH, "system", "memory", &format!("内存使用率过高（当前 {mem_pct:.1}%）"), mem_pct >= mem_limit, json!({"percent": mem_pct, "threshold": mem_limit}), "warning").await;
     evaluate_threshold(state, RULE_ROOTFS_HIGH, "system", "rootfs", &format!("系统盘使用率过高（当前 {disk_pct:.1}%）"), disk_pct >= rootfs_limit, json!({"percent": disk_pct, "threshold": rootfs_limit}), "warning").await;
     if let Some(temp) = m.temperature_c { evaluate_threshold(state, RULE_TEMPERATURE_CRIT, "system", "temperature", &format!("主板/CPU 温度过高（当前 {temp:.1}°C）"), temp >= temp_limit, json!({"celsius": temp, "threshold": temp_limit}), "critical").await; }
+    // 磁盘 SMART 温度告警：默认 55°C 提醒、65°C 严重，阈值可在告警规则中调整。
+    if let Ok(Some((dev, temp))) = sqlx::query_as::<_, (String, f64)>("SELECT device, temperature_c * 1.0 AS temperature_c FROM disk_health WHERE temperature_c IS NOT NULL AND temperature_c > 0 ORDER BY temperature_c DESC LIMIT 1").fetch_optional(&state.pool).await {
+        let warn_limit = rule_threshold(state, RULE_DISK_TEMP_WARN, 55.0).await;
+        let crit_limit = rule_threshold(state, RULE_DISK_TEMP_CRIT, 65.0).await;
+        evaluate_threshold(state, RULE_DISK_TEMP_WARN, "disk", &dev, &format!("磁盘 {dev} 温度偏高（当前 {temp:.0}°C）"), temp >= warn_limit && temp < crit_limit, json!({"device": dev, "celsius": temp, "threshold": warn_limit}), "warning").await;
+        evaluate_threshold(state, RULE_DISK_TEMP_CRIT, "disk", &dev, &format!("磁盘 {dev} 温度严重过高（当前 {temp:.0}°C）"), temp >= crit_limit, json!({"device": dev, "celsius": temp, "threshold": crit_limit}), "critical").await;
+    }
     let services = service_states().await;
     let core = ["linasd", "linasd-priv", "nginx", "smbd", "nfs-server", "docker", "libvirtd"];
     for svc in &services {
