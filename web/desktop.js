@@ -54,7 +54,7 @@ const OS_WALLPAPERS = [
 ];
 // 颜色值与深浅变体统一由 web/tokens.css 的 data-accent 令牌管理。
 const OS_ACCENTS = {
-  teal:{ name:'青瓷' }, ocean:{ name:'海蓝' }, indigo:{ name:'暮紫' }, graphite:{ name:'石墨' }, amber:{ name:'琥珀' }
+  azure:{ name:'晴空蓝' }, ocean:{ name:'海蓝' }, indigo:{ name:'暮紫' }, graphite:{ name:'石墨' }, amber:{ name:'琥珀' }
 };
 const OS_TILE_KINDS = {
   settings:'settings', files:'files', compose:'appcenter', dashboard:'monitor', backup:'backup', videos:'media',
@@ -124,7 +124,7 @@ const OS_SHORTCUTS = [
 
 const OSK = {
   root:null, windows:[], active:null, z:30, mobile:false,
-  pinned:[], layout:{}, settings:{theme:'light',dnd:false,wallpaper:'linas-celadon',widgets:true,recent:[],accent:'teal',glass:'liquid',iconSize:'md',dockSize:'md',dockMagnify:true,dockAutoHide:false,shortcuts:null}, settingsPane:'appearance', settingsQuery:'', settingsAux:{}, netHistory:[],
+  pinned:[], layout:{}, settings:{theme:'light',dnd:false,wallpaper:'linas-silk',widgets:true,recent:[],accent:'azure',glass:'liquid',iconSize:'md',dockSize:'md',dockMagnify:true,dockAutoHide:false,shortcuts:null}, settingsPane:'appearance', settingsQuery:'', settingsAux:{}, netHistory:[],
   timers:[], alerts:[], tasks:null, taskTab:'running', helpTab:'docs', helpQuery:'', expandedTasks:new Set(),
   panel:null, menu:null, switcher:null, offline:false, locked:false, lastNet:null, lastInput:Date.now(), dragging:false
 };
@@ -184,9 +184,15 @@ function osActiveShortcuts() {
 function osLoadSettings() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(osStorageKey()) || '{}') || {}; } catch (_) { saved = {}; }
-  const defaults = {theme:'light',dnd:false,wallpaper:'linas-celadon',widgets:true,recent:[],accent:'teal',glass:'liquid',iconSize:'md',dockSize:'md',dockMagnify:true,dockAutoHide:false,shortcuts:null};
+  const defaults = {theme:'light',dnd:false,wallpaper:'linas-silk',widgets:true,recent:[],accent:'azure',glass:'liquid',iconSize:'md',dockSize:'md',dockMagnify:true,dockAutoHide:false,shortcuts:null};
   OSK.settings = Object.assign(defaults, saved.settings || {});
-  if (!OS_ACCENTS[OSK.settings.accent]) OSK.settings.accent = 'teal';
+  if (!OS_ACCENTS[OSK.settings.accent]) OSK.settings.accent = 'azure';
+  // 旧默认配色迁移：青瓷强调色 → 晴空蓝；默认青瓷晨雾壁纸 → 丝绸曲面（仅迁移一次）
+  const legacy = saved.settings || {};
+  if (!legacy.paletteV2) {
+    if (OSK.settings.wallpaper === 'linas-celadon') OSK.settings.wallpaper = 'linas-silk';
+    OSK.settings.paletteV2 = true;
+  }
   if (OSK.settings.glass === 'frosted') OSK.settings.glass = 'liquid';
   if (!['liquid','clear','dense'].includes(OSK.settings.glass)) OSK.settings.glass = 'liquid';
   if (!['sm','md','lg'].includes(OSK.settings.iconSize)) OSK.settings.iconSize = 'md';
@@ -216,7 +222,7 @@ function osApplyAccent() {
   const d = document.documentElement;
   // 清理旧版内联强调色，切回 tokens.css 的 data-accent 单一来源。
   ['--os-accent','--os-accent-solid','--os-accent-hover','--os-accent-soft','--os-accent-bright'].forEach(k => d.style.removeProperty(k));
-  d.dataset.accent = OSK.settings.accent || 'teal';
+  d.dataset.accent = OSK.settings.accent || 'azure';
 }
 function osApplyTheme() {
   const t = osResolvedTheme();

@@ -64,7 +64,7 @@ a:hover{text-decoration:underline}
 .btn:disabled{opacity:.45;cursor:not-allowed}
 input,select,textarea{background:var(--surface-solid);border:1px solid var(--field-border);border-radius:8px;padding:var(--space-2) 10px;width:100%;outline:none;color:var(--text-body);transition:border-color .15s,box-shadow .15s}
 input::placeholder,textarea::placeholder{color:var(--muted)}
-input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--c-rgb-15-99-196-a12)}
+input:focus,select:focus,textarea:focus{outline:none;box-shadow:none}
 input[type=checkbox]{width:auto;accent-color:var(--accent)}
 input[type=file]{padding:6px}
 label{display:block;font-size:12px;color:var(--muted);margin:9px 0 var(--space-1);font-weight:500}

@@ -27,6 +27,17 @@
   --fn-info-soft: var(--info-soft);
 }
 
+/* 深色主题：设置中心卡片与分隔线改为冷色玻璃表面（原实现仅浅色一套，深色下会出现白字浅底） */
+:root[data-theme="dark"]{
+  --fn-card-bg: rgba(28,38,54,.72);
+  --fn-card-line: rgba(235,241,250,.12);
+  --fn-card-hover: rgba(40,54,74,.82);
+  --fn-track: rgba(235,241,250,.16);
+  --fn-soft: rgba(255,255,255,.08);
+  --fn-shadow: 0 1px 2px rgba(0,0,0,.26);
+  --fn-shadow-hover: 0 10px 24px rgba(0,0,0,.38);
+}
+
 /* ---------- 侧栏：fnOS 式单列清单 ---------- */
 .os-settings.fn-settings{grid-template-columns:226px minmax(0,1fr)}
 .fn-settings .os-settings-side{padding:var(--space-3) var(--space-2) var(--space-2);gap:var(--space-2)}
@@ -206,3 +217,18 @@ html[data-theme="dark"] .fn-link{color:color-mix(in srgb,var(--fn-info) 82%,var(
 /* 数值输入（设置表单变体） */
 .fn-num{width:88px;height:var(--control-sm);padding:0 var(--space-2);border-radius:8px;border:1px solid var(--field-border);background:var(--surface-solid);color:var(--fn-ink);font:600 12px/1 inherit;text-align:right}
 .fn-num.lg{width:96px;height:var(--control-md);padding:0 var(--space-3);border-radius:10px;font-size:12.5px}
+
+/* ========== 铁律：文本框/选择框被选中（聚焦）时不显示任何高亮边框、外框或光圈 ==========
+   无论是鼠标点击、键盘 Tab 自动聚焦，还是打开页面默认聚焦（autofocus），
+   输入框、文本域、下拉选择都只保留自身的常规中性边框，不再叠加主题色描边、outline 或 focus ring。 */
+input:focus,input:focus-visible,input:active,
+textarea:focus,textarea:focus-visible,textarea:active,
+select:focus,select:focus-visible,select:active,
+input[type="text"]:focus,input[type="search"]:focus,input[type="password"]:focus,input[type="number"]:focus,
+.os-launcher-search input:focus,.os-settings-search input:focus,.phx-search input:focus{
+  outline:none!important;
+  box-shadow:none!important;
+}
+.os-launcher-search:focus-within,.os-settings-search:focus-within,.phx-search:focus-within{
+  outline:none!important;
+}
