@@ -20,7 +20,7 @@ const tag = (text, cls='') => `<span class="tag ${esc(cls)}">${esc(text)}</span>
 const stateTag = s => { const m={active:'ok',success:'ok',ok:'ok',pass:'ok',running:'warn',degraded:'warn',warn:'warn',failed:'err',fail:'err',critical:'err',fatal:'err'}; return tag(s, m[s]||'info'); };
 let ME = null, CURRENT = 'dashboard', REFRESH = null;
 const NAV_ICONS = {
-  dashboard:'i-home', alerts:'i-bell', files:'i-folder', shares:'i-share', storage:'i-hard-drive',
+  dashboard:'i-home', alerts:'i-bell', files:'i-folder', shares:'i-share', storage:'i-database', datasets:'i-layers', disks:'i-hard-drive',
   mounts:'i-server', iscsi:'i-database', versions:'i-history', seek:'i-image', backup:'i-archive',
   videos:'i-film', photos:'i-image', music:'i-music', apps:'i-container', compose:'i-layers', vms:'i-monitor', downloads:'i-download',
   network:'i-globe', ddns:'i-key', users:'i-users', directory:'i-server', security:'i-shield', hardware:'i-cpu',
@@ -29,7 +29,7 @@ const NAV_ICONS = {
 };
 const NAV = [
   ['section','设备与监控'],['dashboard','资源监控'],['alerts','告警中心'],
-  ['section','文件与存储'],['files','文件管理'],['storage','存储空间管理'],['shares','文件共享协议'],['mounts','外接与远程挂载'],['iscsi','iSCSI 存储'],['versions','同步与版本'],
+  ['section','文件与存储'],['files','文件管理'],['storage','存储池'],['datasets','数据集'],['disks','物理磁盘'],['shares','文件共享协议'],['mounts','外接与远程挂载'],['iscsi','iSCSI 存储'],['versions','同步与版本'],
   ['section','备份与还原'],['backup','备份和还原'],['replication','存储复制'],['sync','同步与远程'],
   ['section','影音娱乐'],['videos','影视'],['photos','相册'],['music','音乐'],['seek','素材库 Seek'],
   ['section','应用与虚拟机'],['compose','应用中心'],['apps','Docker 应用'],['vms','虚拟机'],['downloads','下载器'],['k8s','Kubernetes'],['ai','AI 与 OCR'],
@@ -37,6 +37,63 @@ const NAV = [
   ['section','安全与硬件'],['security','安全中心'],['hardware','UPS 与硬件'],['audit','审计日志'],
   ['section','系统管理'],['users','用户管理'],['directory','目录服务'],['tasks','定时任务'],['logs','日志与运维'],['ops','更新与电源'],['account','个人账户']
 ];
+// 导航条目：[key,label] 单页；['group',title] 可折叠分组标题（后跟若干 ['sub',key,label]）；['section',title] 一级分组
+const navKey = x => x[0] === 'sub' ? x[1] : x[0];
+function isNavRoute(k){ return !!k && NAV.some(x => (x[0] !== 'section' && x[0] !== 'group') && navKey(x) === k); }
+function navLabel(k){ const x = NAV.find(x => (x[0] !== 'section' && x[0] !== 'group') && navKey(x) === k); return x ? (x[0] === 'sub' ? x[2] : x[1]) : k; }
+function navStore(){ try{ return JSON.parse(localStorage.getItem('linas.nav.groups') || '{}') || {}; }catch(_){ return {}; } }
+function navGroupOpen(id, isSection){ const st = navStore(); if(Object.prototype.hasOwnProperty.call(st, id)) return !!st[id]; return !!isSection; }
+function navSetGroup(id, open){ const st = navStore(); st[id] = !!open; try{ localStorage.setItem('linas.nav.groups', JSON.stringify(st)); }catch(_){} }
+window.navReplaceWithGroup = (id, title, subs) => {
+  const idx = NAV.findIndex(x => x[0] === id); if(idx < 0) return;
+  const ico = NAV_ICONS[id] || 'i-grid';
+  subs.forEach(([key]) => { NAV_ICONS[key] = NAV_ICONS[key] || ico; });
+  NAV.splice(idx, 1, ['group', title], ...subs.map(([key, label]) => ['sub', key, label]));
+};
+function renderConsoleNav(){
+  const btn = (key, label, sub) => `<button class="nav-item${sub ? ' nav-sub' : ''}" data-k="${esc(key)}" onclick="go(${js(key)})"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#${NAV_ICONS[key] || 'i-grid'}"></use></svg><span>${esc(label)}</span></button>`;
+  let html = '', i = 0;
+  while(i < NAV.length){
+    const e = NAV[i];
+    if(e[0] !== 'section'){ if(e[0] === 'group'){ i++; continue; } html += btn(e[0], e[1], false); i++; continue; }
+    const title = e[1], sid = 'sec:' + title, sOpen = navGroupOpen(sid, true);
+    let j = i + 1, inner = '';
+    while(j < NAV.length && NAV[j][0] !== 'section'){
+      if(NAV[j][0] === 'group'){
+        const gt = NAV[j][1], gid = 'grp:' + gt, gOpen = navGroupOpen(gid, false);
+        let k = j + 1, subs = '';
+        while(k < NAV.length && NAV[k][0] === 'sub'){ subs += btn(NAV[k][1], NAV[k][2], true); k++; }
+        inner += `<div class="nav-group nav-subgroup${gOpen ? '' : ' collapsed'}" data-group="${esc(gid)}"><button type="button" class="nav-group-head" aria-expanded="${gOpen}" onclick="toggleNavGroup(this)"><span>${esc(gt)}</span><svg class="nav-ico nav-group-chev" aria-hidden="true"><use href="/icons.svg#i-chevron-down"></use></svg></button><div class="nav-group-items">${subs}</div></div>`;
+        j = k; continue;
+      }
+      inner += btn(NAV[j][0], NAV[j][1], false); j++;
+    }
+    html += `<div class="nav-group nav-section${sOpen ? '' : ' collapsed'}" data-group="${esc(sid)}"><button type="button" class="nav-sep nav-group-head" aria-expanded="${sOpen}" onclick="toggleNavGroup(this)"><span>${esc(title)}</span><svg class="nav-ico nav-group-chev" aria-hidden="true"><use href="/icons.svg#i-chevron-down"></use></svg></button><div class="nav-group-items">${inner}</div></div>`;
+    i = j;
+  }
+  return html;
+}
+window.toggleNavGroup = btn => {
+  const g = btn.closest('.nav-group'); if(!g) return; const open = !g.classList.contains('collapsed');
+  g.classList.toggle('collapsed', open); btn.setAttribute('aria-expanded', String(!open)); navSetGroup(g.dataset.group, !open);
+};
+function ensureNavVisible(k){
+  const item = document.querySelector('.nav-item[data-k="' + CSS.escape(k) + '"]'); if(!item) return;
+  let g = item.closest('.nav-group');
+  while(g){
+    if(g.classList.contains('collapsed')){
+      g.classList.remove('collapsed'); const h = g.querySelector(':scope > .nav-group-head'); if(h) h.setAttribute('aria-expanded','true'); navSetGroup(g.dataset.group, true);
+    }
+    g = g.parentElement ? g.parentElement.closest('.nav-group') : null;
+  }
+  // 深链/刷新进入时把当前项滚入侧栏可视区；若已可见则不改变滚动位置（点击底部菜单不会跳回顶部）
+  const side = document.querySelector('.side');
+  if(side && side.offsetParent !== null){
+    const r = item.getBoundingClientRect(), sr = side.getBoundingClientRect();
+    if(r.top < sr.top + 8) side.scrollTop += r.top - sr.top - 8;
+    else if(r.bottom > sr.bottom - 8) side.scrollTop += r.bottom - sr.bottom + 8;
+  }
+}
 // 图标统一从 /icons.svg（由 svg.md 原样构建）读取；仅为缺少图标的按钮、标签页和菜单项补齐，不覆盖已经手写的 SVG。
 const UI_ICON_RULES = [
   [/上一页|上一步|返回|后退/, 'i-arrow-left'], [/下一页|下一步|前进|前往/, 'i-arrow-right'],
@@ -544,12 +601,12 @@ function renderShell() {
   const role = ME.effective_role?.label || ME.effective_role || '';
   $('#app').innerHTML = `<div class="shell"><aside class="side">
     <div class="brand"><div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M6 8.5 16 3l10 5.5v15L16 29 6 23.5z" stroke="currentColor" stroke-width="1.8"/><path d="M11 12.5h10M11 17h10M11 21.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="23" cy="21.5" r="1.5" fill="currentColor"/></svg></div><div><b>LINAS</b><div class="sub">NAS 管理台</div></div><button class="btn sm mobile-close" style="margin-left:auto" onclick="toggleMobileNav(false)">完成</button></div>
-    <nav id="nav">${NAV.map(([k,l]) => k==='section' ? `<div class="nav-sep">${l}</div>` : `<button class="nav-item" data-k="${k}" onclick="go('${k}')"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#${NAV_ICONS[k]||'i-grid'}"></use></svg><span>${l}</span></button>`).join('')}</nav>
+    <nav id="nav" aria-label="管理台导航">${renderConsoleNav()}</nav>
     <div class="side-foot"><button class="account-link" onclick="go('account')"><span class="account-dot">${esc((ME.user?.display_name||ME.user?.username||'?').slice(0,1).toUpperCase())}</span><span>${esc(ME.user?.display_name||ME.user?.username||'')}<small>${esc(role)} · 个人账户</small></span></button><div style="margin-top:8px"><button class="btn sm" onclick="logout()">退出登录</button></div></div>
   </aside><div class="nav-backdrop" id="nav-backdrop" onclick="toggleMobileNav(false)"></div><nav class="mobile-tabs" aria-label="移动端导航">${[['dashboard','i-home','概览'],['files','i-folder','文件'],['storage','i-hard-drive','存储'],['apps','i-container','应用'],['__more','i-menu','更多']].map(([k,ico,l])=>`<button class="mobile-tab${k==='__more'?'':''}" data-k="${k}" ${k==='__more'?'aria-expanded="false" aria-controls="nav"':''} onclick="${k==='__more'?'toggleMobileNav(true)':`go('${k}')`}"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#${ico}"></use></svg><span>${l}</span></button>`).join('')}</nav><main class="main"><div class="maint-banner hidden" id="maint-banner" role="status" aria-live="polite"></div><div class="topbar"><h2 id="page-title">仪表盘</h2><div class="actions"><button class="user-chip" onclick="go('account')" title="打开个人账户">${esc(ME.user?.display_name||ME.user?.username||'')}</button><button class="btn sm" data-global-refresh onclick="reload()">刷新</button><button class="btn sm" onclick="renderChangePassword(false)">修改密码</button></div></div><div id="page"></div></main></div>`;
   if(matchMedia('(max-width:860px)').matches) $('.side')?.setAttribute('aria-hidden','true');
   const k = ((location.hash||'').replace(/^#\/?/,'').split('/')[0]) || 'dashboard';
-  go(k==='media' ? 'videos' : (NAV.some(x=>x[0]===k) ? k : 'dashboard'));
+  go(k==='media' ? 'videos' : (isNavRoute(k) ? k : 'dashboard'));
 }
 let _linasNavPrev = null;
 window.toggleMobileNav = (open=false) => {
@@ -583,10 +640,12 @@ window.go = (k) => {
   toggleMobileNav(false);
   CURRENT = k; REFRESH = null; location.hash = '#/'+k;
   $$('.nav-item').forEach(b=>b.classList.toggle('active', b.dataset.k===k));
+  ensureNavVisible(k);
   const mTabs = $$('.mobile-tab').filter(b=>b.dataset.k!=='__more');
-  mTabs.forEach(b=>b.classList.toggle('active', b.dataset.k===k));
-  $('.mobile-tab[data-k="__more"]')?.classList.toggle('active', !mTabs.some(b=>b.dataset.k===k));
-  const label = NAV.find(x=>x[0]===k)?.[1] || k; const titleEl=$('#page-title'); if(titleEl) titleEl.textContent = label; const dTitle=$('#desktop-win-title'); if(dTitle) dTitle.textContent=label; const dw=$('#desktop-window'); if(dw && k!=='__launcher'){ dw.classList.remove('hidden'); }
+  const navMatch = b => b.dataset.k===k || (b.dataset.k==='storage' && ['storage','datasets','disks'].includes(k));
+  mTabs.forEach(b=>b.classList.toggle('active', navMatch(b)));
+  $('.mobile-tab[data-k="__more"]')?.classList.toggle('active', !mTabs.some(navMatch));
+  const label = navLabel(k) || k; const titleEl=$('#page-title'); if(titleEl) titleEl.textContent = label; const dTitle=$('#desktop-win-title'); if(dTitle) dTitle.textContent=label; const dw=$('#desktop-window'); if(dw && k!=='__launcher'){ dw.classList.remove('hidden'); }
   if(APP_MODE && window.parent!==window) window.parent.postMessage({type:'linas-app-route', app:APP_MODE, view:k}, location.origin);
   $('#page').innerHTML = '<div class="empty">加载中…</div>';
   const fn = VIEWS[k]; if(fn) fn().catch(e=>{ $('#page').innerHTML=`<div class="card"><div class="empty">加载失败：${esc(e.message)}</div></div>`; if(e.status===401) showLogin(); });
@@ -595,7 +654,7 @@ window.go = (k) => {
 window.addEventListener('hashchange', () => {
   if (DESKTOP || !ME || typeof CURRENT === 'undefined' || !CURRENT) return;
   const k = ((location.hash||'').replace(/^#\/?/,'').split('/')[0]) || 'dashboard';
-  if (k === CURRENT || !NAV.some(x=>x[0]===k) || !VIEWS[k]) return;
+  if (k === CURRENT || !isNavRoute(k) || !VIEWS[k]) return;
   window.go(k);
 });
 function header(title, actions='') { const acct = APP_MODE && APP_LABEL ? `${['photos','music'].includes(APP_MODE)?`<button class="btn sm" onclick="showAppLibraries()">媒体库</button>`:''}<span class="app-account-name" title="应用独立账户">${esc(ME?.user?.display_name||ME?.user?.username||'')}</span>${(ME?.capabilities||[]).includes('app.users.manage')?`<button class="btn sm" onclick="showAppAccounts()">应用账户</button>`:''}<button class="btn sm" onclick="logout()">退出</button>` : ''; return `<div class="topbar"><h2>${esc(title)}</h2><div class="actions">${acct}${actions}</div></div>`; }
@@ -805,10 +864,8 @@ window.doAddAcl=async(id,name='')=>{ try{ const type=field('acl-type'); const su
 window.doDeleteAcl=async(id,acl,name='')=>{ try{await api(`/shares/${id}/acls/${acl}`,{method:'DELETE'});toast('已移除','ok');showShareAcls(id,name);loadShares();}catch(e){showErr(e)} };
 
 // ---------- Network ----------
-VIEWS.network = async () => {
-  setView(header('网络与防火墙','<button class="btn sm" onclick="showUpnp()">UPnP 映射</button><button class="btn sm" onclick="showDiagnostics()">网络诊断</button>')+`<div class="tabs" id="net-tabs">${['概览与接口','防火墙','端口转发','反向代理','WireGuard','TLS 证书'].map((l,i)=>`<button class="tab ${i===0?'active':''}" onclick="netTab(${i})">${l}</button>`).join('')}</div><div id="net-page"></div>`, ()=>netTab(0));
-};
-window.netTab = async (i) => { $$('#net-tabs .tab').forEach((t,j)=>t.classList.toggle('active', i===j)); const el=$('#net-page'); el.innerHTML='<div class="empty">加载中…</div>';
+window.netTab = async (i) => {
+  const el=$('#net-page'); if(!el) return; el.innerHTML='<div class="empty">加载中…</div>';
   try {
     if(i===0) { const r=await api('/network/overview'); el.innerHTML=`<div class="grid g2">${(r.interfaces||[]).map(iface=>`<div class="card"><h3>${esc(iface.name)} ${iface.carrier?tag('已连接','ok'):tag('未连接','warn')} ${iface.wireless?tag('无线','info'):''}</h3><div class="kv"><div class="k">MAC</div><div>${esc(iface.mac||'-')}</div><div class="k">MTU</div><div>${esc(iface.mtu)}</div><div class="k">速率</div><div>${iface.speed_mbps?esc(iface.speed_mbps)+' Mbps':'-'}</div><div class="k">地址</div><div>${(iface.addresses||[]).map(a=>`${esc(a.family)} ${esc(a.address)}/${esc(a.prefixlen)}`).join('<br>')||'-'}</div><div class="k">流量</div><div>RX ${fmtBytes(iface.rx_bytes)} / TX ${fmtBytes(iface.tx_bytes)}</div><div class="k">模式</div><div>${esc(iface.config?.mode||'dhcp')}</div></div><div class="form-actions"><button class="btn sm" onclick="showEditIface(${js(iface)})">编辑配置</button></div></div>`).join('')}</div><div class="card" style="margin-top:14px"><h3>管理端口</h3><p class="sub">默认 HTTP 7666 · HTTPS 8666</p><div class="toolbar"><input id="mp-http" type="number" min="1024" max="65535" placeholder="HTTP 端口" style="max-width:150px"><input id="mp-https" type="number" min="1024" max="65535" placeholder="HTTPS 端口" style="max-width:150px"><button class="btn sm primary" onclick="saveManagementPorts()">保存端口</button></div><div id="mp-current" class="sub">正在读取当前端口…</div></div><div class="card" style="margin-top:14px" id="net-logical"></div><div class="card" style="margin-top:14px" id="net-wifi"></div><div id="net-trial"></div><div class="card" style="margin-top:14px"><h3>网络重载</h3><p class="sub">主机名：${esc(r.hostname)} · DNS：${esc((r.dns||[]).join(', ')||'-')} · IPv4 转发：${r.ip_forward?'开启':'关闭'}</p><button class="btn" onclick="reloadNetwork()">重新加载网络配置</button></div>`; try { const mp=await api('/network/management-ports'); $('#mp-http').value=mp.http_port; $('#mp-https').value=mp.https_port; $('#mp-current').textContent=`当前：HTTP ${mp.http_port} · HTTPS ${mp.https_port}`; } catch(e) {} await loadNetworkExtras(r.interfaces||[]); }
     else if(i===1) { const [r,mgRaw]=await Promise.all([api('/network/firewall'),api('/network/management-access')]); const mg=mgRaw.settings||mgRaw; el.innerHTML=`<div class="card" style="margin-bottom:14px"><h3>管理入口访问控制</h3><p class="sub">管理端口默认仅允许私网来源（RFC1918、回环、链路本地）。修改后立即重写 nftables；白名单为空时管理端口拒绝所有来源。</p><div class="form-row"><div><label>策略</label><select id="ma-mode"><option value="private_only" ${mg.mode!=='allow_all'?'selected':''}>仅允许白名单网段</option><option value="allow_all" ${mg.mode==='allow_all'?'selected':''}>允许所有来源（不推荐）</option></select></div><div><label>允许来源 CIDR（每行一个，最多 64 个）</label><textarea id="ma-cidrs" rows="3">${esc((mg.cidrs||[]).join('\n'))}</textarea></div></div><div class="form-actions"><button class="btn sm primary" onclick="saveManagementAccess()">保存并应用防火墙</button></div></div><div class="toolbar"><input id="fw-name" placeholder="规则名称"><select id="fw-action"><option value="accept">允许</option><option value="drop">拒绝</option></select><select id="fw-proto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="any">任意</option></select><input id="fw-port" placeholder="端口或起始端口" style="max-width:130px"><input id="fw-port2" placeholder="结束端口（可选）" style="max-width:130px"><input id="fw-src" placeholder="来源 CIDR（可选）"><button class="btn primary sm" onclick="addFirewall()">添加规则</button></div>`+table(['名称','动作','协议','端口','来源','状态','操作'],(r.items||[]).map(x=>[esc(x.name),stateTag(x.action==='accept'?'允许':'拒绝'),esc(x.protocol),`${x.port_start||''}${x.port_end?'-'+x.port_end:''}`,esc(x.source||'任意'),x.enabled?tag('启用','ok'):tag('停用','warn'),`<button class="btn sm danger" onclick="delFirewall(${js(x.id)})">删除</button>`]),'暂无自定义规则'); }
@@ -818,6 +875,16 @@ window.netTab = async (i) => { $$('#net-tabs .tab').forEach((t,j)=>t.classList.t
     else if(i===5) { const r=await api('/network/certificates'); el.innerHTML=`<div class="card"><h3>当前 TLS 证书</h3><div class="kv"><div class="k">主题</div><div>${esc(r.subject||'-')}</div><div class="k">有效期至</div><div>${esc(r.not_after||'-')}</div><div class="k">指纹</div><div class="code">${esc(r.fingerprint||r.sha256||'-')}</div></div></div><div class="card" style="margin-top:14px"><h3>安装新证书</h3><label>证书（PEM）</label><textarea id="cert-pem" rows="6" placeholder="-----BEGIN CERTIFICATE-----"></textarea><label>私钥（PEM）</label><textarea id="cert-key" rows="6" placeholder="-----BEGIN PRIVATE KEY-----"></textarea><div class="form-actions"><button class="btn primary" onclick="installCert()">校验并安装</button></div></div>`; }
   } catch(e){ el.innerHTML=`<div class="card"><div class="empty">${esc(e.message)}</div></div>`; }
 };
+const NET_PAGES = [
+  ['network','网络接口',0,'<button class="btn sm" onclick="showUpnp()">UPnP 映射</button><button class="btn sm" onclick="showDiagnostics()">网络诊断</button>'],
+  ['network__firewall','防火墙',1,''],
+  ['network__forward','端口转发',2,''],
+  ['network__proxy','反向代理',3,''],
+  ['network__wireguard','WireGuard',4,''],
+  ['network__tls','TLS 证书',5,'']
+];
+NET_PAGES.forEach(([key,title,idx,actions])=>{ VIEWS[key]=async()=>{ setView(header(title, actions)+'<div id="net-page"><div class="empty">加载中…</div></div>', ()=>netTab(idx)); }; });
+if(typeof window.navReplaceWithGroup==='function') window.navReplaceWithGroup('network','网络设置',NET_PAGES.map(([k,t])=>[k,t]));
 window.showEditIface=iface=>{ const c=iface.config||{}; modal('编辑接口 '+iface.name,`<label>模式</label><select id="if-mode"><option value="dhcp" ${c.mode!=='static'?'selected':''}>DHCP</option><option value="static" ${c.mode==='static'?'selected':''}>静态</option></select><label>地址（CIDR，多个用逗号分隔）</label><input id="if-addr" value="${esc(Array.isArray(c.address)?c.address.join(', '):(c.address||''))}" placeholder="192.168.1.50/24"><label>网关</label><input id="if-gw" value="${esc(c.gateway||'')}"><label>DNS（逗号分隔）</label><input id="if-dns" value="${esc(Array.isArray(c.dns)?c.dns.join(', '):(c.dns||''))}"><label>MTU</label><input id="if-mtu" type="number" value="${esc(iface.mtu||1500)}"><div class="form-actions"><button class="btn primary" onclick="saveIface(${js(iface.name)})">应用</button></div>`); };
 window.saveIface=async name=>{ const mode=field('if-mode'); const body={mode,mtu:Number(field('if-mtu')||1500),address:mode==='static'?field('if-addr'):null,gateway:mode==='static'?field('if-gw'):null,dns:field('if-dns')?field('if-dns').split(',').map(x=>x.trim()).filter(Boolean):null}; try{const r=await api('/network/interfaces/'+encodeURIComponent(name),{method:'PUT',body});closeModal();toast('配置已暂存 · 120 秒内确认','ok');netTab(0);}catch(e){showErr(e)} };
 window.reloadNetwork=async()=>{try{await api('/network/reload',{method:'POST'});toast('网络配置已重载','ok');}catch(e){showErr(e)}};
@@ -917,12 +984,18 @@ window.doAddDownload=async()=>{try{await api('/downloads',{method:'POST',body:{u
 window.dlAct=async(action,gid)=>{try{await api('/downloads/action',{method:'POST',body:{action,gid}});toast('已执行','ok');loadDownloads();}catch(e){showErr(e)}};
 
 // ---------- Backup ----------
-VIEWS.backup = async () => { setView(header('备份与恢复','<button class="btn sm primary" onclick="showCreateBackupTarget()">新建备份目标</button><button class="btn sm" onclick="showCreateBackupJob()">新建备份任务</button>')+'<div class="card"><h3>备份目标（restic 仓库）</h3><div id="bk-targets"></div></div><div class="card" style="margin-top:14px"><h3>备份任务</h3><div id="bk-jobs"></div></div>', loadBackup); };
-async function loadBackup(){ try{ const [t,j]=await Promise.all([api('/backup/targets'),api('/backup/jobs')]); window._BKT=t.items||[]; $('#bk-targets').innerHTML=table(['名称','类型','配置','创建时间','操作'],(t.items||[]).map(x=>[esc(x.name),tag(x.kind,'info'),`<span class="code">${esc(JSON.stringify(x.config))}</span>`,fmtDate(x.created_at),`<div class="row-actions"><button class="btn sm" onclick="showTargetSnaps(${js(x.id)},${js(x.name)})">快照</button><button class="btn sm danger" onclick="delBackupTarget(${js(x.id)})">删除</button></div>`]),'暂无备份目标'); $('#bk-jobs').innerHTML=table(['名称','目标','数据集','计划','保留份数','最近运行','状态','操作'],(j.items||[]).map(x=>[esc(x.name),esc(x.target_name||x.target_id),(x.dataset_ids||[]).length+' 个',`<span class="code">${esc(x.schedule||'手动')}</span>`,x.retention_keep_last,fmtDate(x.last_run_at),x.last_status?stateTag(x.last_status):'—',`<div class="row-actions"><button class="btn sm primary" onclick="runBackupJob(${js(x.id)},${js(x.name)})">立即备份</button><button class="btn sm" onclick="showBackupRuns(${js(x.id)},${js(x.name)})">运行记录</button><button class="btn sm" onclick="showRestore(${js(x.id)},${js(x)})">恢复</button><button class="btn sm danger" onclick="delBackupJob(${js(x.id)})">删除</button></div>`]),'暂无备份任务'); }catch(e){$('#bk-targets').innerHTML=`<div class="empty">${esc(e.message)}</div>`} }
+const BK_TARGETS_TABLE = t => table(['名称','类型','配置','创建时间','操作'],(t.items||[]).map(x=>[esc(x.name),tag(x.kind,'info'),`<span class="code">${esc(JSON.stringify(x.config))}</span>`,fmtDate(x.created_at),`<div class="row-actions"><button class="btn sm" onclick="showTargetSnaps(${js(x.id)},${js(x.name)})">快照</button><button class="btn sm danger" onclick="delBackupTarget(${js(x.id)})">删除</button></div>`]),'暂无备份目标');
+const BK_JOBS_TABLE = j => table(['名称','目标','数据集','计划','保留份数','最近运行','状态','操作'],(j.items||[]).map(x=>[esc(x.name),esc(x.target_name||x.target_id),(x.dataset_ids||[]).length+' 个',`<span class="code">${esc(x.schedule||'手动')}</span>`,x.retention_keep_last,fmtDate(x.last_run_at),x.last_status?stateTag(x.last_status):'—',`<div class="row-actions"><button class="btn sm primary" onclick="runBackupJob(${js(x.id)},${js(x.name)})">立即备份</button><button class="btn sm" onclick="showBackupRuns(${js(x.id)},${js(x.name)})">运行记录</button><button class="btn sm" onclick="showRestore(${js(x.id)},${js(x)})">恢复</button><button class="btn sm danger" onclick="delBackupJob(${js(x.id)})">删除</button></div>`]),'暂无备份任务');
+async function loadBackup(){ try{ const [t,j]=await Promise.all([api('/backup/targets'),api('/backup/jobs')]); window._BKT=t.items||[]; const tb=$('#bk-targets'), jb=$('#bk-jobs'); if(tb) tb.innerHTML=BK_TARGETS_TABLE(t); if(jb) jb.innerHTML=BK_JOBS_TABLE(j); }catch(e){ const html=`<div class="empty">${esc(e.message)}</div>`; const tb=$('#bk-targets'), jb=$('#bk-jobs'); if(tb) tb.innerHTML=html; if(jb) jb.innerHTML=html; } }
 window.loadBackup=loadBackup;
+VIEWS.backup = async () => { setView(header('备份目标','<button class="btn sm primary" onclick="showCreateBackupTarget()">新建备份目标</button>')+'<div class="card"><h3>备份目标（restic 仓库）</h3><div id="bk-targets"><div class="empty">加载中…</div></div></div>', loadBackup); };
+VIEWS.backup__jobs = async () => { setView(header('备份任务','<button class="btn sm primary" onclick="showCreateBackupJob()">新建备份任务</button>')+'<div class="card"><h3>备份任务</h3><div id="bk-jobs"><div class="empty">加载中…</div></div></div>', loadBackup); };
+VIEWS.backup__restore = async () => { setView(header('恢复作业','')+'<div id="bk-page"><div class="empty">加载中…</div></div>', ()=>bkLoadRestore().catch(e=>{ const el=$('#bk-page'); if(el) el.innerHTML=`<div class="card"><div class="empty">加载失败：${esc(e.message)}</div></div>`; })); };
+VIEWS.backup__verify = async () => { setView(header('校验演练','')+'<div id="bk-page"><div class="empty">加载中…</div></div>', ()=>bkLoadVerify().catch(e=>{ const el=$('#bk-page'); if(el) el.innerHTML=`<div class="card"><div class="empty">加载失败：${esc(e.message)}</div></div>`; })); };
+if(typeof window.navReplaceWithGroup==='function') window.navReplaceWithGroup('backup','备份与恢复',[['backup','备份目标'],['backup__jobs','备份任务'],['backup__restore','恢复作业'],['backup__verify','校验演练']]);
 window.showCreateBackupTarget=()=>modal('新建备份目标',`<div class="form-row"><div><label>名称</label><input id="bt-name" placeholder="每周备份"></div><div><label>类型</label><select id="bt-kind" onchange="bkKindFields()"><option value="local">本地 / 外接目录</option><option value="usb">USB 目录</option><option value="s3">S3 兼容对象存储</option><option value="sftp">SFTP</option><option value="webdav">WebDAV</option></select></div></div><div id="bt-fields"></div><label>仓库加密密码（至少 8 位）</label><input id="bt-pass" type="password"><label class="acc-check"><input id="bt-offsite" type="checkbox"><span>标记为异地副本（3-2-1 必须至少一个异地副本）</span></label><label class="acc-check"><input id="bt-immutable" type="checkbox"><span>不可变副本（本地/USB 备份后 chattr +i 锁定；S3 需桶级 Object Lock）</span></label><label class="acc-check"><input id="bt-offline" type="checkbox"><span>离线可插拔副本（仅本地/USB；未挂载时拒绝写入）</span></label><div class="form-actions"><button class="btn primary" onclick="doCreateBackupTarget()">创建目标</button></div>`);
 window.bkKindFields=()=>{ const k=field('bt-kind'); const html = k==='local'||k==='usb' ? `<label>仓库目录（必须位于 /system-data、/mnt 或 /media 下）</label><input id="bt-path" placeholder="/mnt/tank/backups/linas">` : k==='s3' ? `<div class="form-row"><div><label>Endpoint</label><input id="bt-endpoint" placeholder="https://s3.example.com"></div><div><label>Bucket</label><input id="bt-bucket"></div><div><label>路径前缀</label><input id="bt-path" placeholder="linas"></div></div><div class="form-row"><div><label>Access Key ID</label><input id="bt-ak"></div><div><label>Secret Access Key</label><input id="bt-sk" type="password"></div></div>` : k==='sftp' ? `<div class="form-row"><div><label>主机</label><input id="bt-host"></div><div><label>端口</label><input id="bt-port" type="number" value="22"></div><div><label>用户</label><input id="bt-user"></div><div><label>远端路径</label><input id="bt-path" placeholder="/backups/linas"></div></div><label>SSH 私钥路径（可选）</label><input id="bt-key" placeholder="/system-data/keys/backup_id_ed25519">` : `<div class="form-row"><div><label>URL</label><input id="bt-url" placeholder="https://dav.example.com/remote.php/dav/files/user"></div><div><label>用户名</label><input id="bt-user"></div></div><div class="form-row"><div><label>密码</label><input id="bt-webpass" type="password"></div><div><label>远端路径</label><input id="bt-path" placeholder="linas-backups"></div></div>`; $('#bt-fields').innerHTML=html; };
-window.doCreateBackupTarget=async()=>{ const k=field('bt-kind'); let config={}; if(k==='local'||k==='usb') config={path:field('bt-path')}; else if(k==='s3') { const p=field('bt-path'); config={endpoint:field('bt-endpoint'),bucket:field('bt-bucket'),path:p||null,access_key_id:field('bt-ak'),secret_access_key:$('#bt-sk').value}; } else if(k==='sftp') { const p=field('bt-port'); config={host:field('bt-host'),port:p?Number(p):22,user:field('bt-user'),path:field('bt-path'),ssh_key_path:field('bt-key')||null}; } else config={url:field('bt-url'),user:field('bt-user'),password:$('#bt-webpass').value,path:field('bt-path')}; try{await api('/backup/targets',{method:'POST',body:{name:field('bt-name'),kind:k,config,password:$('#bt-pass').value,offsite:checked('bt-offsite'),immutable:checked('bt-immutable'),offline:checked('bt-offline')}});closeModal();toast('备份目标已创建','ok');bkTab('targets');}catch(e){showErr(e)} };
+window.doCreateBackupTarget=async()=>{ const k=field('bt-kind'); let config={}; if(k==='local'||k==='usb') config={path:field('bt-path')}; else if(k==='s3') { const p=field('bt-path'); config={endpoint:field('bt-endpoint'),bucket:field('bt-bucket'),path:p||null,access_key_id:field('bt-ak'),secret_access_key:$('#bt-sk').value}; } else if(k==='sftp') { const p=field('bt-port'); config={host:field('bt-host'),port:p?Number(p):22,user:field('bt-user'),path:field('bt-path'),ssh_key_path:field('bt-key')||null}; } else config={url:field('bt-url'),user:field('bt-user'),password:$('#bt-webpass').value,path:field('bt-path')}; try{await api('/backup/targets',{method:'POST',body:{name:field('bt-name'),kind:k,config,password:$('#bt-pass').value,offsite:checked('bt-offsite'),immutable:checked('bt-immutable'),offline:checked('bt-offline')}});closeModal();toast('备份目标已创建','ok');loadBackup();}catch(e){showErr(e)} };
 window.showCreateBackupJob=async()=>{ try{ const ds=await api('/files/datasets'); const targets=window._BKT||(await api('/backup/targets')).items||[]; modal('新建备份任务',`<div class="form-row"><div><label>任务名称</label><input id="bj-name" placeholder="每日备份"></div><div><label>备份目标</label><select id="bj-target">${targets.map(t=>`<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}</select></div></div><label>备份数据集（按住 Ctrl 多选）</label><select id="bj-ds" multiple size="5" style="height:auto">${(ds.items||[]).map(d=>`<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}</select><div class="form-row"><div><label>Cron 计划（5 段，留空手动）</label><input id="bj-cron" placeholder="0 3 * * *"></div><div><label>保留最近 N 份</label><input id="bj-keep" type="number" value="7" min="1"></div></div><label>排除模式（每行一个，如 *.tmp）</label><textarea id="bj-excl" rows="2"></textarea><div class="form-actions"><button class="btn primary" onclick="doCreateBackupJob()">创建任务</button></div>`); }catch(e){showErr(e)} };
 window.doCreateBackupJob=async()=>{const ds=[...$('#bj-ds').selectedOptions].map(o=>o.value); try{await api('/backup/jobs',{method:'POST',body:{name:field('bj-name'),target_id:field('bj-target'),dataset_ids:ds,excludes:$('#bj-excl').value.split('\n').map(s=>s.trim()).filter(Boolean),schedule:field('bj-cron'),retention_keep_last:Number(field('bj-keep')||7),enabled:true}});closeModal();toast('任务已创建','ok');loadBackup();}catch(e){showErr(e)}};
 window.runBackupJob=async(id,name)=>{if(!confirm('立即执行备份任务 '+name+'？'))return;try{await api(`/backup/jobs/${id}/run`,{method:'POST'});toast('备份已启动','ok');}catch(e){showErr(e)}};
@@ -952,7 +1025,7 @@ window.bkPrecheckRestore=async(id)=>{ const body=window.bkRestoreParams(); const
   box.innerHTML=`<section class="card" style="margin-top:10px"><div class="toolbar"><h3>检查报告</h3>${r.enough_space?tag('空间充足','ok'):tag('空间不足','err')}</div><div class="kv"><div class="k">恢复点文件</div><div>${r.files_total??0} 个 · ${fmtBytes(r.total_bytes||0)}</div><div class="k">新增 / 冲突文件</div><div>${r.files_new??0} 个新增 · ${r.files_conflict??0} 个冲突（策略 ${esc(body.conflict_policy)}）</div><div class="k">需要空间（1.1×新增 + 重命名临时开销）</div><div>${fmtBytes(r.required_bytes||0)}</div><div class="k">当前可用</div><div>${fmtBytes(r.free_bytes||0)}</div><div class="k">检查令牌有效期</div><div data-bk-pc-deadline="${esc(r.expires_at||'')}">10:00</div><div class="k">目标摘要</div><div class="code">${esc(String(r.target_digest||'').slice(0,24))}</div></div>${r.same_filesystem_warning?`<p class="sub" style="color:var(--warning)">${tag('注意','warn')} ${esc(r.same_filesystem_note||'备份仓库与恢复目标位于同一文件系统')}</p>`:''}${conflicts.length?`<h3 style="margin-top:10px">冲突样本（最多 ${conflicts.length} 条）</h3><div class="list">${conflicts.map(c=>`<div class="list-item"><div class="name"><span class="code">${esc(typeof c==='string'?c:(c.path||c.rel_path||''))}</span>${c&&c.reason?`<div class="sub">${esc(c.reason)}</div>`:''}</div></div>`).join('')}</div>`:''}<h3 style="margin-top:12px">4. 输入管理员密码并执行</h3><div class="form-row"><div><label>当前账户密码（执行前身份复核）</label><input id="bk-rs-pass" type="password" autocomplete="current-password"></div></div>${r.enough_space?'':'<p class="sub" style="color:var(--danger)">目标空间不足，请先释放空间或更改目标后重新检查。</p>'}<div class="form-actions"><button class="btn primary" ${r.enough_space?'':'disabled'} onclick="bkSubmitRestore(${js(id)})">执行恢复</button></div></section>`;
   clearInterval(window._BK_PC_TIMER); window._BK_PC_TIMER=setInterval(()=>{ const el=$('[data-bk-pc-deadline]'); if(!el) return; const left=Math.max(0,Math.floor((window._BK_PC.expires-Date.now())/1000)); el.textContent=left>0?`${Math.floor(left/60)}:${String(left%60).padStart(2,'0')}`:'已过期，请重新检查'; if(!left) clearInterval(window._BK_PC_TIMER); },1000);
 }catch(e){ box.innerHTML=''; errEl.textContent=(e.code?e.code+'：':'')+(e.message||String(e)); } };
-window.bkSubmitRestore=async(id)=>{ const body=window.bkRestoreParams(); const errEl=$('#bk-rs-err'); errEl.textContent=''; const pc=window._BK_PC; if(!pc) return toast('请先开始恢复前检查','err'); if(JSON.stringify(body)!==pc.params){ errEl.textContent='检查参数已变更，请重新开始恢复前检查'; return; } if(Date.now()>pc.expires){ errEl.textContent='检查结果已过期（10 分钟），请重新检查'; return; } const pass=field('bk-rs-pass'); if(!pass){ errEl.textContent='请输入当前账户密码'; return; } const conflicts=pc.report.files_conflict??0; if(body.conflict_policy==='overwrite' && !confirm('覆盖策略会替换目标中已有同名文件（旧文件会备份到 restore_overwrites），继续？')) return; if(conflicts>0 && body.conflict_policy!=='skip' && !confirm('检查发现 '+conflicts+' 个同名冲突，将按“'+body.conflict_policy+'”策略处理，确认执行？')) return; const payload={...body,precheck_token:pc.token,current_password:pass}; try{ const r=await api(`/backup/jobs/${id}/restore-jobs`,{method:'POST',body:payload}); closeModal(); clearInterval(window._BK_PC_TIMER); toast('恢复任务已创建并启动'+(r.pre_restore_snapshot?'（已创建恢复前快照）':''),'ok'); await bkTab('restore'); }catch(e){ errEl.textContent=(e.code?e.code+'：':'')+(e.message||String(e)); } };
+window.bkSubmitRestore=async(id)=>{ const body=window.bkRestoreParams(); const errEl=$('#bk-rs-err'); errEl.textContent=''; const pc=window._BK_PC; if(!pc) return toast('请先开始恢复前检查','err'); if(JSON.stringify(body)!==pc.params){ errEl.textContent='检查参数已变更，请重新开始恢复前检查'; return; } if(Date.now()>pc.expires){ errEl.textContent='检查结果已过期（10 分钟），请重新检查'; return; } const pass=field('bk-rs-pass'); if(!pass){ errEl.textContent='请输入当前账户密码'; return; } const conflicts=pc.report.files_conflict??0; if(body.conflict_policy==='overwrite' && !confirm('覆盖策略会替换目标中已有同名文件（旧文件会备份到 restore_overwrites），继续？')) return; if(conflicts>0 && body.conflict_policy!=='skip' && !confirm('检查发现 '+conflicts+' 个同名冲突，将按“'+body.conflict_policy+'”策略处理，确认执行？')) return; const payload={...body,precheck_token:pc.token,current_password:pass}; try{ const r=await api(`/backup/jobs/${id}/restore-jobs`,{method:'POST',body:payload}); closeModal(); clearInterval(window._BK_PC_TIMER); toast('恢复任务已创建并启动'+(r.pre_restore_snapshot?'（已创建恢复前快照）':''),'ok'); window.go && window.go('backup__restore'); }catch(e){ errEl.textContent=(e.code?e.code+'：':'')+(e.message||String(e)); } };
 
 async function bkLoadRestore(silent){
   const r=await api('/backup/restore-jobs');
@@ -1000,7 +1073,7 @@ window.initEventStream = () => {
       if(!v || v.type==='hello') return;
       window.dispatchEvent(new CustomEvent('linas-event',{detail:v}));
       if(typeof v.action==='string' && v.action.startsWith('backup.')){
-        if(CURRENT==='backup' && typeof bkTab==='function') bkTab(BK_CUR, true).catch(()=>{});
+        if(String(CURRENT).startsWith('backup') && typeof REFRESH==='function') { try{ REFRESH(); }catch(_){} }
       }
       if(v.action==='security.alert.created' || v.action==='alert.created') toast('新的系统告警','err');
     });

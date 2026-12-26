@@ -329,3 +329,10 @@
   .st-chip{padding:0 7px}
   .st-section{padding:12px}
 }
+
+/* 独立成页后的数据集 / 物理磁盘概览：标题卡 + 4 项关键数字并排 */
+.st-hero.st-hero-page{grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)}
+@media (max-width:1100px){
+  .st-hero.st-hero-page{grid-template-columns:1fr}
+  .st-hero.st-hero-page .st-kpis{grid-column:auto}
+}

@@ -1,13 +1,13 @@
 /* LINAS 管理页面：按单个功能拆分页面与菜单；全部数据来自真实 API */
 (function(){
   if (typeof VIEWS === 'undefined') return;
-  const P = { tab:{}, defs:{}, cur:null };
+  const P = { defs:{}, views:{}, cur:null };
   const val = id => $('#'+id)?.value?.trim() ?? '';
   const chk = id => !!$('#'+id)?.checked;
   window.val = val; window.chk = chk;
   window.run = window.run || (async (fn, okMsg='') => { try { await fn(); if (okMsg) toast(okMsg,'ok'); } catch(e) { showErr(e); } });
   const S = async (p, fallback) => { try { return await api(p); } catch (e) { return fallback === undefined ? {} : fallback; } };
-  const R = (r, extra=[]) => Array.isArray(r) ? r : (r && (r.items || r.events || r.runs || r.jobs || r.sites || r.devices || r.members || r.records || r.packages || r.folders || r.plans || r.providers || r.reports || r.entries || r.results || extra.find(k=>Array.isArray(r[k])) || [])) || [];
+  const R = (r, extra=[]) => { if(Array.isArray(r)) return r; if(!r || typeof r!=='object') return []; const direct=r.items||r.events||r.runs||r.jobs||r.sites||r.devices||r.members||r.records||r.packages||r.folders||r.plans||r.providers||r.reports||r.entries||r.results; if(Array.isArray(direct)) return direct; const k=extra.find(k=>Array.isArray(r[k])); return k ? r[k] : []; };
   const B = (label, onclick, cls='sm') => `<button class="btn ${cls}" onclick="${onclick}">${label}</button>`;
   const E = (s) => esc(s == null ? '' : String(s));
   const J = (o) => esc(JSON.stringify(o == null ? {} : o, null, 2));
@@ -40,8 +40,7 @@
   const KV = (obj) => `<div class="kv">${Object.entries(obj || {}).filter(([k,v])=>typeof v !== 'object' || v === null).slice(0, 24).map(([k,v])=>`<div class="k">${E(kvLabel(k))}</div><div>${E(kvValue(k,v))}</div>`).join('')}</div>`;
   const PRE = (title, obj) => `<details style="margin-top:10px"><summary><b>${E(title)}</b></summary><pre class="code" style="white-space:pre-wrap;max-height:320px;overflow:auto;margin-top:8px">${J(obj)}</pre></details>`;
   const refreshBtn = '<button class="btn sm" onclick="pgReload()">刷新</button>';
-  window.pgReload = () => { if (P.cur && P.defs[P.cur]) return pgRender(P.cur); if (typeof REFRESH === 'function') REFRESH(); };
-  window.pgSwitch = (id, i) => { P.tab[id] = i; return pgRender(id); };
+  window.pgReload = () => { if (P.cur && P.views[P.cur]) return pgRender(P.cur); if (typeof REFRESH === 'function') REFRESH(); };
   window.pgAct = (method, path, body, confirmText, okMsg) => run(async () => {
     if (confirmText && !confirm(confirmText)) return;
     await api(path, { method, body: (method === 'GET' || method === 'DELETE' && body === null) ? undefined : (body === null ? undefined : body) });
@@ -110,18 +109,25 @@
     ME = await api('/auth/me'); toast('TOTP 已停用', 'ok'); pgReload();
   });
 
-  async function pgRender(id) {
-    const def = P.defs[id]; if (!def) return;
-    P.cur = id; const idx = Math.min(P.tab[id] || 0, def.tabs.length - 1); P.tab[id] = idx;
-    const tabs = def.tabs.map((t,i)=>`<button class="tab${i===idx?' active':''}" role="tab" aria-selected="${i===idx}" onclick="pgSwitch('${id}',${i})">${E(t.label)}</button>`).join('');
-    setView(header(def.title, (def.actions || '') + refreshBtn) + `<p class="sub" style="margin:-4px 0 12px">${def.sub || ''}</p><div class="tabs" role="tablist" aria-label="${E(def.title)}">${tabs}</div><div id="pg-body"><div class="empty">加载中…</div></div>`);
+  async function pgRender(key) {
+    const ref = P.views[key]; if (!ref) return;
+    const def = P.defs[ref.id]; if (!def) return;
+    const tab = def.tabs[ref.idx]; if (!tab) return;
+    P.cur = key;
+    // 每个子功能独立成页：不再在页面顶部堆一排标签
+    const title = def.tabs.length > 1 ? (/^(总览|概览)$/.test(tab.label) ? def.title : tab.label) : def.title;
+    setView(header(title, (def.actions || '') + refreshBtn) + (def.sub ? `<p class="sub" style="margin:-4px 0 14px">${E(def.sub)}</p>` : '') + `<div id="pg-body"><div class="empty">加载中…</div></div>`);
     const body = $('#pg-body'); if (!body) return;
-    try { await def.tabs[idx].render(body); }
+    try { await tab.render(body); }
     catch (e) { body.innerHTML = `<div class="card"><div class="empty">加载失败：${E(e.message)}</div></div>`; }
   }
   function define(id, title, sub, tabs, actions='') {
     P.defs[id] = { title, sub, tabs, actions };
-    VIEWS[id] = () => pgRender(id);
+    const keys = tabs.map((t,i)=> i===0 ? id : `${id}__${i+1}`);
+    keys.forEach((k,i)=>{ P.views[k] = { id, idx:i }; VIEWS[k] = () => pgRender(k); });
+    if (tabs.length > 1 && typeof window.navReplaceWithGroup === 'function') {
+      window.navReplaceWithGroup(id, title, keys.map((k,i)=>[k, tabs[i].label]));
+    }
   }
 
   // ================= 个人账户：资料 / 安全 / 偏好 / 用量 =================
@@ -196,7 +202,7 @@
 
   // ================= 安全中心 =================
   define('security', '安全中心', '入侵事件、病毒扫描、隔离区、令牌、Webhook 与系统日志逐页管理。', [
-    { label:'总览', render: async el => { const o = await S('/security/overview'); el.innerHTML = `<div class="card"><h3>安全总览</h3>${KV(o)}${PRE('完整概览',o)}</div>`; }},
+    { label:'安全总览', render: async el => { const o = await S('/security/overview'); el.innerHTML = `<div class="card"><h3>安全总览</h3>${KV(o)}${PRE('完整概览',o)}</div>`; }},
     { label:'入侵与封禁', render: async el => {
       const r = await S('/security/incidents',{items:[]}); const rows = R(r).map(x=>[fmtDate(x.created_at),E(x.kind||x.type||'-'),E(x.severity||'-'),E(x.source_ip||x.ip||'-'),E(x.summary||x.message||'-'),tag(x.state||x.status||'open',(x.state||x.status)==='resolved'?'ok':'warn'),`<div class="row-actions">${B('确认','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/ack\',{},\'确认该事件？\',\'已确认\')')}${B('解决','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/resolve\',{},\'标记为已解决？\',\'已解决\')')}${B('封禁 IP','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/ban\',{},\'封禁关联来源 IP？\',\'已封禁\')','sm danger')}${B('注销用户会话','pgAct(\'POST\',\'/security/incidents/'+encodeURIComponent(x.id)+'/revoke-user\',{},\'注销关联用户的全部会话？\',\'已注销\')','sm danger')}</div>`]);
       el.innerHTML = `<div class="card"><h3>安全事件</h3>${table(['时间','类型','级别','来源','摘要','状态','操作'],rows,'暂无安全事件')}</div>`;
@@ -458,12 +464,13 @@
   // ================= 网络带宽 =================
   define('bandwidth', '带宽管理', '按网络接口设置上下行限速；列表与编辑分开。', [
     { label:'接口限速', render: async el => {
-      const r = await S('/network/bandwidth',{}); const items = R(r, ['items','interfaces','limits']);
-      const rows = items.map(x=>[E(x.iface||x.interface||x.name),E(x.download_kbps!=null?x.download_kbps+' kbps':'-'),E(x.upload_kbps!=null?x.upload_kbps+' kbps':'-'),E(x.download_burst?'启用':'-'),E(x.upload_burst?'启用':'-'),B('编辑','pgBwEdit('+js(String(x.iface||x.interface||x.name))+','+js(x)+')')]);
-      el.innerHTML = `<div class="card"><h3>接口带宽限制</h3>${table(['接口','下行','上行','突发','操作'],rows,'尚未设置接口限速')}${PRE('原始带宽数据',r)}</div>`;
+      const r = await S('/network/bandwidth',{}); const items = R(r, ['interfaces']);
+      const rows = items.map(x=>{ const name=x.iface||x.interface||x.name||'-'; const down=x.ingress_kbps??x.download_kbps??0; const up=x.egress_kbps??x.upload_kbps??0; const limited=Number(down)>0||Number(up)>0;
+        return [E(name), down>0?E(down+' kbps'):'不限', up>0?E(up+' kbps'):'不限', limited?tag('已限速','ok'):tag('未限速','warn'), `<div class="row-actions">${B('编辑','pgBwEdit('+js(String(name))+','+js({ingress_kbps:down,egress_kbps:up})+')')}${limited?B('清除','pgAct(\'DELETE\',\'/network/bandwidth/'+encodeURIComponent(String(name))+'\',null,\'清除该接口限速？\',\'限速已清除\')','danger'):''}</div>`]; });
+      el.innerHTML = `<div class="card"><h3>接口带宽限制</h3><p class="sub">下行限制进入 NAS 的流量，上行限制 NAS 发出的流量；0 表示不限。</p>${table(['接口','下行','上行','状态','操作'],rows,'尚未发现可限速的接口')}</div>`;
     }}
   ]);
-  window.pgBwEdit = (iface, cur) => modal('接口限速 · '+iface, `<div class="form-row"><div><label>下行限速（kbps，0 表示不限）</label><input id="pg-bw-down" type="number" min="0" value="${E(cur.download_kbps??cur.download_limit_kbps??0)}"></div><div><label>上行限速（kbps，0 表示不限）</label><input id="pg-bw-up" type="number" min="0" value="${E(cur.upload_kbps??cur.upload_limit_kbps??0)}"></div></div><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/network/bandwidth/${encodeURIComponent(iface)}',{method:'PUT',body:{download_kbps:Number(val('pg-bw-down')||0),upload_kbps:Number(val('pg-bw-up')||0)}}); closeModal(); toast('限速已保存','ok'); pgReload(); })">保存</button></div>`);
+  window.pgBwEdit = (iface, cur) => { const down = cur.ingress_kbps ?? cur.download_kbps ?? cur.upload_kbps ?? 0; const up = cur.egress_kbps ?? cur.upload_kbps ?? cur.download_kbps ?? 0; modal('接口限速 · '+iface, `<div class="form-row"><div><label>下行限速（kbps，0 表示不限）</label><input id="pg-bw-down" type="number" min="0" value="${E(down)}"></div><div><label>上行限速（kbps，0 表示不限）</label><input id="pg-bw-up" type="number" min="0" value="${E(up)}"></div></div><p class="sub">提交后立即写入系统流量整形规则。</p><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/network/bandwidth/${encodeURIComponent(iface)}',{method:'PUT',body:{ingress_kbps:Number(val('pg-bw-down')||0),egress_kbps:Number(val('pg-bw-up')||0)}}); closeModal(); toast('限速已保存','ok'); pgReload(); })">保存</button></div>`); };
 
   // ================= 远程访问 =================
   define('remote', '远程访问与云同步', '远程访问状态与云端远端/传输任务分开管理。', [

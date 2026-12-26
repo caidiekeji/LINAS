@@ -116,7 +116,7 @@
   }
 
   async function loadStorage(opts={}){
-    if(CURRENT!=='storage' && !opts.force) return;
+    if(!['storage','datasets','disks'].includes(CURRENT) && !opts.force) return;
     const first=!ST.overview;
     if(first && !opts.background){ ST.loading=true; renderStorage(); }
     try {
@@ -141,7 +141,7 @@
     const active=Object.values(ST.scrub).some(s=>s&&s.running);
     const delay=active?3000:30000;
     ST.timer=setTimeout(async()=>{
-      if(typeof CURRENT==='undefined' || CURRENT!=='storage'){ return; }
+      if(typeof CURRENT==='undefined' || !['storage','datasets','disks'].includes(CURRENT)){ return; }
       if(document.hidden || document.querySelector('.modal-backdrop:not(.hidden)')){ schedulePoll(); return; }
       const activeEl=document.activeElement;
       const page=$('#storage-page');
@@ -500,11 +500,56 @@
     </section>`;
   }
 
+  /* 数据集与物理磁盘各自独立成页：不再与存储池塞在同一页 */
+  function renderDatasetsHero(){
+    const datasets=ST.overview?.datasets||[];
+    const enc=datasets.filter(d=>d.encrypted).length, locked=datasets.filter(d=>d.encrypted&&d.locked).length;
+    const mounted=datasets.filter(d=>d.available!==false).length;
+    const snaps=datasets.reduce((a,d)=>a+num(d.snapshot_count),0);
+    return `<div class="st-hero st-hero-page">
+      <section class="st-glass st-health ${datasets.length?'healthy':'uninit'}" aria-label="数据集概览">
+        <div class="st-health-top">
+          <span class="st-health-icon">${ico('layers')}</span>
+          <div><div class="st-eyebrow">数据集</div><h2>${datasets.length?`${mounted}/${datasets.length} 个可用`:'尚未创建数据集'}</h2><p>${datasets.length?'按父子层级管理配额、加密状态、服务占用与快照。':'先在“存储池”中创建存储池，再回来创建第一个数据集。'}</p></div>
+        </div>
+        <div class="st-health-meta"><span>${ico('lock')} ${enc} 个加密${locked?` · ${locked} 个锁定`:''}</span><span>${ico('history')} ${snaps} 个快照</span></div>
+      </section>
+      <section class="st-glass st-kpis" aria-label="数据集关键数字">
+        <button type="button" class="st-kpi" onclick="stJump('datasets','all')"><span class="st-kpi-ico">${ico('layers')}</span><span class="st-kpi-label">数据集</span><b>${datasets.length}</b><small>${mounted} 个已挂载</small></button>
+        <button type="button" class="st-kpi" onclick="stDatasetEnc('encrypted')"><span class="st-kpi-ico">${ico('lock')}</span><span class="st-kpi-label">已加密</span><b>${enc}</b><small>${locked?`${locked} 个已锁定`:'加密数据集'}</small></button>
+        <button type="button" class="st-kpi" onclick="stDatasetEnc('locked')"><span class="st-kpi-ico">${ico('shield')}</span><span class="st-kpi-label">已锁定</span><b>${locked}</b><small>${locked?'需解锁后访问':'无锁定数据集'}</small></button>
+        <button type="button" class="st-kpi" onclick="document.querySelector('.st-dataset-table')?.scrollIntoView({block:'start',behavior:'smooth'})"><span class="st-kpi-ico">${ico('history')}</span><span class="st-kpi-label">快照</span><b>${snaps}</b><small>${snaps?'已创建快照':'暂无快照'}</small></button>
+      </section>
+    </div>`;
+  }
+  function renderDisksHero(){
+    const disks=ST.disks||[], total=disks.length;
+    const member=disks.filter(d=>ST.poolByDevice.has(d.device||('/dev/'+d.name))).length;
+    const smartBad=disks.filter(d=>{const h=ST.healthMap.get(d.device||('/dev/'+d.name))||{};return ['unknown','warning','failed'].includes(String(h.state||'unknown').toLowerCase());}).length;
+    const smartOk=total-smartBad;
+    return `<div class="st-hero st-hero-page">
+      <section class="st-glass st-health ${smartBad?'warning':total?'healthy':'uninit'}" aria-label="物理磁盘概览">
+        <div class="st-health-top">
+          <span class="st-health-icon">${ico('hard-drive')}</span>
+          <div><div class="st-eyebrow">物理磁盘</div><h2>${total?`${smartBad?'部分磁盘需巡检':'SMART 状态正常'}`:'未检测到物理磁盘'}</h2><p>${total?`共 ${total} 块磁盘，其中 ${member} 块已加入存储池，${Math.max(0,total-member)} 块未分配。`:'接入磁盘后可在此查看槽位、温度与 SMART 健康状态。'}</p></div>
+        </div>
+        <div class="st-health-meta"><span>${ico('shield')} ${smartOk} 块正常</span><span>${ico('alert-triangle')} ${smartBad} 块需巡检</span></div>
+      </section>
+      <section class="st-glass st-kpis" aria-label="物理磁盘关键数字">
+        <button type="button" class="st-kpi" onclick="stFilterDisk('all')"><span class="st-kpi-ico">${ico('hard-drive')}</span><span class="st-kpi-label">物理磁盘</span><b>${total}</b><small>全部磁盘</small></button>
+        <button type="button" class="st-kpi" onclick="stFilterDisk('member')"><span class="st-kpi-ico">${ico('database')}</span><span class="st-kpi-label">池成员</span><b>${member}</b><small>已加入存储池</small></button>
+        <button type="button" class="st-kpi" onclick="stFilterDisk('unassigned')"><span class="st-kpi-ico">${ico('plus')}</span><span class="st-kpi-label">未分配</span><b>${Math.max(0,total-member)}</b><small>可创建存储池</small></button>
+        <button type="button" class="st-kpi" onclick="stFilterDisk('smart')"><span class="st-kpi-ico">${ico('activity')}</span><span class="st-kpi-label">SMART 需巡检</span><b>${smartBad}</b><small>${smartBad?'未知 / 警告 / 故障':'全部状态正常'}</small></button>
+      </section>
+    </div>`;
+  }
   function renderStorage(opts={}){
     const page=$('#storage-page'); if(!page) return;
     if(ST.loading && !ST.overview){ page.innerHTML='<div class="st-glass st-loading"><span class="st-spinner"></span>正在读取存储状态…</div>'; return; }
     if(!ST.overview) return;
-    page.innerHTML=renderHero()+renderActivity()+renderPools()+buildDatasetsSection()+renderDisks()+renderFs();
+    if(CURRENT==='datasets') page.innerHTML=renderDatasetsHero()+renderActivity()+buildDatasetsSection();
+    else if(CURRENT==='disks') page.innerHTML=renderDisksHero()+renderActivity()+renderDisks()+renderFs();
+    else page.innerHTML=renderHero()+renderActivity()+renderPools();
     const topBtn=$('#st-top-new-ds'); if(topBtn){ const hasPools=(ST.overview.pools||[]).length>0; topBtn.disabled=!hasPools; topBtn.title=hasPools?'':'请先创建存储池'; }
     if(opts.focus){ const el=$('#'+opts.focus); if(el){ el.focus(); try{ const len=el.value?.length||0; el.setSelectionRange?.(len,len); }catch(_){} } }
     if(ST.drawer) renderDrawer();
@@ -691,7 +736,13 @@
   window.stDiskQ=v=>{ ST.diskQ=v; clearTimeout(_debounce); _debounce=setTimeout(()=>renderStorage({focus:'st-disk-q'}),180); };
   window.stFilterDisk=v=>{ ST.diskFilter=v; renderStorage(); };
   window.stToggleDataset=key=>{ if(ST.expanded.has(key)) ST.expanded.delete(key); else ST.expanded.add(key); renderStorage(); };
-  window.stJump=(section,filter)=>{ if(section==='pools') ST.filterPool=filter||'all'; else if(section==='disks') ST.diskFilter=filter||'all'; else if(section==='datasets'&&filter==='locked') ST.dsEnc='locked'; renderStorage(); const el=$('#st-'+section); if(el){ if(el.tagName==='DETAILS') el.open=true; el.scrollIntoView({behavior:'smooth',block:'start'}); const f=el.querySelector('button,summary,input'); f?.focus?.({preventScroll:true}); } };
+  window.stJump=(section,filter)=>{
+    if(section==='pools'){ ST.filterPool=filter||'all'; if(CURRENT!=='storage'){ window.go('storage'); return; } }
+    else if(section==='disks'){ ST.diskFilter=filter||'all'; if(CURRENT!=='disks'){ window.go('disks'); return; } }
+    else if(section==='datasets'){ ST.dsEnc=filter==='locked'?'locked':'all'; ST.dsPool=''; ST.dsQ=''; if(CURRENT!=='datasets'){ window.go('datasets'); return; } }
+    else if(section==='fs'){ if(CURRENT!=='disks'){ window.go('disks'); return; } }
+    renderStorage();
+  };
   function toggleSelect(type,id,on){ const set=ST.selected[type]; if(!set) return; if(on) set.add(id); else set.delete(id); }
   window.stSelect=(type,id,on)=>{ toggleSelect(type,id,on); renderStorage(); };
   window.stSelectAll=(type,on)=>{ const set=ST.selected[type]; set.clear(); if(on){ if(type==='pool') poolRows().forEach(p=>set.add(p.id)); else if(type==='dataset') datasetVisibleNodes(buildDatasetTree(ST.overview?.datasets||[])).forEach(({node})=>set.add(node.id)); else if(type==='disk') diskRows().forEach(d=>set.add(d.name)); } renderStorage(); };
@@ -892,11 +943,15 @@
     else if(fs==='btrfs'){ Object.assign(body,{quota_bytes:q>0?q*1073741824:0,compression:field('ed-comp'),readonly:field('ed-ro')==='1'}); }
     try{ await api('/storage/datasets/'+encodeURIComponent(id),{method:'PATCH',body}); closeModal(); toast('已保存','ok'); await loadStorage({force:true}); }catch(e){showErr(e)} };
   /* ---------- View entry ---------- */
-  VIEWS.storage=async()=>{
-    const appMode=typeof APP_MODE!=='undefined' && APP_MODE;
-    const actions=`${appMode?`<button type="button" class="btn sm" onclick="stRefresh()">${ico('refresh')} 刷新</button>`:''}<button type="button" class="btn sm" id="st-top-new-ds" onclick="stNewDataset()" disabled>${ico('folder-plus')} 创建数据集</button><button type="button" class="btn sm primary" onclick="showCreatePool()">${ico('plus')} 创建存储池</button>`;
-    setView(header('存储管理',actions)+`<div id="storage-page" class="st-page"><div class="st-glass st-loading"><span class="st-spinner"></span>正在读取存储状态…</div></div><div id="st-drawer-backdrop" class="st-backdrop" onclick="stCloseDrawer()"></div><aside id="st-drawer" class="st-drawer" aria-hidden="true" role="dialog" aria-label="存储详情"></aside>`,()=>loadStorage({force:true}));
-  };
+  function storageShell(title, actions){
+    ST.drawer=null;
+    setView(header(title, actions)+`<div id="storage-page" class="st-page"><div class="st-glass st-loading"><span class="st-spinner"></span>正在读取存储状态…</div></div><div id="st-drawer-backdrop" class="st-backdrop" onclick="stCloseDrawer()"></div><aside id="st-drawer" class="st-drawer" aria-hidden="true" role="dialog" aria-label="存储详情"></aside>`,()=>loadStorage({force:true}));
+  }
+  const appMode=typeof APP_MODE!=='undefined' && APP_MODE;
+  const refreshAction = appMode ? `<button type="button" class="btn sm" onclick="stRefresh()">${ico('refresh')} 刷新</button>` : '';
+  VIEWS.storage=async()=>{ storageShell('存储池', refreshAction+`<button type="button" class="btn sm primary" onclick="showCreatePool()">${ico('plus')} 创建存储池</button>`); };
+  VIEWS.datasets=async()=>{ storageShell('数据集', refreshAction+`<button type="button" class="btn sm primary" id="st-top-new-ds" onclick="stNewDataset()" disabled>${ico('folder-plus')} 创建数据集</button>`); };
+  VIEWS.disks=async()=>{ storageShell('物理磁盘', refreshAction); };
 
   document.addEventListener('click',e=>{ if(!e.target.closest('.st-more')) document.querySelectorAll('.st-more[open]').forEach(d=>d.removeAttribute('open')); });
   document.addEventListener('keydown',e=>{ if(e.key==='Escape' && ST.drawer && !document.querySelector('.modal-backdrop:not(.hidden)')){ e.preventDefault(); stCloseDrawer(); } });

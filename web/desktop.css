@@ -1182,3 +1182,24 @@ label.btn.sm{min-height:32px}
 .os-win-action{width:32px;padding:0}
 .os-win-action .os-icon{width:15px;height:15px}
 @media (max-width:760px){.os-widget-toggle{width:44px;height:44px;min-width:44px}.os-widget-all{min-height:44px}}
+
+
+/* ============================================================
+   桌面顶栏精简：去掉左侧品牌/菜单与全局搜索、去掉整条底色，
+   仅保留右侧状态区，直接浮在壁纸上。
+   ============================================================ */
+.os-menubar{justify-content:flex-end;gap:0;padding:0 8px;background:transparent!important;border-bottom:0!important;box-shadow:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;pointer-events:none}
+.os-menubar>.os-status{pointer-events:auto;margin-left:auto;gap:2px;padding:0 4px}
+.os-menubar .os-net-state{background:transparent!important;border-color:transparent!important;box-shadow:none!important;color:var(--os-ink);font-weight:600;text-shadow:0 1px 10px var(--c-white-a55)}
+.os-menubar .os-net-dot{box-shadow:0 0 0 2px var(--c-white-a55)}
+.os-menubar .os-icon-btn,.os-menubar .os-clock-btn{color:var(--os-ink);text-shadow:0 1px 10px var(--c-white-a55)}
+.os-menubar .os-icon-btn:hover,.os-menubar .os-clock-btn:hover{background:var(--c-white-a38);box-shadow:none;text-shadow:none}
+.os-menubar .os-user-btn{border-color:var(--c-white-a72);box-shadow:0 2px 8px var(--c-black-a22)}
+:root[data-theme="dark"] .os-menubar,:root[data-theme="dark"] .os-menubar .os-net-state{color:var(--c-edf4f8)}
+:root[data-theme="dark"] .os-menubar .os-net-state{background:transparent!important;border-color:transparent!important}
+:root[data-theme="dark"] .os-menubar .os-net-state,:root[data-theme="dark"] .os-menubar .os-icon-btn,:root[data-theme="dark"] .os-menubar .os-clock-btn{color:var(--c-edf4f8);text-shadow:0 1px 8px var(--c-black-a45)}
+:root[data-theme="dark"] .os-menubar .os-icon-btn:hover,:root[data-theme="dark"] .os-menubar .os-clock-btn:hover{background:var(--c-white-a12);text-shadow:none}
+@media (max-width:760px){
+  .os-menubar,:root[data-theme="dark"] .os-menubar{background:transparent!important;box-shadow:none!important}
+  .os-menubar .os-net-state{display:none}
+}

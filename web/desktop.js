@@ -282,13 +282,7 @@ function renderDesktopShell() {
       <section class="os-widgets" id="os-widgets" aria-label="桌面小组件"></section>
       <div class="os-windows" id="os-windows"></div>
     </div>
-    <header class="os-menubar" id="os-menubar">
-      <button class="os-brand" id="os-brand" title="LINAS 系统菜单" aria-label="LINAS 系统菜单">${osIcon('i-layers')}<b>LINAS</b></button>
-      <nav class="os-app-menus" aria-label="当前应用菜单">
-        <button class="os-menu-btn" id="os-current-app" aria-label="当前应用菜单">桌面</button>
-        <button class="os-menu-btn" onclick="osShowDesktop()">显示桌面</button>
-      </nav>
-      <button class="os-search-btn" id="os-search-trigger" aria-label="搜索应用、文件与设置">${osIcon('i-search')}<span>搜索应用、文件与设置</span><span>Ctrl K</span></button>
+    <header class="os-menubar" id="os-menubar" aria-label="桌面状态栏">
       <div class="os-status">
         <span class="os-net-state" id="os-net-state" title="实时连接状态"><span class="os-net-dot"></span><span>在线</span></span>
         <button class="os-icon-btn" id="os-task-btn" aria-label="任务中心" title="任务中心" onclick="osOpen('taskcenter')">${osIcon('i-clock')}<span class="os-badge hidden" id="os-task-badge"></span></button>
@@ -324,16 +318,6 @@ function renderDesktopShell() {
   </div>`;
   OSK.root = $('#os-root');
   osRenderIcons(); osRenderDock(); osApplySettings(); osUpdateClock();
-  $('#os-brand').onclick = e => osMenuAt(e.currentTarget, [
-    {label:'打开启动器', icon:'i-grid', action:osOpenLauncher, shortcut:'Ctrl K'},
-    {label:'控制中心', icon:'i-sliders', action:()=>osTogglePanel('control')},
-    {label:'通知中心', icon:'i-bell', action:()=>osTogglePanel('notify')},
-    {sep:true},
-    {label:'锁定屏幕', icon:'i-lock', action:osLock, shortcut:'Ctrl Alt L'},
-    {label:'退出登录', icon:'i-log-out', action:osLogout, danger:true}
-  ]);
-  $('#os-current-app').onclick = e => osAppMenu(e.currentTarget);
-  $('#os-search-trigger').onclick = osOpenLauncher;
   $('#os-cc-btn').onclick = e => { e.stopPropagation(); osTogglePanel('control'); };
   $('#os-alert-btn').onclick = e => { e.stopPropagation(); osTogglePanel('notify'); };
   $('#os-user-btn').onclick = e => { e.stopPropagation(); osTogglePanel('user'); };
@@ -738,7 +722,7 @@ function osApplyGeom(win, g, animate=false) {
   }
 }
 function osFocus(id, moveFocus=false) {
-  if (!id) { OSK.active = null; document.querySelectorAll('.os-window.active').forEach(el => el.classList.remove('active')); $('#os-current-app').textContent = '桌面'; osRenderDock(); return; }
+  if (!id) { OSK.active = null; document.querySelectorAll('.os-window.active').forEach(el => el.classList.remove('active')); osRenderDock(); return; }
   const win = OSK.windows.find(w => w.id === id); if (!win) return;
   OSK.active = id;
   if (win.minimized) osRestoreWindow(id);
