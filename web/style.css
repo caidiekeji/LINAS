@@ -335,7 +335,7 @@ hr.rule{border:0;border-top:1px solid var(--line);margin:var(--space-4) 0}
 
 /* 全局视觉统一：弹窗比例、表单、按钮变体、标签页、工具栏、动效与触控 */
 /* 弹窗四档比例：sm 420 / md 600 / lg 800 / xl 1040 —— 由 app.js modal() 按内容自动归类，也可用 opts.size 或 data-modal-size 显式指定 */
-.modal-backdrop{animation:linasBackdropIn var(--dur-2) ease-out}
+.modal-backdrop{animation:linasBackdropIn var(--dur-2) ease-out;z-index:var(--z-sheet)}
 .modal{width:min(var(--modal-w-md),100%);padding:0;overflow:hidden;display:flex;flex-direction:column;max-height:var(--modal-max-h);border-radius:var(--modal-radius);border-color:var(--line);box-shadow:var(--shadow-float);animation:linasModalIn var(--dur-3) var(--ease-out)}
 .modal.modal-sm{width:min(var(--modal-w-sm),100%)}
 .modal.modal-md{width:min(var(--modal-w-md),100%)}
@@ -398,6 +398,7 @@ input[type=checkbox],input[type=radio]{min-height:0}
   .modal::before{content:"";flex:0 0 auto;width:36px;height:4px;margin:var(--space-2) auto 0;border-radius:99px;background:var(--line)}
   #modal-body{padding:var(--space-4);padding-bottom:calc(var(--space-4) + env(safe-area-inset-bottom))}
   .modal-head{padding:var(--space-3) var(--space-4)}
+  .modal-foot{padding-bottom:calc(var(--space-3) + env(safe-area-inset-bottom))}
   .modal .icon-btn,.os-modal .icon-btn{width:var(--touch-target);height:var(--touch-target);min-width:var(--touch-target)}
   .btn,.btn.sm{min-height:var(--touch-target)}
   input,select,textarea{font-size:16px;min-height:var(--touch-target)}

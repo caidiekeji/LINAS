@@ -153,8 +153,7 @@ function osTile(app, opts={}) {
   const kind = opts.kind || app.kind || OS_TILE_KINDS[app.id] || 'default';
   const icon = opts.icon || app.icon || 'i-grid';
   const tile = opts.tile || app.tile || ['var(--tile-default-a)','var(--tile-default-b)'];
-  const mark = opts.shortcut ? `<i class="os-shortcut-mark">${osIcon('i-arrow-up-right')}</i>` : '';
-  return `<span class="os-app-tile tile-${esc(kind)}" style="--tile-a:${tile[0]};--tile-b:${tile[1]}" data-kind="${esc(kind)}">${osIcon(icon)}${mark}</span>`;
+  return `<span class="os-app-tile tile-${esc(kind)}" style="--tile-a:${tile[0]};--tile-b:${tile[1]}" data-kind="${esc(kind)}">${osIcon(icon)}</span>`;
 }
 function osIsOwner() { const r = ME?.effective_role; return String(r?.id || r?.name || r || '').toLowerCase().includes('owner'); }
 function osStorageKey() { return 'linas.os.' + (ME?.user?.id || ME?.user?.username || 'local'); }
@@ -368,7 +367,7 @@ function osRestoreSession() {
 function osRenderIcons() {
   const host = $('#os-icons'); if (!host) return;
   const shortcuts = osActiveShortcuts();
-  host.innerHTML = shortcuts.length ? shortcuts.map(sc => `<button class="os-desktop-icon${sc.special ? ' is-special' : ''}" data-shortcut="${esc(sc.key)}" onclick="osIconClick(event,${js(sc.key)})" ondblclick="osOpenShortcut(${js(sc.key)})" onkeydown="if(event.key==='Enter')osOpenShortcut(${js(sc.key)})" oncontextmenu="osIconMenu(event,${js(sc.key)})" aria-label="${esc(sc.name)}" title="${esc(sc.name)}">${osTile(sc,{icon:sc.icon,kind:sc.kind,tile:sc.tile,shortcut:true})}<span class="label">${esc(sc.name)}</span></button>`).join('')
+  host.innerHTML = shortcuts.length ? shortcuts.map(sc => `<button class="os-desktop-icon${sc.special ? ' is-special' : ''}" data-shortcut="${esc(sc.key)}" onclick="osIconClick(event,${js(sc.key)})" ondblclick="osOpenShortcut(${js(sc.key)})" onkeydown="if(event.key==='Enter')osOpenShortcut(${js(sc.key)})" oncontextmenu="osIconMenu(event,${js(sc.key)})" aria-label="${esc(sc.name)}" title="${esc(sc.name)}">${osTile(sc,{icon:sc.icon,kind:sc.kind,tile:sc.tile,})}<span class="label">${esc(sc.name)}</span></button>`).join('')
     : `<div class="os-icons-empty">${osIcon('i-layout')}<b>桌面快捷方式</b><p>暂无桌面快捷方式</p><button class="os-btn sm tonal" onclick="osOpenShortcutPicker()">${osIcon('i-plus')}添加快捷方式</button></div>`;
 }
 window.osIconClick = (event, key) => {
@@ -411,7 +410,7 @@ window.osResetShortcuts = () => {
 window.osOpenShortcutPicker = () => {
   const active = new Set(OSK.settings.shortcuts || []);
   const available = osShortcutCatalog().filter(sc => osAllowedShortcut(sc) && !active.has(sc.key));
-  const html = available.length ? `<p>当前账户可用入口</p><div class="os-picker-grid">${available.map(sc => `<button class="os-picker-item" onclick="osAddShortcut(${js(sc.key)})">${osTile(sc,{icon:sc.icon,kind:sc.kind,tile:sc.tile,shortcut:true})}<span><b>${esc(sc.name)}</b><small>${esc(sc.special ? '系统快捷方式' : (osApp(sc.appId)?.group || '应用'))}</small></span>${osIcon('i-plus')}</button>`).join('')}</div><div class="form-actions"><button class="os-btn" onclick="osCloseModal()">完成</button></div>`
+  const html = available.length ? `<p>当前账户可用入口</p><div class="os-picker-grid">${available.map(sc => `<button class="os-picker-item" onclick="osAddShortcut(${js(sc.key)})">${osTile(sc,{icon:sc.icon,kind:sc.kind,tile:sc.tile,})}<span><b>${esc(sc.name)}</b><small>${esc(sc.special ? '系统快捷方式' : (osApp(sc.appId)?.group || '应用'))}</small></span>${osIcon('i-plus')}</button>`).join('')}</div><div class="form-actions"><button class="os-btn" onclick="osCloseModal()">完成</button></div>`
     : `<p>没有可添加的快捷方式。</p><div class="form-actions"><button class="os-btn" onclick="osCloseModal()">关闭</button></div>`;
   osModal('添加桌面快捷方式', html);
 };
@@ -1371,7 +1370,7 @@ function osSettingsDesktopPane() {
   return `<div class="os-settings-head"><div><h2>桌面与 Dock</h2><p>桌面快捷方式、小组件与程序坞。</p></div><button class="os-btn primary" onclick="osOpenShortcutPicker()">${osIcon('i-plus')}添加</button></div>
     <div class="os-settings-scroll">
       <section class="os-set-card"><div class="os-set-card-head"><div><h3>桌面快捷方式</h3><p>共 ${shortcuts.length} 项</p></div><button class="os-btn sm" onclick="osResetShortcuts()">恢复默认</button></div>
-        <div class="os-shortcut-list">${shortcuts.length ? shortcuts.map(sc => `<div class="os-shortcut-row">${osTile(sc,{icon:sc.icon,kind:sc.kind,tile:sc.tile,shortcut:true})}<div><b>${esc(sc.name)}</b><span>${esc(sc.special ? '系统入口' : (osApp(sc.appId)?.group || '应用'))}</span></div><button class="os-btn icon sm" title="移除" aria-label="移除 ${esc(sc.name)}" onclick="osRemoveShortcut(${js(sc.key)})">${osIcon('i-trash')}</button></div>`).join('') : '<div class="os-empty">桌面还没有快捷方式</div>'}</div>
+        <div class="os-shortcut-list">${shortcuts.length ? shortcuts.map(sc => `<div class="os-shortcut-row">${osTile(sc,{icon:sc.icon,kind:sc.kind,tile:sc.tile,})}<div><b>${esc(sc.name)}</b><span>${esc(sc.special ? '系统入口' : (osApp(sc.appId)?.group || '应用'))}</span></div><button class="os-btn icon sm" title="移除" aria-label="移除 ${esc(sc.name)}" onclick="osRemoveShortcut(${js(sc.key)})">${osIcon('i-trash')}</button></div>`).join('') : '<div class="os-empty">桌面还没有快捷方式</div>'}</div>
       </section>
       <div class="os-set-grid">
         <section class="os-set-card"><h3>桌面</h3>

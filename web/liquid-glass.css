@@ -226,16 +226,13 @@ tbody tr:hover td{background:var(--c-white-a3)}
 .kv .k{color:var(--muted)}
 
 /* ---------- Desktop shell: liquid glass surfaces ---------- */
+/* 桌面快捷方式：选中/悬浮只用图标放大表达，不加底色与边框（见 desktop.css） */
 .desktop-top{
   background:linear-gradient(180deg,var(--c-white-a62),var(--c-white-a34));
   backdrop-filter:blur(22px) saturate(1.35);-webkit-backdrop-filter:blur(22px) saturate(1.35);
   border-bottom:1px solid var(--c-white-a55);
   box-shadow:inset 0 -1px 0 var(--c-white-a3);
 }
-.os-desktop-icon{border-radius:14px}
-.os-desktop-icon:hover{background:var(--c-white-a34);border-color:var(--c-white-a5);box-shadow:inset 0 1px 0 var(--c-white-a7),0 8px 22px var(--c-black-a1);backdrop-filter:blur(18px) saturate(1.35)}
-.os-desktop-icon.selected{background:var(--c-white-a58);border-color:var(--c-white-a8);box-shadow:inset 0 1px 0 var(--glass-highlight),0 10px 26px var(--c-black-a14)}
-.os-desktop-icon.selected .os-app-tile{box-shadow:0 0 0 1px var(--c-white-a8),0 12px 26px var(--c-black-a18),inset 0 1px 1px var(--c-white-a5)}
 .os-app-tile{border-radius:30%;box-shadow:0 8px 20px var(--c-black-a16),inset 0 1px 0 var(--c-white-a55),inset 0 -8px 16px var(--c-black-a08)}
 .os-widget{
   border-radius:20px;padding:18px 20px 16px;
@@ -386,8 +383,6 @@ html.app-embed .table-wrap{background:var(--c-white-a34);border-radius:14px}
 :root[data-theme="dark"] .modal-backdrop{background:var(--c-black-a42)}
 :root[data-theme="dark"] .os-desktop-icon .label{color:var(--c-eaf2ee);text-shadow:0 1px 2px var(--c-black-a55)}
 :root[data-theme="dark"] .os-wallpaper{filter:brightness(.42) saturate(.82)}
-:root[data-theme="dark"] .os-desktop-icon:hover{background:var(--c-white-a1);border-color:var(--c-white-a16)}
-:root[data-theme="dark"] .os-desktop-icon.selected{background:var(--c-white-a18);border-color:var(--c-white-a3)}
 :root[data-theme="dark"] .os-launcher-app:hover{background:var(--c-white-a1);border-color:var(--c-white-a16)}
 :root[data-theme="dark"] .os-launcher-search input{color:var(--c-edf3ef)}
 :root[data-theme="dark"] .os-settings-nav-btn:hover{background:var(--c-white-a08);color:var(--c-edf3ef)}
