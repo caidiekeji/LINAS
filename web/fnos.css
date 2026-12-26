@@ -281,3 +281,24 @@ input[type="text"]:focus,input[type="search"]:focus,input[type="password"]:focus
 .os-dock-highlight{position:absolute;top:8px;bottom:8px;left:0;width:var(--dock-tile);border-radius:14px;background:var(--c-white-a44);border:1px solid var(--c-white-a55);box-shadow:inset 0 1px 0 var(--c-white-a78);pointer-events:none;z-index:0;opacity:0;transition:transform .18s cubic-bezier(.22,1,.36,1),width .18s ease,opacity .15s ease}
 :root[data-theme="dark"] .os-dock-highlight{background:var(--c-white-a11);border-color:var(--c-white-a14);box-shadow:inset 0 1px 0 var(--c-white-a18)}
 @media (max-width:760px){.os-dock-highlight{display:none}}
+
+
+/* ---------- 桌面顶栏：深色壁纸下统一使用白色图标与文字 ---------- */
+.os-menubar .os-net-state,
+.os-menubar .os-net-state span:last-child,
+.os-menubar .os-icon-btn,
+.os-menubar .os-clock-btn{
+  color:#fff!important;
+  text-shadow:0 1px 3px rgba(0,0,0,.6),0 0 14px rgba(0,0,0,.4)!important;
+}
+.os-menubar .os-net-state{font-weight:650}
+.os-menubar .os-net-state .os-net-dot{box-shadow:0 0 0 2px rgba(255,255,255,.9),0 0 10px rgba(52,211,153,.55)!important}
+.os-menubar .os-icon-btn svg,.os-menubar .os-clock-btn svg{color:#fff!important;stroke:#fff!important}
+.os-menubar .os-icon-btn:hover,.os-menubar .os-clock-btn:hover{background:rgba(255,255,255,.18)!important;text-shadow:0 1px 2px rgba(0,0,0,.45)!important}
+.os-menubar .os-user-btn{color:#fff!important;background:rgba(8,20,17,.52)!important;border:1px solid rgba(255,255,255,.85)!important;box-shadow:0 2px 10px rgba(0,0,0,.28)!important}
+
+/* ---------- Dock 提示：与放大图标保持足够间距 ---------- */
+.os-dock-tip{bottom:calc(100% + 32px)!important;transition:opacity .16s ease,transform .16s ease,bottom .16s ease!important}
+.os-dock.magnifying .os-dock-tip{bottom:calc(100% + 44px)!important}
+:root[data-dock-autohide="on"] .os-dock-tip{bottom:calc(100% + 40px)!important}
+:root[data-dock-autohide="on"] .os-dock.magnifying .os-dock-tip{bottom:calc(100% + 52px)!important}
