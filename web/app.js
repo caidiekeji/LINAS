@@ -28,12 +28,14 @@ const NAV_ICONS = {
   replication:'i-copy'
 };
 const NAV = [
-  ['section','概览'],['dashboard','仪表盘'],['alerts','告警中心'],
-  ['section','数据'],['files','文件管理'],['shares','共享服务'],['sync','同步与远程'],['storage','存储管理'],['mounts','外接与远程挂载'],['iscsi','iSCSI 存储'],['versions','同步与版本'],['backup','备份恢复'],['replication','存储复制'],
-  ['section','影音'],['videos','影视'],['photos','相册'],['music','音乐'],
-  ['section','应用'],['seek','素材库 Seek'],['apps','Docker 应用'],['compose','应用中心'],['vms','虚拟机'],['k8s','Kubernetes'],['ai','AI 与 OCR'],['downloads','下载器'],
-  ['section','网络'],['network','网络与防火墙'],['bandwidth','带宽管理'],['remote','远程访问'],['ddns','DDNS 与证书'],
-  ['section','系统'],['account','个人账户'],['users','用户与组'],['directory','目录服务'],['security','安全中心'],['hardware','硬件与电源'],['audit','审计日志'],['tasks','定时任务'],['logs','系统运维'],['ops','更新与运行模式']
+  ['section','设备与监控'],['dashboard','资源监控'],['alerts','告警中心'],
+  ['section','文件与存储'],['files','文件管理'],['storage','存储空间管理'],['shares','文件共享协议'],['mounts','外接与远程挂载'],['iscsi','iSCSI 存储'],['versions','同步与版本'],
+  ['section','备份与还原'],['backup','备份和还原'],['replication','存储复制'],['sync','同步与远程'],
+  ['section','影音娱乐'],['videos','影视'],['photos','相册'],['music','音乐'],['seek','素材库 Seek'],
+  ['section','应用与虚拟机'],['compose','应用中心'],['apps','Docker 应用'],['vms','虚拟机'],['downloads','下载器'],['k8s','Kubernetes'],['ai','AI 与 OCR'],
+  ['section','网络与远程'],['network','网络设置'],['remote','远程访问'],['ddns','DDNS 与证书'],['bandwidth','带宽管理'],
+  ['section','安全与硬件'],['security','安全中心'],['hardware','UPS 与硬件'],['audit','审计日志'],
+  ['section','系统管理'],['users','用户管理'],['directory','目录服务'],['tasks','定时任务'],['logs','日志与运维'],['ops','更新与电源'],['account','个人账户']
 ];
 // 图标统一从 /icons.svg（由 svg.md 原样构建）读取；仅为缺少图标的按钮、标签页和菜单项补齐，不覆盖已经手写的 SVG。
 const UI_ICON_RULES = [

@@ -118,6 +118,31 @@ async fn service_states() -> Vec<Value> {
     }).await.unwrap_or_default()
 }
 
+/// 设备信息页所需的真实主机标识：处理器型号、物理核心数、逻辑线程数与设备 ID（/etc/machine-id）。
+fn host_facts() -> Value {
+    let cpu = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let mut model = String::new();
+    let mut logical = 0u32;
+    let mut pairs = std::collections::HashSet::new();
+    let mut phys = 0u32;
+    let mut core = 0u32;
+    for line in cpu.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue; };
+        match k.trim() {
+            "model name" if model.is_empty() => model = v.trim().to_string(),
+            "processor" => { logical += 1; phys = 0; core = 0; }
+            "physical id" => phys = v.trim().parse().unwrap_or(0),
+            "core id" => { core = v.trim().parse().unwrap_or(0); pairs.insert((phys, core)); }
+            _ => {}
+        }
+    }
+    let physical = if pairs.is_empty() { logical } else { pairs.len() as u32 };
+    let device_id = std::fs::read_to_string("/etc/machine-id").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        .or_else(|| std::fs::read_to_string("/var/lib/dbus/machine-id").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    json!({"cpu_model": model, "cpu_cores": physical, "cpu_threads": logical, "device_id": device_id})
+}
+
 pub async fn dashboard_overview(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let metrics = tokio::task::spawn_blocking(sample_metrics).await.map_err(|_| internal(trace))?;
@@ -133,7 +158,7 @@ pub async fn dashboard_overview(State(state): State<AppState>, Extension(req): E
     let recent_audit: Vec<Value> = audit_rows.into_iter().map(|r| json!({"id": row_str(&r, "id"), "ts": row_str(&r, "ts"), "actor_type": row_str(&r, "actor_type"), "action": row_str(&r, "action"), "resource_type": row_str(&r, "resource_type"), "resource_id": row_opt_str(&r, "resource_id"), "outcome": row_str(&r, "outcome")})).collect();
     let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string();
     let hostname = std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
-    Ok(Json(json!({"metrics": metrics.to_json(), "services": services, "hostname": hostname, "kernel": kernel,
+    Ok(Json(json!({"metrics": metrics.to_json(), "services": services, "hostname": hostname, "kernel": kernel, "hardware": host_facts(),
         "counts": {"alerts_active": alerts, "users_active": users, "datasets": datasets, "shares_enabled": shares, "apps": apps, "vms": vms, "failed_backups_7d": failed_backups},
         "recent_audit": recent_audit, "generated_at": iso_now()})))
 }

@@ -1306,6 +1306,7 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
         "/usr/share/linas/web/desktop.css",
         "/usr/share/linas/web/media-apps.js", "/usr/share/linas/web/music-app.js",
         "/usr/share/linas/web/media-apps.css",
+        "/usr/share/linas/web/fnos.css", "/usr/share/linas/web/fnos-settings.js",
         "/usr/share/linas/web/apps/cinema/index.html",
         "/usr/share/linas/web/apps/photos/index.html",
         "/usr/share/linas/web/apps/music/index.html",

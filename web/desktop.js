@@ -7,43 +7,43 @@
 const OS_APP_PORTS = { videos: 8005, photos: 8006, music: 8007 };
 const OS_APP_ENTRIES = Object.fromEntries(Object.entries(OS_APP_PORTS).map(([k, port]) => [k, `https://${location.hostname}:${port}/`]));
 const OS_APPS = [
-  { id:'settings', name:'系统设置', icon:'i-settings', group:'系统管理', caps:[], tile:['var(--tile-settings-a)','var(--tile-settings-b)'], w:960, h:660, desktop:false, native:true, keywords:'系统设置 控制面板 外观 壁纸 主题 Dock 玻璃 桌面 快捷方式' },
-  { id:'dashboard', name:'仪表盘', icon:'i-home', group:'系统管理', caps:[], tile:['var(--tile-dashboard-a)','var(--tile-dashboard-b)'], w:1080, h:720, desktop:true, pinned:true, keywords:'首页 概览 资源 状态' },
-  { id:'files', name:'文件管理', icon:'i-folder', group:'文件与协作', caps:['files.use'], tile:['var(--tile-files-a)','var(--tile-files-b)'], w:1080, h:720, desktop:true, pinned:true, keywords:'文件 文件夹 上传 下载 回收站 分享' },
-  { id:'videos', name:'影视', icon:'i-film', group:'影音', caps:['media.use'], tile:['var(--tile-videos-a)','var(--tile-videos-b)'], w:1100, h:740, desktop:true, pinned:true, keywords:'影视 电影 视频 影片 片库 放映厅 继续观看 播放 转码 DLNA 媒体库' },
-  { id:'photos', name:'相册', icon:'i-image', group:'影音', caps:['media.use'], tile:['var(--tile-photos-a)','var(--tile-photos-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'相册 照片 人物 收藏 相册共享 去重 时光轴' },
-  { id:'music', name:'音乐', icon:'i-music', group:'影音', caps:['media.use'], tile:['var(--tile-music-a)','var(--tile-music-b)'], w:1060, h:700, desktop:true, pinned:false, keywords:'音乐 歌单 音频 播放 继续听 听歌' },
-  { id:'storage', name:'存储管理', icon:'i-hard-drive', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['var(--tile-storage-a)','var(--tile-storage-b)'], w:1060, h:720, desktop:true, pinned:true, keywords:'存储池 数据集 磁盘 ZFS 快照' },
-  { id:'apps', name:'Docker 应用', icon:'i-container', group:'应用与虚拟化', caps:['apps.manage','apps.operate'], tile:['var(--tile-apps-a)','var(--tile-apps-b)'], w:1080, h:720, desktop:true, pinned:true, keywords:'应用 容器 Docker' },
-  { id:'network', name:'网络与防火墙', icon:'i-globe', group:'网络与安全', caps:['network.manage'], tile:['var(--tile-network-a)','var(--tile-network-b)'], w:1040, h:700, desktop:true, pinned:true, keywords:'网络 接口 IP 防火墙 代理 VPN' },
-  { id:'help', name:'帮助与诊断', icon:'i-help-circle', group:'帮助', caps:[], tile:['var(--tile-help-a)','var(--tile-help-b)'], w:820, h:660, desktop:true, pinned:true, native:true, keywords:'帮助 快捷键 问题 诊断' },
-  { id:'shares', name:'共享服务', icon:'i-share', group:'文件与协作', caps:['shares.manage'], tile:['var(--tile-shares-a)','var(--tile-shares-b)'], w:1000, h:700, desktop:true, keywords:'共享 文件夹 SMB NFS WebDAV' },
-  { id:'mounts', name:'外接与远程挂载', icon:'i-server', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['var(--tile-mounts-a)','var(--tile-mounts-b)'], w:980, h:680, desktop:true, keywords:'外接 USB 远程挂载' },
-  { id:'iscsi', name:'iSCSI 存储', icon:'i-database', group:'文件与协作', caps:['storage.manage','storage.operate'], tile:['var(--tile-iscsi-a)','var(--tile-iscsi-b)'], w:1000, h:680, desktop:true, keywords:'iSCSI LUN target' },
-  { id:'versions', name:'同步与版本', icon:'i-history', group:'文件与协作', caps:['files.use'], tile:['var(--tile-versions-a)','var(--tile-versions-b)'], w:1000, h:680, desktop:true, keywords:'同步 版本 历史' },
-  { id:'seek', name:'素材库 Seek', icon:'i-image', group:'文件与协作', caps:['media.use'], tile:['var(--tile-seek-a)','var(--tile-seek-b)'], w:1040, h:700, desktop:true, keywords:'素材 索引 搜索 图片' },
-  { id:'backup', name:'备份与恢复', icon:'i-archive', group:'数据保护', caps:['backup.manage'], tile:['var(--tile-backup-a)','var(--tile-backup-b)'], w:1040, h:700, desktop:true, keywords:'备份 恢复 restic' },
-  { id:'replication', name:'存储复制', icon:'i-git-branch', group:'数据保护', caps:['backup.manage'], tile:['var(--tile-replication-a)','var(--tile-replication-b)'], w:1040, h:700, desktop:true, keywords:'复制 异地 ZFS send' },
-  { id:'compose', name:'应用中心', icon:'i-store', group:'应用与虚拟化', caps:['apps.manage','apps.operate'], tile:['var(--tile-compose-a)','var(--tile-compose-b)'], w:1040, h:700, desktop:true, keywords:'应用中心 应用 仓 仓库 模板 compose' },
-  { id:'vms', name:'虚拟机', icon:'i-monitor', group:'应用与虚拟化', caps:['vms.manage','vms.operate'], tile:['var(--tile-vms-a)','var(--tile-vms-b)'], w:1040, h:700, desktop:true, keywords:'虚拟机 KVM VM VNC' },
-  { id:'downloads', name:'下载器', icon:'i-download', group:'应用与虚拟化', caps:['apps.operate'], tile:['var(--tile-downloads-a)','var(--tile-downloads-b)'], w:980, h:680, desktop:true, keywords:'下载 任务 磁力' },
-  { id:'ddns', name:'DDNS 与证书', icon:'i-key', group:'网络与安全', caps:['network.manage'], tile:['var(--tile-ddns-a)','var(--tile-ddns-b)'], w:1000, h:680, desktop:true, keywords:'DDNS 域名 证书 TLS' },
+  { id:'settings', name:'系统设置', icon:'i-settings', group:'系统管理', caps:[], tile:['var(--tile-settings-a)','var(--tile-settings-b)'], w:1180, h:760, desktop:false, native:true, keywords:'系统设置 控制面板 外观 壁纸 主题 Dock 玻璃 桌面 快捷方式' },
+  { id:'dashboard', name:'资源监控', icon:'i-home', group:'系统管理', caps:[], tile:['var(--tile-dashboard-a)','var(--tile-dashboard-b)'], w:1080, h:720, desktop:true, pinned:true, keywords:'首页 概览 资源 状态' },
+  { id:'files', name:'文件管理', icon:'i-folder', group:'文件与存储', caps:['files.use'], tile:['var(--tile-files-a)','var(--tile-files-b)'], w:1080, h:720, desktop:true, pinned:true, keywords:'文件 文件夹 上传 下载 回收站 分享' },
+  { id:'videos', name:'影视', icon:'i-film', group:'影音娱乐', caps:['media.use'], tile:['var(--tile-videos-a)','var(--tile-videos-b)'], w:1100, h:740, desktop:true, pinned:true, keywords:'影视 电影 视频 影片 片库 放映厅 继续观看 播放 转码 DLNA 媒体库' },
+  { id:'photos', name:'相册', icon:'i-image', group:'影音娱乐', caps:['media.use'], tile:['var(--tile-photos-a)','var(--tile-photos-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'相册 照片 人物 收藏 相册共享 去重 时光轴' },
+  { id:'music', name:'音乐', icon:'i-music', group:'影音娱乐', caps:['media.use'], tile:['var(--tile-music-a)','var(--tile-music-b)'], w:1060, h:700, desktop:true, pinned:false, keywords:'音乐 歌单 音频 播放 继续听 听歌' },
+  { id:'storage', name:'存储空间管理', icon:'i-hard-drive', group:'文件与存储', caps:['storage.manage','storage.operate'], tile:['var(--tile-storage-a)','var(--tile-storage-b)'], w:1060, h:720, desktop:true, pinned:true, keywords:'存储池 数据集 磁盘 ZFS 快照' },
+  { id:'apps', name:'Docker 应用', icon:'i-container', group:'应用与虚拟机', caps:['apps.manage','apps.operate'], tile:['var(--tile-apps-a)','var(--tile-apps-b)'], w:1080, h:720, desktop:true, pinned:true, keywords:'应用 容器 Docker' },
+  { id:'network', name:'网络设置', icon:'i-globe', group:'网络与远程', caps:['network.manage'], tile:['var(--tile-network-a)','var(--tile-network-b)'], w:1040, h:700, desktop:true, pinned:true, keywords:'网络 接口 IP 防火墙 代理 VPN' },
+  { id:'help', name:'帮助与诊断', icon:'i-help-circle', group:'系统管理', caps:[], tile:['var(--tile-help-a)','var(--tile-help-b)'], w:820, h:660, desktop:true, pinned:true, native:true, keywords:'帮助 快捷键 问题 诊断' },
+  { id:'shares', name:'文件共享', icon:'i-share', group:'文件与存储', caps:['shares.manage'], tile:['var(--tile-shares-a)','var(--tile-shares-b)'], w:1000, h:700, desktop:true, keywords:'共享 文件夹 SMB NFS WebDAV' },
+  { id:'mounts', name:'外接与远程挂载', icon:'i-server', group:'文件与存储', caps:['storage.manage','storage.operate'], tile:['var(--tile-mounts-a)','var(--tile-mounts-b)'], w:980, h:680, desktop:true, keywords:'外接 USB 远程挂载' },
+  { id:'iscsi', name:'iSCSI 存储', icon:'i-database', group:'文件与存储', caps:['storage.manage','storage.operate'], tile:['var(--tile-iscsi-a)','var(--tile-iscsi-b)'], w:1000, h:680, desktop:true, keywords:'iSCSI LUN target' },
+  { id:'versions', name:'同步与版本', icon:'i-history', group:'文件与存储', caps:['files.use'], tile:['var(--tile-versions-a)','var(--tile-versions-b)'], w:1000, h:680, desktop:true, keywords:'同步 版本 历史' },
+  { id:'seek', name:'素材库 Seek', icon:'i-image', group:'影音娱乐', caps:['media.use'], tile:['var(--tile-seek-a)','var(--tile-seek-b)'], w:1040, h:700, desktop:true, keywords:'素材 索引 搜索 图片' },
+  { id:'backup', name:'备份和还原', icon:'i-archive', group:'备份与保护', caps:['backup.manage'], tile:['var(--tile-backup-a)','var(--tile-backup-b)'], w:1040, h:700, desktop:true, keywords:'备份 恢复 restic' },
+  { id:'replication', name:'存储复制', icon:'i-git-branch', group:'备份与保护', caps:['backup.manage'], tile:['var(--tile-replication-a)','var(--tile-replication-b)'], w:1040, h:700, desktop:true, keywords:'复制 异地 ZFS send' },
+  { id:'compose', name:'应用中心', icon:'i-store', group:'应用与虚拟机', caps:['apps.manage','apps.operate'], tile:['var(--tile-compose-a)','var(--tile-compose-b)'], w:1040, h:700, desktop:true, keywords:'应用中心 应用 仓 仓库 模板 compose' },
+  { id:'vms', name:'虚拟机', icon:'i-monitor', group:'应用与虚拟机', caps:['vms.manage','vms.operate'], tile:['var(--tile-vms-a)','var(--tile-vms-b)'], w:1040, h:700, desktop:true, keywords:'虚拟机 KVM VM VNC' },
+  { id:'downloads', name:'下载器', icon:'i-download', group:'应用与虚拟机', caps:['apps.operate'], tile:['var(--tile-downloads-a)','var(--tile-downloads-b)'], w:980, h:680, desktop:true, keywords:'下载 任务 磁力' },
+  { id:'ddns', name:'DDNS 与证书', icon:'i-key', group:'网络与远程', caps:['network.manage'], tile:['var(--tile-ddns-a)','var(--tile-ddns-b)'], w:1000, h:680, desktop:true, keywords:'DDNS 域名 证书 TLS' },
   { id:'account', name:'个人账户', icon:'i-user', group:'系统管理', caps:[], tile:['var(--tile-account-a)','var(--tile-account-b)'], w:980, h:700, desktop:true, keywords:'个人账户 资料 偏好 通行密钥 会话 令牌 配额 活动' },
-  { id:'users', name:'用户与组', icon:'i-users', group:'系统管理', caps:['system.manage'], tile:['var(--tile-users-a)','var(--tile-users-b)'], w:980, h:680, desktop:true, keywords:'用户 账户 群组 权限 MFA' },
+  { id:'users', name:'用户管理', icon:'i-users', group:'系统管理', caps:['system.manage'], tile:['var(--tile-users-a)','var(--tile-users-b)'], w:980, h:680, desktop:true, keywords:'用户 账户 群组 权限 MFA' },
   { id:'directory', name:'目录服务', icon:'i-server', group:'系统管理', caps:['system.manage'], tile:['var(--tile-directory-a)','var(--tile-directory-b)'], w:960, h:660, desktop:true, keywords:'目录 LDAP AD' },
-  { id:'security', name:'安全中心', icon:'i-shield', group:'网络与安全', caps:['security.manage'], tile:['var(--tile-security-a)','var(--tile-security-b)'], w:1060, h:720, desktop:true, keywords:'安全 基线 病毒 事件 防火墙' },
-  { id:'alerts', name:'告警中心', icon:'i-bell', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-alerts-a)','var(--tile-alerts-b)'], w:1040, h:700, desktop:true, keywords:'告警 规则 通知' },
-  { id:'hardware', name:'硬件与电源', icon:'i-cpu', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-hardware-a)','var(--tile-hardware-b)'], w:980, h:680, desktop:true, keywords:'硬件 传感器 风扇 UPS 电源' },
-  { id:'audit', name:'审计日志', icon:'i-audit', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-audit-a)','var(--tile-audit-b)'], w:1040, h:700, desktop:true, keywords:'审计 日志 操作记录' },
+  { id:'security', name:'安全中心', icon:'i-shield', group:'安全与监控', caps:['security.manage'], tile:['var(--tile-security-a)','var(--tile-security-b)'], w:1060, h:720, desktop:true, keywords:'安全 基线 病毒 事件 防火墙' },
+  { id:'alerts', name:'告警中心', icon:'i-bell', group:'安全与监控', caps:['monitor.read'], tile:['var(--tile-alerts-a)','var(--tile-alerts-b)'], w:1040, h:700, desktop:true, keywords:'告警 规则 通知' },
+  { id:'hardware', name:'硬件与电源', icon:'i-cpu', group:'安全与监控', caps:['monitor.read'], tile:['var(--tile-hardware-a)','var(--tile-hardware-b)'], w:980, h:680, desktop:true, keywords:'硬件 传感器 风扇 UPS 电源' },
+  { id:'audit', name:'审计日志', icon:'i-audit', group:'安全与监控', caps:['monitor.read'], tile:['var(--tile-audit-a)','var(--tile-audit-b)'], w:1040, h:700, desktop:true, keywords:'审计 日志 操作记录' },
   { id:'tasks', name:'定时任务', icon:'i-clock', group:'系统管理', caps:['system.manage'], tile:['var(--tile-tasks-a)','var(--tile-tasks-b)'], w:980, h:680, desktop:true, keywords:'计划任务 定时 cron' },
-  { id:'logs', name:'系统运维', icon:'i-terminal', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-logs-a)','var(--tile-logs-b)'], w:1020, h:700, desktop:true, keywords:'日志 诊断 维护 模式' },
+  { id:'logs', name:'日志与运维', icon:'i-terminal', group:'安全与监控', caps:['monitor.read'], tile:['var(--tile-logs-a)','var(--tile-logs-b)'], w:1020, h:700, desktop:true, keywords:'日志 诊断 维护 模式' },
   { id:'ops', name:'更新与运行模式', icon:'i-settings', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-ops-a)','var(--tile-ops-b)'], w:1000, h:700, desktop:true, keywords:'更新 重启 重置 离线模式 系统设置' },
   { id:'taskcenter', name:'任务中心', icon:'i-clock', group:'系统管理', caps:['monitor.read'], tile:['var(--tile-taskcenter-a)','var(--tile-taskcenter-b)'], w:820, h:620, desktop:false, native:true, keywords:'任务 活动 后台 日志' },
-  { id:'sync', name:'同步与远程', icon:'i-cloud', group:'数据保护', caps:['files.use'], tile:['var(--tile-sync-a)','var(--tile-sync-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'同步 客户端 云同步 手机 相册 整机备份 3-2-1 SSO 单点登录' },
-  { id:'ai', name:'AI 与 OCR', icon:'i-sparkles', group:'应用与虚拟化', caps:['files.use'], tile:['var(--tile-ai-a)','var(--tile-ai-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'AI OCR 文字识别 向量 检索 助手' },
-  { id:'k8s', name:'Kubernetes', icon:'i-layers', group:'应用与虚拟化', caps:['apps.manage'], tile:['var(--tile-k8s-a)','var(--tile-k8s-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'kubernetes k8s k3s 集群 deployment pod' },
-  { id:'bandwidth', name:'带宽管理', icon:'i-activity', group:'网络与安全', caps:['network.manage'], tile:['var(--tile-bandwidth-a)','var(--tile-bandwidth-b)'], w:1000, h:680, desktop:true, pinned:false, keywords:'带宽 限速 tc 上行 下行' },
-  { id:'remote', name:'远程访问', icon:'i-key', group:'网络与安全', caps:['network.manage'], tile:['var(--tile-remote-a)','var(--tile-remote-b)'], w:1000, h:700, desktop:true, pinned:false, keywords:'远程 内网穿透 P2P 中继 SSH 隧道 UPnP DDNS' }
+  { id:'sync', name:'同步与远程', icon:'i-cloud', group:'备份与保护', caps:['files.use'], tile:['var(--tile-sync-a)','var(--tile-sync-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'同步 客户端 云同步 手机 相册 整机备份 3-2-1 SSO 单点登录' },
+  { id:'ai', name:'AI 与 OCR', icon:'i-sparkles', group:'应用与虚拟机', caps:['files.use'], tile:['var(--tile-ai-a)','var(--tile-ai-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'AI OCR 文字识别 向量 检索 助手' },
+  { id:'k8s', name:'Kubernetes', icon:'i-layers', group:'应用与虚拟机', caps:['apps.manage'], tile:['var(--tile-k8s-a)','var(--tile-k8s-b)'], w:1080, h:720, desktop:true, pinned:false, keywords:'kubernetes k8s k3s 集群 deployment pod' },
+  { id:'bandwidth', name:'带宽管理', icon:'i-activity', group:'网络与远程', caps:['network.manage'], tile:['var(--tile-bandwidth-a)','var(--tile-bandwidth-b)'], w:1000, h:680, desktop:true, pinned:false, keywords:'带宽 限速 tc 上行 下行' },
+  { id:'remote', name:'远程访问', icon:'i-key', group:'网络与远程', caps:['network.manage'], tile:['var(--tile-remote-a)','var(--tile-remote-b)'], w:1000, h:700, desktop:true, pinned:false, keywords:'远程 内网穿透 P2P 中继 SSH 隧道 UPnP DDNS' }
 ];
 const OS_WALLPAPERS = [
   {id:'linas-celadon', name:'青瓷晨雾', url:'/wallpapers/linas-celadon.jpg'},
@@ -72,23 +72,28 @@ const OS_SPECIAL_SHORTCUTS = [
   { key:'logs', appId:'logs', name:'日志', icon:'i-terminal', kind:'logs', tile:['var(--tile-logs-a)','var(--tile-logs-b)'], caps:['monitor.read'], keywords:'日志 系统运维 诊断' },
   { key:'downloads', appId:'downloads', name:'下载', icon:'i-download', kind:'downloads', tile:['var(--tile-downloads-a)','var(--tile-downloads-b)'], caps:['apps.operate'], keywords:'下载 任务 aria2' }
 ];
-const OS_DEFAULT_SHORTCUTS = ['files','trash','settings','appcenter','backup','monitor','logs','apps','videos','photos','downloads'];
+const OS_DEFAULT_SHORTCUTS = ['files','trash','settings','appcenter','downloads','apps','vms','backup','videos','photos','music','monitor','logs'];
 const OS_SETTINGS_PANES = [
-  { id:'appearance', name:'外观', icon:'i-palette', desc:'主题、材质与壁纸', kw:'主题 颜色 壁纸 玻璃 液态玻璃 外观 强调色 浅色 深色 清透 浓郁' },
+  { id:'device', name:'设备信息', icon:'i-monitor', desc:'设备概况、存储与硬件资源', kw:'设备 设备信息 系统版本 存储空间 硬件 CPU 内存 网络 运行时间 检查更新' },
+  { id:'users', name:'用户管理', icon:'i-users', desc:'账户、角色与用户组', kw:'用户 用户管理 账户 角色 权限 用户组 群组 账号 管理员 mfa 目录' },
+  { id:'storage', name:'存储空间管理', icon:'i-hard-drive', desc:'存储池、数据集与快照', kw:'存储 存储空间 存储池 数据集 快照 阈值 zfs raid' },
+  { id:'disks', name:'硬盘信息', icon:'i-database', desc:'物理磁盘、健康状态与 SMART', kw:'硬盘 硬盘信息 磁盘 sata nvme ssd hdd smart 温度 健康 通电' },
+  { id:'network', name:'网络设置', icon:'i-globe', desc:'主机、接口、地址与防火墙', kw:'网络 网络设置 主机 接口 ip dns 地址 网关 防火墙' },
+  { id:'remote', name:'远程访问', icon:'i-key', desc:'内网穿透、DDNS 与证书', kw:'远程 远程访问 穿透 中继 p2p upnp ddns 证书 tls 隧道' },
+  { id:'ssh', name:'SSH', icon:'i-terminal', desc:'SSH 服务、访问规则与会话', kw:'ssh 终端 端口 密钥 会话 访问规则 sftp 密码登录' },
+  { id:'security', name:'安全性', icon:'i-shield', desc:'安全概览、基线、防火墙与防护', kw:'安全 安全性 基线 防火墙 审计 sso mfa 会话 令牌 证书' },
+  { id:'protocols', name:'文件共享协议', icon:'i-share', desc:'SMB、NFS、WebDAV 等协议开关', kw:'共享 文件共享协议 协议 smb nfs webdav ftp afp rsync iscsi samba' },
+  { id:'notifications', name:'通知设置', icon:'i-bell', desc:'通知渠道、投递记录与告警规则', kw:'通知 通知设置 告警 邮件 webhook 渠道 投递 规则 提醒' },
+  { id:'ups', name:'UPS 管理', icon:'i-power', desc:'不间断电源、停电策略与断电演练', kw:'ups 电源 停电 电池 续航 自检 关机 来电自启' },
+  { id:'backup', name:'备份和还原', icon:'i-archive', desc:'备份任务、目标与复制', kw:'备份 备份和还原 还原 恢复 目标 任务 复制 容灾 replication 3-2-1' },
+  { id:'apps', name:'应用', icon:'i-grid', desc:'应用中心、Docker、虚拟机与运行状态', kw:'应用 应用中心 docker 容器 虚拟机 镜像 k8s kubernetes ai ocr 下载 任务' },
+  { id:'appearance', name:'外观与个性化', icon:'i-palette', desc:'主题、材质与壁纸', kw:'外观 个性化 主题 颜色 壁纸 玻璃 液态玻璃 强调色 浅色 深色' },
   { id:'desktop', name:'桌面与 Dock', icon:'i-layout', desc:'快捷方式、组件与 Dock', kw:'桌面 快捷方式 图标 小组件 布局 图标大小 dock 程序坞 放大 自动隐藏 固定' },
-  { id:'storage', name:'存储与共享', icon:'i-hard-drive', desc:'存储池、数据集与共享协议', kw:'存储 硬盘 磁盘 zfs 存储池 数据集 快照 共享 smb nfs webdav 协议 挂载 iscsi' },
-  { id:'users', name:'用户与权限', icon:'i-users', desc:'账户、角色与用户组', kw:'用户 账户 角色 权限 用户组 群组 账号 管理员 mfa 目录 安全' },
-  { id:'backup', name:'数据保护', icon:'i-archive', desc:'备份任务、目标与复制', kw:'备份 恢复 目标 任务 复制 容灾 数据保护 replication 3-2-1' },
-  { id:'sync', name:'同步与远程', icon:'i-cloud', desc:'客户端同步、云同步、整机/手机备份与 SSO', kw:'同步 客户端 云同步 云盘 s3 webdav sftp rclone 手机 相册 整机 3-2-1 sso 单点登录 oidc 远程' },
-  { id:'ai', name:'AI 与 OCR', icon:'i-sparkles', desc:'OCR 识别、本地向量检索与只读助手', kw:'ai ocr 文字识别 向量 检索 语义 助手 本地 私有' },
-  { id:'k8s', name:'Kubernetes', icon:'i-layers', desc:'k3s 集群、节点与工作负载', kw:'kubernetes k8s k3s 容器 集群 deployment pod 编排' },
-  { id:'connectivity', name:'带宽与远程', icon:'i-activity', desc:'接口限速与内网穿透/P2P 中继', kw:'带宽 限速 tc 入方向 出方向 远程 穿透 中继 p2p upnp ddns ssh 隧道' },
-  { id:'network', name:'网络', icon:'i-globe', desc:'接口、地址与连接', kw:'网络 主机 接口 IP DNS 地址 防火墙' },
-  { id:'system', name:'系统与电源', icon:'i-power', desc:'版本、更新与电源', kw:'系统 更新 版本 电源 重启 关机 运行模式 运维' },
-  { id:'about', name:'关于本机', icon:'i-info', desc:'设备、账户与版本', kw:'关于 本机 版本 设备 账户 帮助' }
+  { id:'system', name:'更新与电源', icon:'i-power-off', desc:'系统版本、更新、重启与关机', kw:'更新 电源 系统 版本 重启 关机 运行模式 离线 运维' },
+  { id:'about', name:'关于本机', icon:'i-info', desc:'设备、账户与版本', kw:'关于 关于本机 版本 设备 账户 帮助 诊断' }
 ];
 const OS_ACTIONS = [
-  { id:'settings', name:'打开系统设置', icon:'i-settings', run:()=>osOpenSettingsPane('appearance') },
+  { id:'settings', name:'打开系统设置', icon:'i-settings', run:()=>osOpenSettingsPane('device') },
   { id:'lock', name:'锁定屏幕', icon:'i-lock', run:()=>osLock() },
   { id:'control', name:'打开控制中心', icon:'i-sliders', run:()=>osTogglePanel('control') },
   { id:'help', name:'打开帮助与快捷键', icon:'i-help-circle', run:()=>osOpen('help') },
@@ -969,7 +974,7 @@ function osRenderLauncher() {
   if (!q) {
     const recent = (OSK.settings.recent || []).map(id => osApp(id)).filter(a => a && osAllowed(a));
     if (recent.length) html += `<div class="os-launcher-section"><div class="os-launcher-title"><span>最近使用</span></div><div class="os-launcher-grid">${recent.slice(0,6).map(a => osLauncherTile(a)).join('')}</div></div>`;
-    ['文件与协作','影音','数据保护','应用与虚拟化','网络与安全','系统管理','帮助'].forEach(group => {
+    ['文件与存储','影音娱乐','备份与保护','应用与虚拟机','网络与远程','安全与监控','系统管理'].forEach(group => {
       const list = apps.filter(a => a.group === group);
       if (list.length) html += `<div class="os-launcher-section"><div class="os-launcher-title"><span>${esc(group)}</span><span>${list.length} 个应用</span></div><div class="os-launcher-grid">${list.map(a => osLauncherTile(a)).join('')}</div></div>`;
     });
@@ -1329,7 +1334,7 @@ function osSettingsAppearancePane() {
     {id:'clear', name:'清透', desc:'更薄、更通透'},
     {id:'dense', name:'浓郁', desc:'更高不透明度'}
   ];
-  return `<div class="os-settings-head"><div><h2>外观</h2><p>主题、强调色、壁纸与玻璃材质。</p></div><span class="os-settings-badge">${osIcon('i-sparkles')}实时预览</span></div>
+  return `<div class="os-settings-head"><div><h2>外观与个性化</h2><p>主题、强调色、壁纸与玻璃材质。</p></div><span class="os-settings-badge">${osIcon('i-sparkles')}实时预览</span></div>
     <div class="os-settings-scroll">
       <section class="os-set-card"><div class="os-set-card-head"><div><h3>外观模式</h3><p>浅色、深色或跟随系统。</p></div></div>
         <div class="os-theme-cards">${themes.map(t => `<button class="os-theme-card${OSK.settings.theme === t.id ? ' active' : ''}" data-theme-choice="${t.id}" onclick="osSetTheme('${t.id}')"><span class="os-theme-mock mock-${t.id}"><i></i><i></i><i></i></span><b>${t.name}</b><small>${t.desc}</small></button>`).join('')}</div>
@@ -1401,7 +1406,7 @@ function osBackupState(status) {
 function osSettingsStoragePane() {
   const canStorage = osCan(['storage.manage','storage.operate']);
   const canShares = osCan(['shares.manage']);
-  const head = `<div class="os-settings-head"><div><h2>存储与共享</h2><p>存储池、数据集、协议服务与共享入口。</p></div><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div>`;
+  const head = `<div class="os-settings-head"><div><h2>存储空间管理</h2><p>存储池、数据集、快照与共享入口。</p></div><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div>`;
   if (!canStorage) return `${head}<div class="os-settings-scroll"><section class="os-set-card"><div class="os-set-row"><div><b>当前账户无存储管理权限</b><p>存储池、数据集与磁盘配置仅对所有者、管理员或运维员开放。</p></div><span class="os-settings-badge">${osIcon('i-lock')}受限</span></div></section></div>`;
   const aux = OSK.settingsAux || {}; const st = aux.storage;
   if (!st) return `${head}<div class="os-settings-scroll"><div class="os-empty">${esc(aux.storageError || '正在读取存储状态…')}</div></div>`;
@@ -1453,7 +1458,7 @@ function osSettingsStoragePane() {
   </div>`;
 }
 function osSettingsUsersPane() {
-  const head = `<div class="os-settings-head"><div><h2>用户与权限</h2><p>账户、角色、用户组与身份入口。</p></div><div class="os-settings-actions"><button class="os-btn sm primary" onclick="osOpen('users')">用户与组</button><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div></div>`;
+  const head = `<div class="os-settings-head"><div><h2>用户管理</h2><p>账户、角色、用户组与身份入口。</p></div><div class="os-settings-actions"><button class="os-btn sm primary" onclick="osOpen('users')">用户与组</button><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div></div>`;
   if (!osCan(['system.manage'])) return `${head}<div class="os-settings-scroll"><section class="os-set-card"><div class="os-set-row"><div><b>当前账户无用户管理权限</b><p>账户、角色与用户组配置仅对所有者和管理员开放。</p></div><span class="os-settings-badge">${osIcon('i-lock')}受限</span></div></section></div>`;
   const aux = OSK.settingsAux || {}; const users = aux.users;
   if (!users) return `${head}<div class="os-settings-scroll"><div class="os-empty">${esc(aux.usersError || '正在读取用户列表…')}</div></div>`;
@@ -1486,7 +1491,7 @@ function osSettingsUsersPane() {
   </div>`;
 }
 function osSettingsBackupPane() {
-  const head = `<div class="os-settings-head"><div><h2>数据保护</h2><p>备份任务、目标与远程复制入口。</p></div><div class="os-settings-actions"><button class="os-btn sm primary" onclick="osOpen('backup')">备份与恢复</button><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div></div>`;
+  const head = `<div class="os-settings-head"><div><h2>备份和还原</h2><p>备份任务、目标、远程复制与还原入口。</p></div><div class="os-settings-actions"><button class="os-btn sm primary" onclick="osOpen('backup')">备份与恢复</button><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div></div>`;
   if (!osCan(['backup.manage'])) return `${head}<div class="os-settings-scroll"><section class="os-set-card"><div class="os-set-row"><div><b>当前账户无备份管理权限</b><p>备份目标、任务与恢复操作仅对所有者、管理员或运维员开放。</p></div><span class="os-settings-badge">${osIcon('i-lock')}受限</span></div></section></div>`;
   const aux = OSK.settingsAux || {}; const jobs = aux.backupJobs;
   if (!jobs) return `${head}<div class="os-settings-scroll"><div class="os-empty">${esc(aux.backupJobsError || '正在读取备份任务…')}</div></div>`;
@@ -1520,7 +1525,7 @@ function osSettingsBackupPane() {
 function osSettingsNetworkPane() {
   if (!osCan(['network.manage'])) return `<div class="os-settings-head"><div><h2>网络</h2><p>当前账户无网络管理权限。</p></div></div><div class="os-settings-scroll"><section class="os-set-card"><div class="os-set-row"><div><b>只读连接</b><p>连接状态可见；接口与防火墙配置仅限管理员。</p></div><span class="os-settings-badge">${osIcon('i-lock')}只读</span></div></section></div>`;
   const aux = OSK.settingsAux || {}; const net = aux.net;
-  if (!net) return `<div class="os-settings-head"><div><h2>网络</h2><p>主机、接口与地址状态。</p></div><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div><div class="os-settings-scroll"><div class="os-empty">${esc(aux.netError || '正在读取网络状态…')}</div></div>`;
+  if (!net) return `<div class="os-settings-head"><div><h2>网络设置</h2><p>主机、接口与地址状态。</p></div><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div><div class="os-settings-scroll"><div class="os-empty">${esc(aux.netError || '正在读取网络状态…')}</div></div>`;
   const ifaces = net.interfaces || [];
   return `<div class="os-settings-head"><div><h2>网络</h2><p>主机 ${esc(net.hostname || 'LINAS')} · DNS ${esc((net.dns || []).join(', ') || '自动')}</p></div><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div>
     <div class="os-settings-scroll">
@@ -1535,7 +1540,7 @@ function osSettingsSystemPane() {
   const version = u?.version || window._LINAS_SETUP?.version || '0.1.0';
   const channel = u?.update_channel;
   const canPower = osCan(['system.manage']) && osIsOwner();
-  return `<div class="os-settings-head"><div><h2>系统与电源</h2><p>版本、更新通道与电源。</p></div><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div>
+  return `<div class="os-settings-head"><div><h2>更新与电源</h2><p>版本、更新通道与电源。</p></div><button class="os-btn sm" onclick="osLoadSettingsAux(true)">${osIcon('i-refresh')}刷新</button></div>
     <div class="os-settings-scroll">
       <section class="os-set-card"><div class="os-set-card-head"><div><h3>系统版本</h3><p>当前版本 ${esc(version)}</p></div><span class="os-settings-badge">${channel?.configured ? '签名通道已配置' : '离线更新模式'}</span></div>
         <div class="os-set-row"><div><b>更新通道</b><p>${esc(u ? (channel?.note || (channel?.configured ? '签名更新通道已配置' : '未配置签名更新通道')) : (aux.updateError || '正读取更新状态…'))}</p></div><div class="os-settings-actions"><button class="os-btn sm" onclick="osOpen('ops')">更新与运行模式</button><button class="os-btn sm" onclick="osOpen('logs')">系统运维</button></div></div>
