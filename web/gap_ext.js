@@ -705,17 +705,7 @@
   window.geEmergencyResetOwner = () => run(async()=>{ await geConsoleFetch('/emergency/reset-owner-password',{method:'POST',body:{new_password:val('ge-em-ro-pass'),confirm:val('ge-em-ro-confirm')}}); toast('Owner 密码已重置，临时密码 24 小时有效，请重新登录后修改','ok'); });
   window.geEmergencyReinstall = () => { if(!confirm('重装将覆盖系统槽，确认继续？')) return; run(async()=>{ await geConsoleFetch('/emergency/reinstall',{method:'POST',body:{bundle_dir:val('ge-em-re-bundle'),confirm:val('ge-em-re-confirm')}}); toast('重装任务已开始','ok'); }); };
 
-  // Login screen: inject emergency entry & auto prompt when console token exists
-  const origShowLogin = window.showLogin;
-  window.showLogin = function(){
-    if(typeof origShowLogin==='function') origShowLogin();
-    const card=$('.auth-card'); if(card){
-      let box=$('#ge-login-emergency');
-      if(!box){ box=document.createElement('div'); box.id='ge-login-emergency'; box.style.marginTop='14px'; const hint=$('#l-hint',card)||card.lastElementChild; card.insertBefore(box,hint); }
-      const has=!!consoleToken();
-      box.innerHTML=`<div class="card" style="padding:12px"><div class="toolbar"><b>本地应急</b><button class="btn sm" onclick="openEmergencyPanel()">打开本地应急面板</button></div><p class="sub">${has?'已检测到本地控制台令牌：无需登录即可重启网络、安全关机、进入恢复模式或查看存储健康。':'仅 LINAS 设备本机控制台可用；远程浏览器无本地控制台令牌。'}</p></div>`;
-    }
-  };
+  // 登录页不展示本地应急入口；本地应急面板仍可从桌面控制中心与能力治理页打开。
   // Console token stays in sessionStorage and is used only by explicit emergency actions.
 
   // capability app

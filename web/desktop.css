@@ -303,12 +303,13 @@ body.os-dragging .os-window{transition:none!important}
 .os-launcher-clear:active{transform:scale(.9)}
 .os-launcher-body{margin-top:var(--space-5);background:linear-gradient(165deg,rgba(var(--glass-rgb),calc(var(--glass-a-strong) + .03)),rgba(var(--glass-rgb),var(--glass-a)));backdrop-filter:blur(calc(var(--glass-blur) + 6px)) saturate(1.7);border:1px solid var(--c-white-a56);border-radius:var(--os-r-panel);padding:var(--space-5) 22px var(--space-6);box-shadow:0 30px 80px var(--c-black-a32),inset 0 1px 0 var(--c-white-a68);max-height:calc(100vh - 246px);overflow:auto}
 .os-launcher-section{margin-bottom:18px}.os-launcher-section:last-child{margin-bottom:0}
-.os-launcher-title{display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:700;color:var(--os-muted);letter-spacing:.45px;margin-bottom:10px}
+.os-launcher-title{display:flex;align-items:center;justify-content:space-between;font-size:14px;font-weight:680;color:var(--os-ink);letter-spacing:.1px;margin-bottom:12px}
+.os-launcher-title>span+span{font-size:12px;font-weight:500;color:var(--os-muted);letter-spacing:0}
 .os-launcher-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:var(--space-1)}
 .os-launcher-app{position:relative;display:flex;flex-direction:column;align-items:center;gap:var(--space-2);padding:var(--space-3) 6px 10px;border:1px solid transparent;border-radius:var(--os-r-card);background:transparent;color:var(--os-ink);cursor:pointer;min-height:102px;transition:background .15s ease,border-color .15s ease}
 .os-launcher-app:hover{background:rgba(var(--glass-rgb),.36);border-color:var(--c-white-a46)}
 .os-launcher-app .os-app-tile{width:50px;height:50px}
-.os-launcher-app .name{font-size:12px;font-weight:600;text-align:center;line-height:1.3}
+.os-launcher-app .name{font-size:12.5px;font-weight:600;text-align:center;line-height:1.3}
 .os-launcher-pin{position:absolute;top:5px;right:5px;width:24px;height:24px;border:0;border-radius:8px;background:rgba(var(--glass-rgb),.45);color:var(--os-muted);display:grid;place-items:center;cursor:pointer;opacity:0;transition:opacity .15s ease,background .15s ease}
 .os-launcher-app:hover .os-launcher-pin,.os-launcher-pin:focus-visible{opacity:1}
 .os-launcher-pin.pinned{opacity:0;background:transparent;color:var(--os-accent)}
@@ -648,8 +649,6 @@ body.desktop-host .auth-wrap,body:not(.app-mode) .auth-wrap{min-height:100vh;pad
 .login-password-wrap input{padding-right:48px}
 .login-eye{position:absolute;right:4px;top:4px;width:40px;height:38px;border:0;border-radius:9px;background:transparent;color:var(--muted);display:grid;place-items:center;cursor:pointer}
 .login-eye:hover{background:var(--c-rgb-15-107-102-a1);color:var(--os-accent)}
-.login-hint{margin-top:var(--space-4);padding-top:14px;border-top:1px solid var(--line-soft);font-size:12px;color:var(--muted);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.login-hint a{color:var(--os-accent);font-weight:600}
 .login-host{margin-top:var(--space-1);font-size:11.5px;color:var(--muted)}
 
 /* ---------- Desktop lock overlay ---------- */

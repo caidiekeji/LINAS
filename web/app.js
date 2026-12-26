@@ -470,7 +470,6 @@ function authOnboardStrip(active) {
 }
 function showLogin() {
   document.body.classList.remove('app-mode', 'app-standalone');
-  const host = window._LINAS_SETUP?.hostname || location.hostname;
   authShell(`${authOnboardStrip('verify')}<div class="brand"><div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M6 8.5 16 3l10 5.5v15L16 29 6 23.5z" stroke="currentColor" stroke-width="1.8"/><path d="M11 12.5h10M11 17h10M11 21.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="23" cy="21.5" r="1.5" fill="currentColor"/></svg></div><div><b>LINAS</b><div class="sub">${APP_LABEL ? `LINAS ${APP_LABEL} · 独立应用` : '私有云桌面'}</div></div></div>
     <h1>登录</h1><p class="sub">${APP_LABEL ? `登录后进入 LINAS ${APP_LABEL}。` : '访问这台 LINAS 设备。'}</p>
     <label for="l-user">用户名</label><input id="l-user" autocomplete="username" autofocus onkeydown="if(event.key==='Enter')document.getElementById('l-pass').focus()">
@@ -479,7 +478,7 @@ function showLogin() {
     <div class="form-actions"><button class="btn primary" style="width:100%;justify-content:center" onclick="doLogin()">登录</button></div>
     <div id="l-sso" class="login-sso"></div>
     <div id="mfa-box" class="hidden"><label for="l-code">验证码</label><input id="l-code" autocomplete="one-time-code" inputmode="numeric" placeholder="6 位动态验证码或恢复码" onkeydown="if(event.key==='Enter')doMfaLogin()"><div class="form-actions"><button class="btn primary" style="width:100%;justify-content:center" onclick="doMfaLogin()">验证并进入</button><button class="btn ghost" id="mfa-passkey-btn" style="display:none;width:100%;justify-content:center" onclick="doPasskeyLogin()">使用通行密钥验证</button><button class="btn ghost" onclick="showLogin()">返回</button></div></div>
-    <div class="login-hint" id="l-hint"><span>主机 ${esc(host)} · ${esc(location.origin)}</span><span>${APP_LABEL ? `LINAS ${APP_LABEL}` : '浏览器桌面'}</span></div>`);
+`);
   loadSsoLogin();
 }
 window.loadSsoLogin=async()=>{ try{ const r=await api('/auth/sso/providers',{noAuthRedirect:true}); const items=r.items||[]; const el=$('#l-sso'); if(!el) return; el.innerHTML=items.length?`<div class="login-sep"><span>或使用企业身份登录</span></div>`+items.map(x=>`<a class="btn sso-btn" href="/api/v1/auth/sso/${encodeURIComponent(x.id)}/start"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#i-log-in"></use></svg>使用 ${esc(x.name)} 登录</a>`).join(''):''; }catch(_){ const el=$('#l-sso'); if(el) el.innerHTML=''; } };

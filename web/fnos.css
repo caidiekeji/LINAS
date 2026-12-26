@@ -42,10 +42,13 @@
 .os-settings.fn-settings{grid-template-columns:226px minmax(0,1fr)}
 .fn-settings .os-settings-side{padding:var(--space-3) var(--space-2) var(--space-2);gap:var(--space-2)}
 .fn-settings .os-settings-account{padding:var(--space-1) var(--space-2)}
+.fn-settings .os-settings-account b{font-size:13.5px}
+.fn-settings .os-settings-account span{font-size:11px}
+.fn-settings .os-settings-search input{font-size:13px}
 .fn-settings .os-settings-nav{gap:2px;padding:0}
 .fn-settings .os-settings-nav-btn{position:relative;padding:var(--space-2) var(--space-3);gap:var(--space-2);border-radius:var(--fn-r-ctrl);transition:background var(--dur-2) var(--ease-out),color var(--dur-2) var(--ease-out)}
 .fn-settings .os-settings-nav-btn>.os-icon:first-child{width:16px;height:16px;flex:0 0 16px}
-.fn-settings .os-settings-nav-btn b{font-size:12.5px;font-weight:600}
+.fn-settings .os-settings-nav-btn b{font-size:13px;font-weight:560}
 .fn-settings .os-settings-nav-btn.active{background:color-mix(in srgb,var(--fn-accent) 12%,transparent);border-color:transparent}
 .fn-settings .os-settings-nav-btn.active b{color:var(--fn-accent);font-weight:700}
 .fn-settings .os-settings-nav-btn.active::before{content:"";position:absolute;left:0;top:22%;bottom:22%;width:3px;border-radius:0 3px 3px 0;background:var(--fn-accent);animation:fnNavIn var(--dur-3) var(--ease-out)}

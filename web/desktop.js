@@ -1623,9 +1623,14 @@ window.osRefreshNative = id => {
   if (id === 'settings') {
     const sc = host.querySelector('.os-settings-scroll'); const top = sc ? sc.scrollTop : 0;
     const main = host.querySelector('.os-settings-main'); const paneTop = main ? main.scrollTop : 0;
+    const nav = host.querySelector('.os-settings-nav'); const navTop = nav ? nav.scrollTop : 0;
+    const side = host.querySelector('.os-settings-side'); const sideTop = side ? side.scrollTop : 0;
     host.innerHTML = osRenderNative(id);
     const ns = host.querySelector('.os-settings-scroll'); if (ns) ns.scrollTop = top;
     const nm = host.querySelector('.os-settings-main'); if (nm) nm.scrollTop = paneTop;
+    // 切换设置项时保留左侧菜单的滚动位置，避免滚到底部选择后又跳回第一个
+    const nn = host.querySelector('.os-settings-nav'); if (nn) nn.scrollTop = navTop;
+    const nside = host.querySelector('.os-settings-side'); if (nside) nside.scrollTop = sideTop;
   } else host.innerHTML = osRenderNative(id);
   if (inside) {
     let target = focusId ? host.querySelector('#' + CSS.escape(focusId)) : null;
