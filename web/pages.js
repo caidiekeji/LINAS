@@ -11,7 +11,33 @@
   const B = (label, onclick, cls='sm') => `<button class="btn ${cls}" onclick="${onclick}">${label}</button>`;
   const E = (s) => esc(s == null ? '' : String(s));
   const J = (o) => esc(JSON.stringify(o == null ? {} : o, null, 2));
-  const KV = (obj) => `<div class="kv">${Object.entries(obj || {}).filter(([k,v])=>typeof v !== 'object' || v === null).slice(0, 24).map(([k,v])=>`<div class="k">${E(k)}</div><div>${E(v===null||v===undefined?'—':String(v))}</div>`).join('')}</div>`;
+  // 状态键值卡片统一中文化：后端字段名不再直接暴露给用户，布尔/时间/空值做统一格式化
+  const KV_LABELS = {
+    enabled:'已启用', disabled:'已禁用', status:'状态', version:'版本', hostname:'主机名', message:'说明', service:'服务',
+    available:'可用', model:'模型', total:'总数', valid:'校验通过', checked:'已校验条数', hmac_enabled:'HMAC 保护',
+    head_hash:'链头哈希', first_bad_id:'首个异常记录', first_bad_kind:'异常类型', path:'路径', active_slot:'当前启动槽位',
+    pending:'待安装更新', history:'更新历史', rollback_available:'可回滚', rollback_slot:'回滚槽位', root_device:'根设备',
+    update_channel:'更新通道', boot_files:'启动文件', slots:'系统槽位', dimension:'向量维度', ocr_results:'OCR 结果数',
+    last_indexed_at:'最近索引时间', by_type:'按类型统计', public_key:'公钥', relay_host:'中继主机', relay_port:'中继端口',
+    relay_remote_port:'远端端口', port:'端口', active:'是否生效', configured:'已配置', config_path:'配置文件路径',
+    days_remaining:'剩余天数', not_after:'到期时间', password_auth:'密码登录', root_login:'允许 root 登录', ssh_port:'SSH 端口',
+    interface:'接口', address:'地址', gateway:'网关', dns:'DNS', mtu:'MTU', mac:'MAC 地址', speed:'速率', rx:'下行', tx:'上行',
+    uptime:'运行时长', cpu:'处理器', memory:'内存', disk:'磁盘', filesystem:'文件系统', used:'已用', free:'可用',
+    created_at:'创建时间', updated_at:'更新时间', last_check:'最近检查', current_version:'当前版本', signature_required:'要求签名',
+    cluster:'集群', runtime:'运行时', image:'镜像', namespace:'命名空间', replicas:'副本数', ready_replicas:'就绪副本',
+    last_error:'最近错误', provider:'服务提供方', embedding:'向量模型', backend:'后端', queue:'队列', workers:'工作进程',
+    channel:'更新通道', interval_hours:'检查间隔（小时）', manifest_url:'清单地址', last_check:'最近检查'
+  };
+  const kvLabel = k => KV_LABELS[k] || k;
+  const kvValue = (k, v) => {
+    if (v === null || v === undefined || v === '') return '—';
+    if (typeof v === 'boolean') return v ? '是' : '否';
+    const KV_ENUM = { unknown:'未知', active:'正常', inactive:'未启用', disabled:'已禁用', enabled:'已启用', healthy:'健康', degraded:'降级', online:'在线', offline:'离线', running:'运行中', stopped:'已停止', error:'异常', ok:'正常', stable:'稳定版', beta:'测试版', nightly:'每日构建', production:'正式版', staging:'预发布' };
+    if (typeof v === 'string' && KV_ENUM[v.toLowerCase()]) return KV_ENUM[v.toLowerCase()];
+    if (/(_at|_time)$/.test(k) && typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(v) && typeof fmtDate === 'function') return fmtDate(v);
+    return String(v);
+  };
+  const KV = (obj) => `<div class="kv">${Object.entries(obj || {}).filter(([k,v])=>typeof v !== 'object' || v === null).slice(0, 24).map(([k,v])=>`<div class="k">${E(kvLabel(k))}</div><div>${E(kvValue(k,v))}</div>`).join('')}</div>`;
   const PRE = (title, obj) => `<details style="margin-top:10px"><summary><b>${E(title)}</b></summary><pre class="code" style="white-space:pre-wrap;max-height:320px;overflow:auto;margin-top:8px">${J(obj)}</pre></details>`;
   const refreshBtn = '<button class="btn sm" onclick="pgReload()">刷新</button>';
   window.pgReload = () => { if (P.cur && P.defs[P.cur]) return pgRender(P.cur); if (typeof REFRESH === 'function') REFRESH(); };
@@ -339,7 +365,7 @@
   define('ops', '系统更新与运行模式', '更新检查、前置检查/应用/确认/回滚、自动更新与系统模式按单功能分页。', [
     { label:'更新状态与检查', render: async el => {
       const [st, auto] = await Promise.all([S('/updates/status'), S('/updates/auto')]);
-      el.innerHTML = `<div class="card"><div class="toolbar"><h3>当前系统版本</h3>${B('检查更新','pgAct(\'POST\',\'/updates/check\',{},\'立即检查可用更新？\',\'检查完成\')')}${B('确认新版本','pgAct(\'POST\',\'/updates/confirm\',{},\'确认当前新系统槽位健康并完成更新？\',\'新版本已确认\')')}${B('刷新状态','pgReload()')}</div>${KV(st)}${PRE('更新状态原始数据',st)}</div><div class="card" style="margin-top:14px"><div class="toolbar"><h3>自动更新策略</h3>${B('编辑自动更新','pgJsonModal(\'自动更新策略\',\'/updates/auto\',\'PUT\',auto)')}</div><pre class="code" style="white-space:pre-wrap">${J(auto)}</pre></div>`;
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>当前系统版本</h3>${B('检查更新','pgAct(\'POST\',\'/updates/check\',{},\'立即检查可用更新？\',\'检查完成\')')}${B('确认新版本','pgAct(\'POST\',\'/updates/confirm\',{},\'确认当前新系统槽位健康并完成更新？\',\'新版本已确认\')')}${B('刷新状态','pgReload()')}</div>${KV(st)}${PRE('更新状态原始数据',st)}</div><div class="card" style="margin-top:14px"><div class="toolbar"><h3>自动更新策略</h3>${B('编辑自动更新','pgJsonModal(\'自动更新策略\',\'/updates/auto\',\'PUT\',auto)')}</div>${KV(auto.config||auto)}${PRE('自动更新策略原始数据',auto)}</div>`;
     }},
     { label:'更新前检查与应用', render: async el => {
       const [active, pre] = await Promise.all([S('/updates/install-jobs/active', {}), Promise.resolve({})]);

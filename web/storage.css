@@ -40,6 +40,8 @@
 .st-health::before{content:"";position:absolute;inset:0 auto 0 0;width:4px;background:var(--status-ok)}
 .st-health.warning::before{background:var(--status-warn)}
 .st-health.critical::before{background:var(--status-critical)}
+.st-health.uninit::before{background:var(--status-info,var(--accent))}
+.st-health.uninit .st-health-icon{background:var(--accent-soft);color:var(--accent)}
 .st-health-top{display:flex;align-items:flex-start;gap:var(--space-3)}
 .st-health-icon{width:42px;height:42px;flex:0 0 42px;border-radius:12px;display:grid;place-items:center;background:var(--status-ok-soft);color:var(--status-ok)}
 .st-health.warning .st-health-icon{background:var(--status-warn-soft);color:var(--status-warn)}

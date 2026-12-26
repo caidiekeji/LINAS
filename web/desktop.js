@@ -302,7 +302,7 @@ function renderDesktopShell() {
     <footer class="os-dock" id="os-dock" aria-label="Dock"></footer>
     <div class="os-launcher hidden" id="os-launcher" role="dialog" aria-modal="true" aria-label="启动器">
       <div class="os-launcher-inner">
-        <div class="os-launcher-search">${osIcon('i-search')}<input id="os-launcher-search" placeholder="搜索应用、设置与文件" autocomplete="off" aria-label="启动器搜索"><kbd>Esc</kbd><button class="os-launcher-close" aria-label="关闭启动器" onclick="osCloseLauncher()">${osIcon('i-close')}</button></div>
+        <div class="os-launcher-search">${osIcon('i-search')}<input id="os-launcher-search" type="search" placeholder="搜索应用、设置与文件" autocomplete="off" aria-label="启动器搜索"><button class="os-launcher-clear hidden" id="os-launcher-clear" type="button" aria-label="清除搜索" title="清除搜索">${osIcon('i-close')}</button></div>
         <div class="os-launcher-body" id="os-launcher-body"></div>
       </div>
     </div>
@@ -337,7 +337,9 @@ function renderDesktopShell() {
   $('#os-cc-btn').onclick = e => { e.stopPropagation(); osTogglePanel('control'); };
   $('#os-alert-btn').onclick = e => { e.stopPropagation(); osTogglePanel('notify'); };
   $('#os-user-btn').onclick = e => { e.stopPropagation(); osTogglePanel('user'); };
-  $('#os-launcher-search').addEventListener('input', () => osRenderLauncher());
+  const syncLauncherClear = () => { const c = $('#os-launcher-clear'); if (c) c.classList.toggle('hidden', !($('#os-launcher-search')?.value || '')); };
+  $('#os-launcher-search').addEventListener('input', () => { syncLauncherClear(); osRenderLauncher(); });
+  $('#os-launcher-clear').addEventListener('click', () => { const i = $('#os-launcher-search'); if (i) { i.value = ''; i.focus(); } syncLauncherClear(); osRenderLauncher(); });
   $('#os-launcher').addEventListener('mousedown', e => { if (e.target.id === 'os-launcher') osCloseLauncher(); });
   $('#os-panel').addEventListener('click', e => e.stopPropagation());
   $('#os-lock-pass').addEventListener('keydown', e => { if (e.key === 'Enter') osUnlock(); });
@@ -964,7 +966,10 @@ function osModal(title, html, opts) {
   if (b.classList.contains('hidden')) OSK._modalPrev = document.activeElement;
   c.className = 'os-modal os-modal--' + osModalSize(html, opts);
   c.innerHTML = `<div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn" type="button" aria-label="关闭" title="关闭" onclick="osCloseModal()"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#i-close"></use></svg></button></div>${html}`; b.classList.remove('hidden');
-  const first = c.querySelector('input,select,textarea,button'); setTimeout(() => first?.focus(), 30);
+  // 打开弹窗时把焦点交给第一个输入框；没有输入框时交给主操作按钮，而不是标题栏的关闭按钮
+  const first = c.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]),select,textarea') || c.querySelector('.form-actions .primary,.form-actions .danger,.modal-foot .primary,.modal-foot .danger');
+  if (!first) c.setAttribute('tabindex','-1');
+  setTimeout(() => { try { (first || c).focus({preventScroll:true}); } catch (_) { (first || c).focus(); } }, 30);
 }
 function osCloseModal() {
   const b = $('#os-modal'); if (!b || b.classList.contains('hidden')) return;
@@ -975,7 +980,7 @@ function osCloseModal() {
 window.osCloseModal = osCloseModal;
 
 /* ---------- Launcher + global search ---------- */
-function osOpenLauncher() { closeMenus(); closePanels(); const l = $('#os-launcher'); if (!l) return; if (l.classList.contains('hidden')) OSK._launcherPrev = document.activeElement; l.classList.remove('hidden'); const inp = $('#os-launcher-search'); if (inp) { inp.value = ''; setTimeout(() => inp.focus(), 30); } osRenderLauncher(); }
+function osOpenLauncher() { closeMenus(); closePanels(); const l = $('#os-launcher'); if (!l) return; if (l.classList.contains('hidden')) OSK._launcherPrev = document.activeElement; l.classList.remove('hidden'); const inp = $('#os-launcher-search'); if (inp) { inp.value = ''; setTimeout(() => inp.focus(), 30); } $('#os-launcher-clear')?.classList.add('hidden'); osRenderLauncher(); }
 function osCloseLauncher() { const l = $('#os-launcher'); if (!l || l.classList.contains('hidden')) return; l.classList.add('hidden'); const prev = OSK._launcherPrev; OSK._launcherPrev = null; if (prev && document.contains(prev)) { try { prev.focus(); } catch (_) {} } }
 window.osOpenLauncher = osOpenLauncher; window.osCloseLauncher = osCloseLauncher;
 window.desktopToggleLauncher = open => open === false ? osCloseLauncher() : osOpenLauncher();

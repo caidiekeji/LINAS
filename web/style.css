@@ -345,9 +345,11 @@ hr.rule{border:0;border-top:1px solid var(--line);margin:var(--space-4) 0}
 .modal-head #modal-title{font-size:var(--text-lg);font-weight:680;color:var(--text-strong);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #modal-body{padding:var(--modal-pad);overflow:auto;min-height:0;flex:1 1 auto}
 .modal-foot{display:flex;align-items:center;justify-content:flex-end;gap:var(--space-2);padding:var(--space-3) var(--modal-pad);border-top:1px solid var(--line);flex:0 0 auto;background:var(--surface-muted)}
-.modal .icon-btn,.os-modal .icon-btn{width:34px;height:34px;min-width:34px;border-radius:9px;flex:0 0 34px;transition:background var(--dur-1) var(--ease-standard),color var(--dur-1) var(--ease-standard),transform var(--dur-1) var(--ease-spring)}
+.modal .icon-btn,.os-modal .icon-btn{width:32px;height:32px;min-width:32px;border-radius:50%;flex:0 0 32px;background:transparent;color:var(--muted);border:0;box-shadow:none;transition:background var(--dur-1) var(--ease-standard),color var(--dur-1) var(--ease-standard),transform var(--dur-1) var(--ease-spring)}
+.modal .icon-btn:hover,.os-modal .icon-btn:hover{background:var(--line-soft);color:var(--text-strong)}
 .modal .icon-btn:active,.os-modal .icon-btn:active{transform:scale(.92)}
-.modal .icon-btn .nav-ico{width:16px;height:16px}
+.modal .icon-btn:focus-visible,.os-modal .icon-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.modal .icon-btn .nav-ico,.os-modal .icon-btn .nav-ico{width:18px;height:18px}
 .modal .table-wrap,.os-modal .table-wrap{max-height:46vh;overflow:auto}
 .modal.modal-xl .table-wrap{max-height:56vh}
 .modal label:first-child,.os-modal label:first-child{margin-top:0}
@@ -408,5 +410,5 @@ input[type=checkbox],input[type=radio]{min-height:0}
 /* 桌面端 osModal 复用同一套弹窗头部语言：去掉控制台 modal-head 的边框与内边距，避免与 os-modal 自身留白叠加 */
 .os-modal .modal-head{margin-bottom:var(--modal-gap);padding:0;border-bottom:0}
 .os-modal .modal-head h3{margin:0}
-.os-modal .modal-head .icon-btn{color:var(--os-muted);background:rgba(var(--glass-rgb),.38)}
-.os-modal .modal-head .icon-btn:hover{color:var(--os-ink);background:rgba(var(--glass-rgb),.62)}
+.os-modal .modal-head .icon-btn{color:var(--os-muted);background:transparent}
+.os-modal .modal-head .icon-btn:hover{color:var(--os-ink);background:var(--line-soft)}

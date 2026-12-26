@@ -153,7 +153,7 @@
   /* ---------- Health summary ---------- */
   function healthInfo(){
     const ov=ST.overview||{}; const pools=ov.pools||[]; const targets=[];
-    if(!ov.zfs?.available) targets.push({level:'critical',text:'ZFS 不可用',section:'pools',filter:'all'});
+    if(!ov.zfs?.available && pools.length) targets.push({level:'critical',text:'ZFS 不可用',section:'pools',filter:'all'});
     let poolRisk=false, poolDegraded=false, capacityWarn=0, capacityCrit=0, smartWarn=0, smartCrit=0, scrubWarn=0;
     for(const p of pools){
       const s=String(p.status||'').toLowerCase();
@@ -179,6 +179,7 @@
     if(smartCrit) targets.push({level:'critical',text:`${smartCrit} 块磁盘 SMART 故障`,section:'disks',filter:'smart'});
     if(smartWarn) targets.push({level:'warning',text:`${smartWarn} 块磁盘 SMART 未知/警告`,section:'disks',filter:'smart'});
     if(scrubWarn) targets.push({level:'warning',text:`${scrubWarn} 个存储池 Scrub 有错误`,section:'pools',filter:'scrub'});
+    if(!pools.length && !targets.length) return {level:'empty',targets};
     const level=targets.some(t=>t.level==='critical')?'critical':targets.length?'warning':'healthy';
     return {level,targets};
   }
@@ -195,9 +196,11 @@
     const ov=ST.overview||{}, pools=ov.pools||[], datasets=ov.datasets||[], disks=ST.disks;
     const used=pools.reduce((a,p)=>a+num(p.alloc_bytes),0), total=pools.reduce((a,p)=>a+num(p.size_bytes),0);
     const pct=pctOf(used,total), h=healthInfo();
-    const label=h.level==='critical'?'严重':h.level==='warning'?'注意':'健康';
-    const sub=h.level==='healthy'?(pools.length?'所有存储池在线，容量与磁盘状态正常':'ZFS 已就绪，尚未创建存储池'):(h.level==='critical'?'存在需要立即处理的存储风险':'存在需要注意的存储项');
-    const reasons=h.targets.length
+    const label=h.level==='critical'?'严重':h.level==='warning'?'注意':h.level==='empty'?'待初始化':'健康';
+    const sub=h.level==='empty'?'尚未创建存储池，选择可用磁盘即可创建第一个存储池':(h.level==='healthy'?(pools.length?'所有存储池在线，容量与磁盘状态正常':'ZFS 已就绪，尚未创建存储池'):(h.level==='critical'?'存在需要立即处理的存储风险':'存在需要注意的存储项'));
+    const reasons=h.level==='empty'
+      ? `<div class="st-reasons"><span class="st-reason-ok">${ico('info')} 尚未创建存储池</span></div>`
+      : h.targets.length
       ? `<div class="st-reasons">${h.targets.slice(0,4).map(t=>`<button type="button" class="st-reason ${t.level}" onclick="stJump(${js(t.section)},${js(t.filter)})">${ico(t.level==='critical'?'alert-circle':'alert-triangle')}<span>${esc(t.text)}</span></button>`).join('')}${h.targets.length>4?`<span class="st-reason-more">另有 ${h.targets.length-4} 项</span>`:''}</div>`
       : `<div class="st-reasons"><span class="st-reason-ok">${ico('shield')} 无活动风险</span></div>`;
     const online=pools.filter(p=>String(p.status||'').toLowerCase()==='online').length;
@@ -206,13 +209,13 @@
     const smartBad=disks.filter(d=>{const hh=ST.healthMap.get(d.device||('\/dev\/'+d.name))||{}; return ['unknown','warning','failed'].includes(String(hh.state||'unknown').toLowerCase());}).length;
     const active=Object.values(ST.scrub).filter(s=>s&&s.running).length;
     return `<div class="st-hero">
-      <section class="st-glass st-health ${h.level}" aria-label="存储健康摘要">
+      <section class="st-glass st-health ${h.level==='empty'?'uninit':h.level}" aria-label="存储健康摘要">
         <div class="st-health-top">
-          <span class="st-health-icon">${ico(h.level==='critical'?'alert-circle':h.level==='warning'?'alert-triangle':'shield')}</span>
+          <span class="st-health-icon">${ico(h.level==='empty'?'hard-drive':h.level==='critical'?'alert-circle':h.level==='warning'?'alert-triangle':'shield')}</span>
           <div><div class="st-eyebrow">存储健康</div><h2>${label}</h2><p>${sub}</p></div>
         </div>
         ${reasons}
-        <div class="st-health-meta"><span>${ico('database')} ZFS ${ov.zfs?.available?esc(ov.zfs.version||'可用'):'不可用'}</span><span>${ico('layers')} ${online}/${pools.length} 个池在线</span></div>
+        <div class="st-health-meta"><span>${ico('database')} ZFS ${ov.zfs?.available?esc(ov.zfs.version||'可用'):(pools.length?'不可用':'尚未初始化')}</span><span>${ico('layers')} ${online}/${pools.length} 个池在线</span></div>
       </section>
       <section class="st-glass st-cap-card" aria-label="总容量">
         <div class="st-eyebrow">总容量</div>

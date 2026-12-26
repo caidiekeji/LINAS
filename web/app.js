@@ -547,7 +547,7 @@ function renderShell() {
     <div class="brand"><div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M6 8.5 16 3l10 5.5v15L16 29 6 23.5z" stroke="currentColor" stroke-width="1.8"/><path d="M11 12.5h10M11 17h10M11 21.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="23" cy="21.5" r="1.5" fill="currentColor"/></svg></div><div><b>LINAS</b><div class="sub">NAS 管理台</div></div><button class="btn sm mobile-close" style="margin-left:auto" onclick="toggleMobileNav(false)">完成</button></div>
     <nav id="nav">${NAV.map(([k,l]) => k==='section' ? `<div class="nav-sep">${l}</div>` : `<button class="nav-item" data-k="${k}" onclick="go('${k}')"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#${NAV_ICONS[k]||'i-grid'}"></use></svg><span>${l}</span></button>`).join('')}</nav>
     <div class="side-foot"><button class="account-link" onclick="go('account')"><span class="account-dot">${esc((ME.user?.display_name||ME.user?.username||'?').slice(0,1).toUpperCase())}</span><span>${esc(ME.user?.display_name||ME.user?.username||'')}<small>${esc(role)} · 个人账户</small></span></button><div style="margin-top:8px"><button class="btn sm" onclick="logout()">退出登录</button></div></div>
-  </aside><div class="nav-backdrop" id="nav-backdrop" onclick="toggleMobileNav(false)"></div><nav class="mobile-tabs" aria-label="移动端导航">${[['dashboard','i-home','概览'],['files','i-folder','文件'],['storage','i-hard-drive','存储'],['apps','i-container','应用'],['__more','i-menu','更多']].map(([k,ico,l])=>`<button class="mobile-tab${k==='__more'?'':''}" data-k="${k}" ${k==='__more'?'aria-expanded="false" aria-controls="nav"':''} onclick="${k==='__more'?'toggleMobileNav(true)':`go('${k}')`}"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#${ico}"></use></svg><span>${l}</span></button>`).join('')}</nav><main class="main"><div class="maint-banner hidden" id="maint-banner" role="status" aria-live="polite"></div><div class="topbar"><h2 id="page-title">仪表盘</h2><div class="actions"><button class="user-chip" onclick="go('account')" title="打开个人账户">${esc(ME.user?.display_name||ME.user?.username||'')}</button><button class="btn sm" onclick="reload()">刷新</button><button class="btn sm" onclick="renderChangePassword(false)">修改密码</button></div></div><div id="page"></div></main></div>`;
+  </aside><div class="nav-backdrop" id="nav-backdrop" onclick="toggleMobileNav(false)"></div><nav class="mobile-tabs" aria-label="移动端导航">${[['dashboard','i-home','概览'],['files','i-folder','文件'],['storage','i-hard-drive','存储'],['apps','i-container','应用'],['__more','i-menu','更多']].map(([k,ico,l])=>`<button class="mobile-tab${k==='__more'?'':''}" data-k="${k}" ${k==='__more'?'aria-expanded="false" aria-controls="nav"':''} onclick="${k==='__more'?'toggleMobileNav(true)':`go('${k}')`}"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#${ico}"></use></svg><span>${l}</span></button>`).join('')}</nav><main class="main"><div class="maint-banner hidden" id="maint-banner" role="status" aria-live="polite"></div><div class="topbar"><h2 id="page-title">仪表盘</h2><div class="actions"><button class="user-chip" onclick="go('account')" title="打开个人账户">${esc(ME.user?.display_name||ME.user?.username||'')}</button><button class="btn sm" data-global-refresh onclick="reload()">刷新</button><button class="btn sm" onclick="renderChangePassword(false)">修改密码</button></div></div><div id="page"></div></main></div>`;
   if(matchMedia('(max-width:860px)').matches) $('.side')?.setAttribute('aria-hidden','true');
   const k = ((location.hash||'').replace(/^#\/?/,'').split('/')[0]) || 'dashboard';
   go(k==='media' ? 'videos' : (NAV.some(x=>x[0]===k) ? k : 'dashboard'));
@@ -592,6 +592,13 @@ window.go = (k) => {
   $('#page').innerHTML = '<div class="empty">加载中…</div>';
   const fn = VIEWS[k]; if(fn) fn().catch(e=>{ $('#page').innerHTML=`<div class="card"><div class="empty">加载失败：${esc(e.message)}</div></div>`; if(e.status===401) showLogin(); });
 };
+/* 浏览器前进/后退：hash 变化时同步切换控制台页面（go() 自己写 hash 时值为相同，不会重复触发） */
+window.addEventListener('hashchange', () => {
+  if (DESKTOP || !ME || typeof CURRENT === 'undefined' || !CURRENT) return;
+  const k = ((location.hash||'').replace(/^#\/?/,'').split('/')[0]) || 'dashboard';
+  if (k === CURRENT || !NAV.some(x=>x[0]===k) || !VIEWS[k]) return;
+  window.go(k);
+});
 function header(title, actions='') { const acct = APP_MODE && APP_LABEL ? `${['photos','music'].includes(APP_MODE)?`<button class="btn sm" onclick="showAppLibraries()">媒体库</button>`:''}<span class="app-account-name" title="应用独立账户">${esc(ME?.user?.display_name||ME?.user?.username||'')}</span>${(ME?.capabilities||[]).includes('app.users.manage')?`<button class="btn sm" onclick="showAppAccounts()">应用账户</button>`:''}<button class="btn sm" onclick="logout()">退出</button>` : ''; return `<div class="topbar"><h2>${esc(title)}</h2><div class="actions">${acct}${actions}</div></div>`; }
 function table(cols, rows, empty='暂无数据') {
   if(!rows.length) return `<div class="empty">${esc(empty)}</div>`;
@@ -605,11 +612,14 @@ function setView(html, refresh) {
     const shellActions=shellBar.querySelector('.actions');
     const pageActions=pageBar.querySelector('.actions');
     shellActions?.querySelectorAll('.page-action').forEach(el=>el.remove());
+    let pageHasRefresh = false;
     if(shellActions && pageActions){
       const frag=document.createDocumentFragment();
-      [...pageActions.children].forEach(el=>{ el.classList.add('page-action'); frag.appendChild(el); });
+      [...pageActions.children].forEach(el=>{ if(/刷新/.test(el.textContent||'')) pageHasRefresh = true; el.classList.add('page-action'); frag.appendChild(el); });
       shellActions.insertBefore(frag, shellActions.firstChild);
     }
+    /* 页面自带“刷新”时隐藏全局刷新，避免同一排出现两个刷新按钮 */
+    shellActions?.querySelector('[data-global-refresh]')?.classList.toggle('hidden', pageHasRefresh);
     pageBar.remove();
   }
   REFRESH=refresh; if(refresh) refresh();
@@ -653,7 +663,7 @@ async function loadAlerts() {
   const r=await api('/alerts'); $('#alerts-page').innerHTML = table(['级别','状态','摘要','资源','次数','最近发生','操作'], (r.items||[]).map(a=>[
     stateTag(a.severity), stateTag(a.state), esc(a.summary), `<span class="code">${esc(a.resource_type)}/${esc(a.resource_id)}</span>`, a.occurrence_count, fmtDate(a.last_seen_at),
     `<div class="row-actions">${a.state==='active'?`<button class="btn sm" onclick="alertAck(${js(a.id)})">确认</button>`:''}${a.state!=='resolved'?`<button class="btn sm" onclick="alertResolve(${js(a.id)})">解决</button>`:''}</div>`
-  ]), '暂无告警');
+  ]), '当前没有告警，系统运行正常');
 }
 window.loadAlerts=loadAlerts;
 window.alertAck=async id=>{try{await api('/alerts/'+id+'/ack',{method:'POST'});toast('已确认','ok');loadAlerts()}catch(e){showErr(e)}};

@@ -232,3 +232,34 @@ input[type="text"]:focus,input[type="search"]:focus,input[type="password"]:focus
 .os-launcher-search:focus-within,.os-settings-search:focus-within,.phx-search:focus-within{
   outline:none!important;
 }
+/* 搜索框内的输入框永远是“透明内芯”：外框由搜索容器统一提供，避免出现双层边框/白底内嵌矩形 */
+.os-launcher-search input,.os-launcher-search input:hover,.os-launcher-search input:focus,.os-launcher-search input:focus-visible,
+.os-settings-search input,.os-settings-search input:hover,.os-settings-search input:focus,.os-settings-search input:focus-visible{
+  background:transparent!important;
+  border:0!important;
+  border-radius:0!important;
+  box-shadow:none!important;
+  outline:none!important;
+  padding:0!important;
+  height:100%!important;
+  min-height:0!important;
+}
+.os-launcher-search:focus-within>.os-icon,.os-settings-search:focus-within>.os-icon{color:var(--os-ink)}
+
+/* ---------- 移动端：设置窗口单列布局（覆盖桌面端 226px 固定侧栏） ---------- */
+@media (max-width: 768px){
+  .os-settings.fn-settings{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+  .fn-settings .os-settings-side{padding:var(--space-2) 10px;gap:6px;border-right:0;border-bottom:1px solid var(--os-hair);max-height:44vh;overflow:auto}
+  .fn-settings .os-settings-nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;padding:2px 0;overflow:visible}
+  .fn-settings .fn-nav-group{display:contents}
+  .fn-settings .fn-nav-sep{display:none}
+  .fn-settings .os-settings-nav-btn{min-height:40px;padding:8px 8px;gap:6px;justify-content:flex-start}
+  .fn-settings .os-settings-nav-btn>span{flex:0 0 auto}
+  .fn-settings .os-settings-nav-btn b{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .fn-settings .os-settings-nav-btn.active::before{display:none}
+  .fn-settings .os-settings-main{padding:14px var(--space-3) 0;min-width:0;max-width:100%}
+  .fn-settings .os-settings-scroll{padding:2px 2px 96px 2px}
+  .fn-settings .fn-grid-3,.fn-settings .fn-stats{grid-template-columns:1fr}
+  .fn-settings .fn-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .fn-settings .os-settings-wallpapers{grid-template-columns:repeat(2,1fr)}
+}
