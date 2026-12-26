@@ -93,6 +93,70 @@
   --transition-fast:150ms ease-out;
   --transition-base:200ms ease-out;
 
+  /* Motion scale: 不同组件按语义选用不同曲线与时长，禁止统一缓动 */
+  --ease-out:cubic-bezier(.22,1,.36,1);        /* 弹窗、面板等大块元素进出 */
+  --ease-standard:cubic-bezier(.4,0,.2,1);     /* 颜色、背景、边框等轻量过渡 */
+  --ease-spring:cubic-bezier(.34,1.4,.64,1);   /* 开关、按压等带轻微回弹的反馈 */
+  --dur-1:120ms;
+  --dur-2:180ms;
+  --dur-3:240ms;
+  --dur-4:340ms;
+
+  /* Dialog proportions: 按内容复杂度选尺寸，不再一律 720px */
+  --modal-w-sm:420px;   /* 确认、单行输入 */
+  --modal-w-md:600px;   /* 常规表单 */
+  --modal-w-lg:800px;   /* 多栏表单、代码、日志 */
+  --modal-w-xl:1040px;  /* 多列表格、向导、JSON 编辑器 */
+  --modal-pad:var(--space-5);
+  --modal-gap:var(--space-4);
+  --modal-radius:var(--os-r-panel);
+  --modal-max-h:88vh;
+  --modal-max-h-wide:90vh;
+
+  /* Layering */
+  --z-reminder:80;
+  --z-launcher:90;
+  --z-modal:100;
+  --z-toast:120;
+  --z-sheet:150;
+  --z-switcher:160;
+
+  /* Legacy color aliases (补齐历史页面引用，避免 var() 失效) */
+  --c-black-a25:rgba(0,0,0,.25);
+  --c-rgb-14-24-34-a05:rgba(14,24,34,.05);
+  --c-rgb-14-24-34-a12:rgba(14,24,34,.12);
+  --c-rgb-14-26-38-a16:rgba(14,26,38,.16);
+  --c-rgb-15-23-32-a1:rgba(15,23,32,.1);
+  --c-rgb-15-23-32-a12:rgba(15,23,32,.12);
+  --c-rgb-15-23-32-a14:rgba(15,23,32,.14);
+  --c-rgb-15-23-32-a16:rgba(15,23,32,.16);
+  --c-rgb-15-23-32-a18:rgba(15,23,32,.18);
+  --c-rgb-15-23-32-a2:rgba(15,23,32,.2);
+  --c-rgb-15-23-32-a22:rgba(15,23,32,.22);
+  --c-rgb-15-23-32-a25:rgba(15,23,32,.25);
+  --c-rgb-15-99-196-a12:rgba(15,99,196,.12);
+  --c-rgb-18-35-54-a22:rgba(18,35,54,.22);
+  --c-rgb-18-35-54-a38:rgba(18,35,54,.38);
+  --c-rgb-18-35-54-a42:rgba(18,35,54,.42);
+  --c-rgb-220-230-240-a85:rgba(220,230,240,.85);
+  --c-rgb-220-230-240-a9:rgba(220,230,240,.09);
+  --c-rgb-238-244-240-a92:rgba(238,244,240,.92);
+  --c-rgb-243-247-251-a88:rgba(243,247,251,.88);
+  --c-rgb-31-95-168-a12:rgba(31,95,168,.12);
+  --c-rgb-8-18-30-a55:rgba(8,18,30,.55);
+  --primary:var(--accent);
+  --danger:var(--red);
+  --success:var(--green);
+  --warning:var(--amber);
+  --card:var(--surface-solid);
+  --text-muted:var(--text-subtle);
+  --c-brand:var(--accent);
+  --c-accent:var(--accent);
+  --os-line:var(--line);
+  --os-card:var(--c-white);
+  --c-warning:var(--amber);
+  --border-subtle:var(--line-soft);
+
   /* Semantic status aliases */
   --status-ok:var(--green);
   --status-ok-soft:var(--green-soft);

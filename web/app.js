@@ -150,11 +150,27 @@ function trapTab(e, root) {
   if (e.shiftKey && (active === first || !root.contains(active))) { e.preventDefault(); last.focus(); }
   else if (!e.shiftKey && (active === last || !root.contains(active))) { e.preventDefault(); first.focus(); }
 }
-function modal(title, html) {
+/* 弹窗比例：按内容自动归类（sm 确认 / md 常规表单 / lg 多栏表单·代码·表格 / xl 宽表格·向导），可用 opts.size 或内嵌 data-modal-size 覆盖 */
+function modalSize(html, opts) {
+  if (opts && ['sm','md','lg','xl'].includes(opts.size)) return opts.size;
+  const h = String(html || '');
+  const explicit = (h.match(/data-modal-size="(sm|md|lg|xl)"/) || [])[1];
+  if (explicit) return explicit;
+  if (/<table\b/.test(h)) return (h.match(/<th\b/g) || []).length >= 5 ? 'xl' : 'lg';
+  if (/vm-wizard/.test(h)) return 'xl';
+  if (/<pre\b/.test(h) || /<textarea\b/.test(h)) return 'lg';
+  const labels = (h.match(/<label\b/g) || []).length;
+  if (labels >= 4) return 'lg';
+  if (h.length < 360 && labels <= 1 && !/<select\b|<table\b|<pre\b|<textarea\b/.test(h)) return 'sm';
+  return 'md';
+}
+function modal(title, html, opts) {
   const backdrop = $('#modal'), titleEl = $('#modal-title'), body = $('#modal-body');
   if (!backdrop || !titleEl || !body) return;
   if (backdrop.classList.contains('hidden')) _linasModalPrev = document.activeElement;
-  titleEl.textContent = title; body.innerHTML = html; backdrop.classList.remove('hidden');
+  const card = backdrop.querySelector('.modal');
+  if (card) { card.classList.remove('modal-sm','modal-md','modal-lg','modal-xl'); card.classList.add('modal-' + modalSize(html, opts)); }
+  titleEl.textContent = title; body.innerHTML = html; body.scrollTop = 0; backdrop.classList.remove('hidden');
   associateLabels(body);
   requestAnimationFrame(() => {
     const headBtn = backdrop.querySelector('.modal-head button');

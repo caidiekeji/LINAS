@@ -105,13 +105,13 @@
 
     const hero = `<div class="fn-grid-hero">
       <section class="fn-card fn-device-card" style="--i:0">
-        <div class="fn-card-head"><div><p class="fn-card-title" style="margin-bottom:4px">${osIcon('i-monitor')}设备信息</p><div class="fn-device-name">${esc(hostName)}</div></div><span class="fn-device-mark">${osIcon('i-server')}</span></div>
-        <div><p class="fn-card-title" style="margin-bottom:4px">设备 ID</p><div class="fn-device-id">${esc(hw.device_id || '未读取到 /etc/machine-id')}</div></div>
+        <div class="fn-card-head"><div><p class="fn-card-title" style="margin-bottom:var(--space-1)">${osIcon('i-monitor')}设备信息</p><div class="fn-device-name">${esc(hostName)}</div></div><span class="fn-device-mark">${osIcon('i-server')}</span></div>
+        <div><p class="fn-card-title" style="margin-bottom:var(--space-1)">设备 ID</p><div class="fn-device-id">${esc(hw.device_id || '未读取到 /etc/machine-id')}</div></div>
       </section>
       <section class="fn-card" style="--i:1">
         <p class="fn-card-title">${osIcon('i-layers')}系统版本</p>
         <div class="fn-version">LINAS ${esc(version)}</div>
-        <div class="fn-kv" style="margin-top:8px">
+        <div class="fn-kv" style="margin-top:var(--space-2)">
           ${kvRow('内核版本', esc(dash?.kernel || '—'), 'mono')}
           ${kvRow('本次运行时间', esc(m.uptime_secs != null ? fmtUptime(m.uptime_secs) : '—'))}
         </div>
@@ -248,7 +248,7 @@
       serviceCard = `<section class="fn-card" style="--i:0">
         <div class="fn-card-head"><div><h3>SSH 服务</h3><p>控制远程终端与 SFTP 文件传输；修改后立即校验配置并重载 sshd。</p></div>${pill(s.enabled ? '已启用' : '已关闭', s.enabled ? 'ok' : '')}</div>
         <div class="fn-svc"><span class="fn-svc-ico">${osIcon('i-terminal')}</span><div class="fn-svc-text"><b>启用 SSH 服务</b><span>服务状态 ${esc(s.service_state || 'unknown')} · 配置文件 ${esc(s.config_path || '/etc/ssh/sshd_config.d/linas.conf')}</span></div><div class="fn-svc-side">${osSettingsSwitch(!!s.enabled, '启用 SSH 服务', `fnSshSave({enabled:${!s.enabled}})`)}</div></div>
-        <div class="fn-svc"><span class="fn-svc-ico">${osIcon('i-hash')}</span><div class="fn-svc-text"><b>监听端口</b><span>默认 22；不能与 Web 管理端和媒体应用端口冲突。</span></div><div class="fn-svc-side"><input id="fn-ssh-port" type="number" min="1" max="65535" step="1" value="${esc(s.port ?? 22)}" aria-label="SSH 端口" style="width:96px;height:34px;padding:0 10px;border-radius:10px;border:1px solid var(--field-border);background:var(--surface-solid);color:var(--fn-ink);font:600 12.5px/1 inherit"><button class="os-btn sm primary" onclick="fnSshSave({port:Number(document.querySelector('#fn-ssh-port').value)})">保存端口</button></div></div>
+        <div class="fn-svc"><span class="fn-svc-ico">${osIcon('i-hash')}</span><div class="fn-svc-text"><b>监听端口</b><span>默认 22；不能与 Web 管理端和媒体应用端口冲突。</span></div><div class="fn-svc-side"><input id="fn-ssh-port" type="number" min="1" max="65535" step="1" value="${esc(s.port ?? 22)}" aria-label="SSH 端口" class="fn-num lg"><button class="os-btn sm primary" onclick="fnSshSave({port:Number(document.querySelector('#fn-ssh-port').value)})">保存端口</button></div></div>
         <div class="fn-svc"><span class="fn-svc-ico">${osIcon('i-key')}</span><div class="fn-svc-text"><b>密码登录</b><span>关闭后仅允许 SSH 公钥登录，建议保持关闭并配合密钥使用。</span></div><div class="fn-svc-side">${osSettingsSwitch(!!s.password_authentication, 'SSH 密码登录', `fnSshSave({password_authentication:${!s.password_authentication}})`)}</div></div>
       </section>`;
     } else {
@@ -332,7 +332,7 @@
           ${kvRow('主机防火墙', fw.active ? pill('运行中', 'ok') : fw.configured ? pill('已配置未运行', 'warn') : pill('未配置'))}
           ${kvRow('HTTPS 证书到期', certText)}
         </div>
-        <div class="fn-row-actions" style="justify-content:flex-start;margin-top:10px"><button class="os-btn sm" onclick="osOpen('network')">防火墙与网络</button><button class="os-btn sm" onclick="osSetSettingsPane('ssh')">SSH 设置</button><button class="os-btn sm" onclick="osOpen('audit')">审计日志</button></div>
+        <div class="fn-row-actions" style="justify-content:flex-start;margin-top:var(--space-3)"><button class="os-btn sm" onclick="osOpen('network')">防火墙与网络</button><button class="os-btn sm" onclick="osSetSettingsPane('ssh')">SSH 设置</button><button class="os-btn sm" onclick="osOpen('audit')">审计日志</button></div>
       </section>`;
 
       const checksCard = `<section class="fn-card" style="--i:2"><div class="fn-card-head"><div><h3>安全防护检查</h3><p>来自 /security/overview 的实时检查结果。</p></div></div>${checks}</section>`;
@@ -506,7 +506,7 @@
       const batteryRing = `<div class="fn-ring${batteryTone}" style="--pct:${pct == null ? 0 : clampPct(pct)}" role="img" aria-label="UPS 电量 ${pct == null ? '未知' : pct + '%'}"><div class="fn-ring-in"><b>${pct == null ? '—' : `${pct}%`}</b><small>电量</small></div></div>`;
       return `<section class="fn-card" style="--i:${i}">
         <div class="fn-card-head"><div><h3>${esc(u.name || u.id)}</h3><p>${esc(String(u.source || 'sysfs').toUpperCase())}${u.nut_name ? ` · NUT ${esc(u.nut_name)}${u.nut_driver ? `（${esc(u.nut_driver)}）` : ''}` : ` · ${esc(u.sysfs_path || '')}`}</p></div><div class="fn-pill-row">${pill(stateTxt, stateCls)}${u.error ? pill('读取异常', 'err') : ''}</div></div>
-        <div class="fn-meter" style="margin-bottom:10px">${batteryRing}
+        <div class="fn-meter" style="margin-bottom:var(--space-3)">${batteryRing}
           <div class="fn-legend">
             <div class="fn-legend-row"><i class="${online ? '' : 'err'}"></i><span>供电状态</span><b>${online ? '市电在线' : offline ? '电池供电中' : '无法判定'}</b></div>
             <div class="fn-legend-row"><i class="dim"></i><span>预计续航</span><b>${esc(duration(u.runtime_seconds))}</b></div>
@@ -515,15 +515,15 @@
         </div>
         <div class="fn-kv">
           ${kvRow('市电中断后自动关机', canCfg ? osSettingsSwitch(!!u.shutdown_on_battery, '市电中断后自动关机', `fnUpsPolicy(${js(u.id)},{shutdown_on_battery:${!u.shutdown_on_battery}})`) : (u.shutdown_on_battery ? '已开启' : '已关闭'))}
-          ${kvRow('延迟关机（分钟）', canCfg ? `<input id="fn-ups-min-${esc(u.id)}" type="number" min="1" max="1440" value="${esc(u.shutdown_after_minutes ?? 5)}" aria-label="延迟关机分钟" style="width:88px;height:30px;padding:0 8px;border-radius:8px;border:1px solid var(--field-border);background:var(--surface-solid);color:var(--fn-ink);font:600 12px/1 inherit;text-align:right">` : esc(u.shutdown_after_minutes ?? '—'))}
-          ${kvRow('电量低于（%）关机', canCfg ? `<input id="fn-ups-pct-${esc(u.id)}" type="number" min="5" max="95" value="${esc(u.shutdown_at_percent ?? 30)}" aria-label="低电量关机百分比" style="width:88px;height:30px;padding:0 8px;border-radius:8px;border:1px solid var(--field-border);background:var(--surface-solid);color:var(--fn-ink);font:600 12px/1 inherit;text-align:right">` : esc(u.shutdown_at_percent ?? '—'))}
+          ${kvRow('延迟关机（分钟）', canCfg ? `<input id="fn-ups-min-${esc(u.id)}" type="number" min="1" max="1440" value="${esc(u.shutdown_after_minutes ?? 5)}" aria-label="延迟关机分钟" class="fn-num">` : esc(u.shutdown_after_minutes ?? '—'))}
+          ${kvRow('电量低于（%）关机', canCfg ? `<input id="fn-ups-pct-${esc(u.id)}" type="number" min="5" max="95" value="${esc(u.shutdown_at_percent ?? 30)}" aria-label="低电量关机百分比" class="fn-num">` : esc(u.shutdown_at_percent ?? '—'))}
           ${kvRow('当前决策', u.would_shutdown ? pill('满足关机条件', 'err') : pill('保持运行', 'ok'))}
           ${kvRow('决策说明', esc(u.decision_reason || '—'), 'dim')}
           ${u.last_event_at ? kvRow('最近事件', esc(fmtDate(u.last_event_at))) : ''}
           ${u.last_action ? kvRow('最近动作', esc(u.last_action), 'dim') : ''}
           ${u.on_battery_since ? kvRow('电池供电开始', esc(fmtDate(u.on_battery_since))) : ''}
         </div>
-        ${canCfg ? `<div class="fn-row-actions" style="margin-top:10px;justify-content:flex-start">
+        ${canCfg ? `<div class="fn-row-actions" style="margin-top:var(--space-3);justify-content:flex-start">
           <button class="os-btn sm primary" onclick="fnUpsApply(${js(u.id)})">保存策略</button>
           <button class="os-btn sm" onclick="fnUpsTest(${js(u.id)})">${osIcon('i-activity')}断电演练</button>
           <button class="os-btn sm" onclick="osOpen('hardware')">设备管理</button>
@@ -586,7 +586,7 @@
         ${kvRow('直连状态', `${ra?.direct?.upnp ? pill('UPnP 就绪', 'ok') : pill('UPnP 不可用')} ${ra?.direct?.ddns ? pill('DDNS 就绪', 'ok') : pill('DDNS 未配置')}`)}
         ${kvRow('中继公钥', ra?.public_key ? `<span class="mono" style="font-size:11px;overflow-wrap:anywhere">${esc(ra.public_key)}</span>` : '未生成')}
       </div>
-      <div class="fn-row-actions" style="justify-content:flex-start;margin-top:10px"><button class="os-btn sm" onclick="${osCan(['network.manage']) ? `osOpen('remote')` : ''}" ${osCan(['network.manage']) ? '' : 'disabled'}>修改中继配置</button></div>
+      <div class="fn-row-actions" style="justify-content:flex-start;margin-top:var(--space-3)"><button class="os-btn sm" onclick="${osCan(['network.manage']) ? `osOpen('remote')` : ''}" ${osCan(['network.manage']) ? '' : 'disabled'}>修改中继配置</button></div>
     </section>`;
     let ddnsBody;
     if (aux.ddnsError) ddnsBody = `<div class="os-empty">${esc(aux.ddnsError)}</div>`;
@@ -627,7 +627,7 @@
       { id:'hardware', name:'硬件与电源', icon:'i-cpu', desc:'加速器、风扇与 UPS', tone:'warn' },
       { id:'logs', name:'日志与运维', icon:'i-terminal', desc:'系统日志与诊断', tone:'' }
     ];
-    const grid = `<div class="fn-app-grid" style="margin-bottom:12px">${entries.map((e, i) => {
+    const grid = `<div class="fn-app-grid" style="margin-bottom:var(--space-3)">${entries.map((e, i) => {
       const app = (typeof osApp === 'function' ? osApp(e.id) : null);
       const allowed = app ? osAllowed(app) : true;
       return `<button class="fn-app-card" style="--i:${i}" data-tone="${e.tone}" ${allowed ? `onclick="osOpen(${js(e.id)})"` : 'disabled aria-disabled="true" title="当前账户无权限"'}>

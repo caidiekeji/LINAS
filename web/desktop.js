@@ -943,9 +943,21 @@ function osDesktopContext(e) {
     {label:'打开帮助', icon:'i-help-circle', action:()=>osOpen('help')}
   ]);
 }
-function osModal(title, html) {
+/* 桌面端弹窗比例：sm 380 / md 480 / lg 680 / xl 860，按内容自动归类，可用 opts.size 覆盖 */
+function osModalSize(html, opts) {
+  if (opts && ['sm','md','lg','xl'].includes(opts.size)) return opts.size;
+  const h = String(html || '');
+  const explicit = (h.match(/data-modal-size="(sm|md|lg|xl)"/) || [])[1];
+  if (explicit) return explicit;
+  if (/os-picker-grid|<table\b/.test(h) || /<pre\b|<textarea\b/.test(h)) return 'lg';
+  if ((h.match(/<label\b/g) || []).length >= 4) return 'lg';
+  if (h.length < 280 && !/<input\b|<select\b/.test(h)) return 'sm';
+  return 'md';
+}
+function osModal(title, html, opts) {
   const b = $('#os-modal'), c = $('#os-modal-card'); if (!b || !c) return;
   if (b.classList.contains('hidden')) OSK._modalPrev = document.activeElement;
+  c.className = 'os-modal os-modal--' + osModalSize(html, opts);
   c.innerHTML = `<div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn" type="button" aria-label="关闭" title="关闭" onclick="osCloseModal()"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#i-close"></use></svg></button></div>${html}`; b.classList.remove('hidden');
   const first = c.querySelector('input,select,textarea,button'); setTimeout(() => first?.focus(), 30);
 }
