@@ -27,7 +27,8 @@
       "acl",
       "targetcli-fb",
       "nut-server",
-      "duperemove"
+      "duperemove",
+      "efibootmgr"
     ],
     "features": {
       "docker": false,

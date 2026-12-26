@@ -66,6 +66,9 @@ pub struct Preferences {
     pub theme: String,
     pub reduce_motion: bool,
     pub page_size: i64,
+    /// 用户已明确跳过首次存储池向导；服务器持久化，避免不同浏览器重复弹出。
+    #[serde(default)]
+    pub storage_setup_skipped: bool,
 }
 
 impl Default for Preferences {
@@ -76,6 +79,7 @@ impl Default for Preferences {
             theme: "system".into(),
             reduce_motion: false,
             page_size: 50,
+            storage_setup_skipped: false,
         }
     }
 }
@@ -170,6 +174,9 @@ async fn load_preferences(pool: &SqlitePool, user_id: &str) -> Result<Preference
                 && matches!(page_size, 20 | 50 | 100)
             {
                 prefs.page_size = page_size;
+            }
+            if let Some(skipped) = map.get("storage_setup_skipped").and_then(Value::as_bool) {
+                prefs.storage_setup_skipped = skipped;
             }
         }
     }
@@ -426,6 +433,8 @@ pub struct UpdatePreferencesReq {
     pub theme: String,
     pub reduce_motion: bool,
     pub page_size: i64,
+    #[serde(default)]
+    pub storage_setup_skipped: Option<bool>,
 }
 
 async fn upsert_setting_tx(
@@ -477,20 +486,23 @@ pub async fn update_preferences(
     let Json(body) = payload.map_err(|_| {
         ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
     })?;
-    let new_prefs = Preferences {
-        locale: body.locale,
-        timezone: body.timezone,
-        theme: body.theme,
-        reduce_motion: body.reduce_motion,
-        page_size: body.page_size,
-    };
-    validate_preferences(&new_prefs, trace_id)?;
     let old_prefs = load_preferences(&state.pool, &ctx.user.id)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "load old preferences failed");
             ApiError::internal(trace_id)
         })?;
+    let new_prefs = Preferences {
+        locale: body.locale,
+        timezone: body.timezone,
+        theme: body.theme,
+        reduce_motion: body.reduce_motion,
+        page_size: body.page_size,
+        storage_setup_skipped: body
+            .storage_setup_skipped
+            .unwrap_or(old_prefs.storage_setup_skipped),
+    };
+    validate_preferences(&new_prefs, trace_id)?;
     let _guard = state.audit_lock.lock().await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin preferences update failed");
@@ -537,7 +549,8 @@ pub async fn update_preferences(
     let prefs_json = serde_json::to_string(&json!({
         "theme": new_prefs.theme,
         "reduce_motion": new_prefs.reduce_motion,
-        "page_size": new_prefs.page_size
+        "page_size": new_prefs.page_size,
+        "storage_setup_skipped": new_prefs.storage_setup_skipped
     }))
     .map_err(|e| {
         tracing::error!(error = %e, "serialize preferences failed");

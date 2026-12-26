@@ -302,7 +302,10 @@ async function enterApp() {
   if(ME.mfa_enrollment_required) return renderEnrollMfa();
   if(!APP_MODE && window._LINAS_SETUP && window._LINAS_SETUP.storage_ready !== true) {
     try { const st = await api('/setup/status', {noAuthRedirect:true}); window._LINAS_SETUP = {...window._LINAS_SETUP, ...st}; } catch(_) { /* keep last known setup state */ }
-    if(window._LINAS_SETUP.storage_ready === false && !sessionStorage.getItem('linas.storage.skip') && (ME.capabilities || []).includes('storage.manage')) return renderStorageSetup();
+    if(window._LINAS_SETUP.storage_ready === false && (ME.capabilities || []).includes('storage.manage')) {
+      try { window._LINAS_PREFS = (await api('/account/preferences', {noAuthRedirect:true})).preferences || {}; } catch(_) { window._LINAS_PREFS = null; }
+      if(!storageSetupSkipped()) return renderStorageSetup();
+    }
   }
   renderShell();
   if(!APP_MODE) initAccountPreferences();
@@ -526,9 +529,31 @@ function renderStorageDone(r) {
   panel.innerHTML = `<div class="setup-done"><span class="setup-done-icon">${setupSvg('i-check-circle')}</span><h2>存储池已就绪</h2><p>${esc(r.name)} · ${esc(t.name)} · ${count} 块磁盘</p><div class="setup-done-grid"><div><span>存储池</span><b>${esc(r.name)}</b></div><div><span>主数据集</span><b>${esc(r.dataset_id || 'main')}</b></div><div><span>挂载路径</span><b>${esc(r.mount_path || ('/mnt/'+r.name+'/main'))}</b></div><div><span>状态</span><b>${esc(r.status || 'online')}</b></div></div><div class="setup-actions"><button class="btn primary" onclick="finishStorageSetup()">进入 LINAS</button></div></div>`;
 }
 window.finishStorageSetup = () => { sessionStorage.removeItem('linas.storage.skip'); window._LINAS_SETUP = {...(window._LINAS_SETUP||{}), storage_ready:true}; renderShell(); };
-window.skipStorageSetup = () => { sessionStorage.setItem('linas.storage.skip','1'); toast('已跳过存储池配置'); renderShell(); };
+function storageSetupSkipped() {
+  if(window._LINAS_PREFS && window._LINAS_PREFS.storage_setup_skipped === true) return true;
+  try { return sessionStorage.getItem('linas.storage.skip') === '1'; } catch(_) { return false; }
+}
+window.skipStorageSetup = async () => {
+  const cur = window._LINAS_PREFS || {};
+  const body = {
+    locale: cur.locale === 'en-US' ? 'en-US' : 'zh-CN',
+    timezone: cur.timezone ?? null,
+    theme: ['light','dark','system'].includes(cur.theme) ? cur.theme : 'system',
+    reduce_motion: !!cur.reduce_motion,
+    page_size: [20,50,100].includes(cur.page_size) ? cur.page_size : 50,
+    storage_setup_skipped: true,
+  };
+  try {
+    const r = await api('/account/preferences', {method:'PUT', body});
+    window._LINAS_PREFS = r.preferences || body;
+    try { sessionStorage.setItem('linas.storage.skip','1'); } catch(_) {}
+    toast('已跳过存储池配置，后续可在“存储管理”中创建','ok');
+  } catch(e) { showErr(e); return; }
+  window._LINAS_SETUP = {...(window._LINAS_SETUP||{}), storage_ready:true};
+  renderShell();
+};
 function authOnboardStrip(active) {
-  if(!window._LINAS_SETUP || window._LINAS_SETUP.storage_ready !== false) return '';
+  if(!window._LINAS_SETUP || window._LINAS_SETUP.storage_ready !== false || storageSetupSkipped()) return '';
   const items=[['owner','所有者账户'],['verify','登录'],['storage','存储池']]; const cur=Math.max(0, items.findIndex(x => x[0]===active));
   return `<div class="auth-step-strip">${items.map(([id,label],i) => `<span class="${i<cur?'done':i===cur?'active':''}"><i>${i<cur?'<svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#i-check"></use></svg>':`0${i+1}`}</i>${label}</span>`).join('<b></b>')}</div>`;
 }
@@ -577,7 +602,7 @@ function renderChangePassword(must) {
     <div class="form-actions"><button class="btn primary" onclick="doChangePassword()">保存</button><button class="btn ghost" onclick="logout()">退出登录</button></div>`);
 }
 window.doChangePassword = async () => { if($('#cp-new').value!==$('#cp-new2').value) return toast('两次新密码不一致','err'); try { await api('/account/password',{method:'POST',body:{current_password:$('#cp-cur').value,new_password:$('#cp-new').value}}); toast('密码已修改 · 需重新登录','ok'); showLogin(); }catch(e){showErr(e)} };
-window.logout = async () => { closeEventStream(); try{ await api('/auth/logout',{method:'POST',noAuthRedirect:true}); }catch(_){} ME=null; try { sessionStorage.removeItem('linas.storage.skip'); } catch(_) {} showLogin(); };
+window.logout = async () => { closeEventStream(); try{ await api('/auth/logout',{method:'POST',noAuthRedirect:true}); }catch(_){} ME=null; window._LINAS_PREFS = null; try { sessionStorage.removeItem('linas.storage.skip'); } catch(_) {} showLogin(); };
 
 let _maintBannerTimer = null, _maintBannerBusy = false;
 window.maintBannerTick = async () => {

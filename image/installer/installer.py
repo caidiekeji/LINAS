@@ -338,21 +338,54 @@ def _find_part_number(part: Path) -> int | None:
     return int(raw) if raw.isdigit() else None
 
 
+def _efi_boot_entry(lines: list[str], label: str) -> str | None:
+    entry = None
+    for raw in lines:
+        line = raw.strip()
+        m = re.match(r"^Boot([0-9A-Fa-f]{4})\*?\s+(.*)$", line)
+        if m and m.group(2).strip().split()[0:1] == [label]:
+            entry = m.group(1)
+    return entry
+
+
+def _efi_boot_order(lines: list[str]) -> list[str]:
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith("BootOrder:"):
+            return [x.strip() for x in line.split(":", 1)[1].split(",") if x.strip()]
+    return []
+
+
 def prefer_target_boot(device: str) -> None:
-    """Best-effort: if efibootmgr is available, boot the installed disk on next reboot."""
+    """让固件从已安装磁盘启动：设置 BootNext，并把该启动项移到 BootOrder 首位。"""
     if not device or not Path("/sys/firmware/efi").exists():
         return
     tool = shutil.which("efibootmgr")
     if not tool:
+        log("警告：安装环境缺少 efibootmgr，无法自动调整 UEFI 启动顺序；请在虚拟机设置中把硬盘设为第一启动项")
         return
     part = _find_part_number(Path("/dev/disk/by-partlabel/esp_a"))
     if not part:
+        log("警告：未找到目标盘 ESP 分区号，跳过 UEFI 启动项设置")
         return
     out = run([tool, "-c", "-d", device, "-p", str(part), "-L", "LINAS", "-l", r"\EFI\BOOT\BOOTX64.EFI"], allow_fail=True)
-    match = re.search(r"Boot([0-9A-Fa-f]{4})", (out.stdout or "") + (out.stderr or ""))
-    if out.returncode == 0 and match:
-        run([tool, "-n", match.group(1)], allow_fail=True)
-        log(f"已设置下次从 {device} 启动（BootNext {match.group(1)}）")
+    lines = ((out.stdout or "") + "\n" + (out.stderr or "")).splitlines()
+    entry = _efi_boot_entry(lines, "LINAS")
+    if out.returncode != 0 or not entry:
+        log(f"创建 UEFI 启动项失败（忽略）：{(out.stderr or out.stdout).strip()[:200]}")
+        return
+    run([tool, "-n", entry], allow_fail=True)
+    listed = run([tool], allow_fail=True)
+    order = _efi_boot_order(((listed.stdout or "") + "\n" + (listed.stderr or "")).splitlines())
+    new_order = [entry] + [x for x in order if x.upper() != entry.upper()]
+    order_ok = False
+    if new_order:
+        ordered = run([tool, "-o", ",".join(new_order)], allow_fail=True)
+        order_ok = ordered.returncode == 0
+    if order_ok:
+        log(f"已设置从 {device} 启动（BootNext {entry}，BootOrder 首位）")
+    else:
+        log(f"已设置下次从 {device} 启动（BootNext {entry}）")
 
 
 def _start_reboot(delay: float) -> bool:

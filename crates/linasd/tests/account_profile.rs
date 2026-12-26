@@ -211,6 +211,7 @@ async fn profile_display_name_preferences_and_avatar() {
     assert_eq!(p["preferences"]["theme"], "system");
     assert_eq!(p["preferences"]["reduce_motion"], false);
     assert_eq!(p["preferences"]["page_size"], 50);
+    assert_eq!(p["preferences"]["storage_setup_skipped"], false);
     assert!(p["avatar_url"].is_null());
 
     let no_version = send_json(
@@ -296,11 +297,12 @@ async fn profile_display_name_preferences_and_avatar() {
         "/api/v1/account/preferences",
         Some(&cookie),
         &[],
-        Some(json!({"locale": "en-US", "timezone": "America/New_York", "theme": "dark", "reduce_motion": true, "page_size": 100})),
+        Some(json!({"locale": "en-US", "timezone": "America/New_York", "theme": "dark", "reduce_motion": true, "page_size": 100, "storage_setup_skipped": true})),
     )
     .await;
     assert_eq!(prefs.status, StatusCode::OK, "{}", prefs.json());
     assert_eq!(prefs.json()["preferences"]["timezone"], "America/New_York");
+    assert_eq!(prefs.json()["preferences"]["storage_setup_skipped"], true);
     let after_prefs = send_json(
         &t.app,
         Method::GET,
@@ -314,6 +316,7 @@ async fn profile_display_name_preferences_and_avatar() {
     assert_eq!(after_prefs.json()["preferences"]["theme"], "dark");
     assert_eq!(after_prefs.json()["preferences"]["reduce_motion"], true);
     assert_eq!(after_prefs.json()["preferences"]["page_size"], 100);
+    assert_eq!(after_prefs.json()["preferences"]["storage_setup_skipped"], true);
     let locale_raw: String = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = ?")
         .bind(format!("user.{user_id}.locale"))
         .fetch_one(&t.state.pool)
@@ -341,6 +344,8 @@ async fn profile_display_name_preferences_and_avatar() {
         "{}",
         follow_system.json()
     );
+    // 旧客户端提交完整偏好但未带 storage_setup_skipped 时，不应重置用户已持久化的跳过状态。
+    assert_eq!(follow_system.json()["preferences"]["storage_setup_skipped"], true);
     let tz_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM system_settings WHERE key = ?")
         .bind(format!("user.{user_id}.tz"))
         .fetch_one(&t.state.pool)

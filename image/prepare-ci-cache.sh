@@ -16,6 +16,7 @@ if [[ -f "${ZFS_MODULES_DIR}/zfs.ko" && -f "${ZFS_MODULES_DIR}/spl.ko" ]] \
    && compgen -G "${DEB_CACHE_DIR}/duperemove_*.deb" >/dev/null \
    && compgen -G "${DEB_CACHE_DIR}/mdadm_*.deb" >/dev/null \
    && compgen -G "${DEB_CACHE_DIR}/7zip_*.deb" >/dev/null \
+   && compgen -G "${DEB_CACHE_DIR}/efibootmgr_*.deb" >/dev/null \
    && compgen -G "${DEB_CACHE_DIR}/docker.io_*.deb" >/dev/null \
    && compgen -G "${DEB_CACHE_DIR}/tini_*.deb" >/dev/null \
    && [[ -s image/.cache/tools/k3s ]]; then
