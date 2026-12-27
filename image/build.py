@@ -8,6 +8,7 @@ in pure Python. Output: image/out/linas-<version>-amd64-<size>g.img.gz
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import hashlib
 import io
@@ -526,11 +527,14 @@ TARGET_MIN_BYTES = 14 * GIB + 512 * MIB  # 14.5 GiB: accepts nominal 16GB drives
 
 
 def target_fstab_text(layout: Layout) -> str:
+    # Root is mounted by the kernel from the slot-specific UKI cmdline (root=PARTUUID=...),
+    # so fstab must not pin root_a here: the same root image is written to slot A and slot B.
+    # /boot/efi mounts ESP_A only for operator convenience; the update pipeline mounts both
+    # ESP partitions by PARTLABEL explicitly so boot redundancy does not depend on fstab.
     return (
-        f"PARTUUID={layout.by_role['root_a']['unique']} / ext4 rw,noatime,errors=remount-ro 0 1\n"
         f"PARTUUID={layout.by_role['data']['unique']} /system-data ext4 rw,noatime,errors=remount-ro 0 2\n"
         f"PARTUUID={layout.by_role['swap']['unique']} none swap sw 0 0\n"
-        f"PARTUUID={layout.by_role['esp_a']['unique']} /boot/efi vfat rw,umask=077 0 2\n"
+        f"PARTUUID={layout.by_role['esp_a']['unique']} /boot/efi vfat rw,umask=077,nofail,x-systemd.device-timeout=5s 0 2\n"
     )
 
 
@@ -546,7 +550,7 @@ def target_wants(overlay: Path) -> list[dict[str, str]]:
     return out
 
 
-def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict) -> tuple[Path, dict, dict]:
+def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict, version: str) -> tuple[Path, dict, dict]:
     overlay = BUILD / "overlay"
     if overlay.exists():
         shutil.rmtree(overlay)
@@ -565,6 +569,7 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict) -> tu
         ("linas-iscsi-init", ROOT / "packaging/linas-iscsi-init", 0o755),
         ("linas-firstboot", ROOT / "packaging/linas-firstboot", 0o755),
         ("linas-slot-sync", ROOT / "packaging/linas-slot-sync", 0o755),
+        ("linas-rollback-finalize", ROOT / "packaging/linas-rollback-finalize", 0o755),
         ("linas-package-install", ROOT / "packaging/linas-package-install", 0o755),
     ]:
         copy_file(src, overlay / "usr/lib/linas" / name, mode)
@@ -581,6 +586,7 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict) -> tu
         ("linas-iscsi-load.service", ROOT / "packaging/systemd/linas-iscsi-load.service"),
         ("linas-firstboot.service", ROOT / "packaging/systemd/linas-firstboot.service"),
         ("linas-slot-sync.service", ROOT / "packaging/systemd/linas-slot-sync.service"),
+        ("linas-restore-db.service", ROOT / "packaging/systemd/linas-restore-db.service"),
     ]:
         copy_file(src, overlay / "usr/lib/systemd/system" / unit, 0o644)
     copy_file(ROOT / "packaging/dbus/org.linas.Priv1.conf",
@@ -743,6 +749,8 @@ WantedBy=multi-user.target
         )
         (overlay / "etc/clamav/freshclam.conf").chmod(0o644)
     (overlay / "etc/linas").mkdir(parents=True, exist_ok=True)
+    (overlay / "etc/linas-release").write_text(version + "\n")
+    (overlay / "etc/linas-release").chmod(0o644)
     update_pub = ROOT / "image/keys/update.pub"
     if not update_pub.exists():
         raise RuntimeError(f"update signing public key missing: {update_pub}")
@@ -943,6 +951,7 @@ WantedBy=multi-user.target
         "/etc/systemd/network/10-linas-dhcp.network": (0, 0, 0o644),
         "/etc/linas": (0, 0, 0o755),
         "/etc/linas/update.pub": (0, 0, 0o644),
+        "/etc/linas-release": (0, 0, 0o644),
         "/etc/linas/ports.json": (0, 0, 0o600),
         "/etc/target": (0, 0, 0o700),
         "/var/lib/clamav": (CLAMAV_UID, CLAMAV_GID, 0o750),
@@ -1584,7 +1593,7 @@ def verify_installer_iso(iso: Path, expected: dict[str, int]) -> None:
         raise RuntimeError(f"ISO 文件数据区 LBA 异常: {extents}")
 
 
-def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Path, overlay: Path) -> Path:
+def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Path, overlay: Path, version: str = "0.1.0") -> Path:
     import sys
     sys.path.insert(0, str(IMAGE_DIR))
     from iso9660 import build_iso
@@ -1619,7 +1628,7 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
          efiboot_tree / "EFI", "::/"], env={"MTOOLS_SKIP_CHECK": "1"})
     run([PKG / "sbin/fsck.fat", "-n", efiboot_fat])
 
-    iso = OUT / "linas-0.1.0-amd64-installer.iso"
+    iso = OUT / f"linas-{version}-amd64-installer.iso"
     if iso.exists():
         iso.unlink()
     layout_bytes = json.dumps(layout_doc, indent=2).encode()
@@ -1636,10 +1645,61 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
         "/INSTALL/LAYOUT.DAT": len(layout_bytes),
     })
     sha = sha256_file(iso)
-    (OUT / "linas-0.1.0-amd64-installer.iso.sha256").write_text(f"{sha}  {iso.name}\n")
+    (OUT / f"linas-{version}-amd64-installer.iso.sha256").write_text(f"{sha}  {iso.name}\n")
     print("INSTALLER ISO:", iso, iso.stat().st_size, "bytes")
     print("INSTALLER ISO SHA256:", sha)
     return iso
+
+
+def build_update_bundle(rootfs: Path, efi_a: Path, efi_b: Path, version: str,
+                         channel: str = "stable", notes: str = "") -> Path:
+    """Create the signed online-update payload consumed by /api/v1/updates/download."""
+    bundle = OUT / "updates" / version
+    if bundle.exists():
+        shutil.rmtree(bundle)
+    bundle.mkdir(parents=True)
+    key = ROOT / "image/keys/update.key"
+    pub = ROOT / "image/keys/update.pub"
+    if not key.is_file() or not pub.is_file():
+        raise RuntimeError(f"update signing keys missing: {key} / {pub}")
+    root_zst = bundle / f"linas-rootfs-{version}.ext4.zst"
+    run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(root_zst), str(rootfs)])
+    uki_a_name = f"linas-a-{version}.efi"
+    uki_b_name = f"linas-b-{version}.efi"
+    copy_file(efi_a, bundle / uki_a_name, 0o644)
+    copy_file(efi_b, bundle / uki_b_name, 0o644)
+    manifest = {
+        "format": 2,
+        "version": version,
+        "channel": channel,
+        "published_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "notes": notes,
+        "root_image": root_zst.name,
+        "root_image_compression": "zstd",
+        "root_image_sha256": sha256_file(root_zst),
+        "root_image_size": root_zst.stat().st_size,
+        "root_image_raw": "rootfs.ext4",
+        "root_image_raw_sha256": sha256_file(rootfs),
+        "root_image_raw_size": rootfs.stat().st_size,
+        "uki": {
+            "A": {"file": uki_a_name, "sha256": sha256_file(bundle / uki_a_name),
+                  "size": (bundle / uki_a_name).stat().st_size},
+            "B": {"file": uki_b_name, "sha256": sha256_file(bundle / uki_b_name),
+                  "size": (bundle / uki_b_name).stat().st_size},
+        },
+    }
+    manifest_path = bundle / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    raw_sig = bundle / "manifest.sig.raw"
+    run(["openssl", "pkeyutl", "-sign", "-inkey", str(key), "-rawin",
+         "-in", str(manifest_path), "-out", str(raw_sig)])
+    run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pub), "-rawin",
+         "-in", str(manifest_path), "-sigfile", str(raw_sig)])
+    (bundle / "manifest.sig").write_text(base64.b64encode(raw_sig.read_bytes()).decode() + "\n")
+    raw_sig.unlink()
+    print("UPDATE BUNDLE:", bundle, "size", root_zst.stat().st_size, "bytes raw", rootfs.stat().st_size)
+    print("UPDATE MANIFEST SHA256:", sha256_file(manifest_path))
+    return bundle
 
 
 def main() -> None:
@@ -1654,7 +1714,21 @@ def main() -> None:
     parser.add_argument("--no-compress", action="store_true")
     parser.add_argument("--iso", action="store_true",
                         help="also build the UEFI ISO installer image (live environment + disk selection UI)")
+    parser.add_argument("--version", default=None,
+                        help="release version written to /etc/linas-release and output filenames")
+    parser.add_argument("--channel", default="stable", choices=["stable", "beta"],
+                        help="update manifest channel when --update-bundle is used")
+    parser.add_argument("--update-bundle", action="store_true",
+                        help="also build the signed A/B online update bundle under image/out/updates/<version>")
+    parser.add_argument("--release-notes", default="")
     args = parser.parse_args()
+    version = args.version
+    if not version:
+        cargo = (ROOT / "Cargo.toml").read_text()
+        m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
+        version = m.group(1) if m else "0.1.0"
+    if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+-]{0,63}", version):
+        raise SystemExit(f"invalid version: {version}")
     profile = load_profile(args.profile)
     layout_mode = args.layout or ("factory" if args.profile == "full" else "compact")
     if args.profile == "full" and layout_mode != "factory":
@@ -1687,7 +1761,7 @@ def main() -> None:
     efi_b = build_uki(layout, "b")
     verify_uki(efi_a)
     verify_uki(efi_b)
-    overlay, attrs, extra = stage_overlay(layout, fs_uuids, profile)
+    overlay, attrs, extra = stage_overlay(layout, fs_uuids, profile, version)
     rootfs = build_rootfs(layout, overlay, attrs, extra, fs_uuids["root_a"])
     data_fs = build_data_fs(layout, fs_uuids["data"])
     others = build_other_fs(layout, fs_uuids)
@@ -1709,7 +1783,7 @@ def main() -> None:
     report = verify_disk(disk, layout, profile)
 
     suffix = f"{args.profile}-{size_gib}g" if args.profile != "full" or layout_mode != "factory" else f"{size_gib}g"
-    out_base = OUT / f"linas-0.1.0-amd64-{suffix}"
+    out_base = OUT / f"linas-{version}-amd64-{suffix}"
     raw_sha = sha256_file(disk)
     lines = [f"raw_sha256={raw_sha}", f"raw_bytes={layout.total_bytes}", f"disk_guid={layout.disk_guid}"]
     for p in layout.parts:
@@ -1738,7 +1812,9 @@ def main() -> None:
         (OUT / (out_base.name + ".img.sha256")).write_text(f"{raw_sha}  {out_base.name}.img\n")
         print("IMAGE:", raw_out, raw_out.stat().st_size, "bytes")
     if args.iso:
-        build_installer_iso(layout, fs_uuids, rootfs, others["esp_a"], overlay)
+        build_installer_iso(layout, fs_uuids, rootfs, others["esp_a"], overlay, version)
+    if args.update_bundle:
+        build_update_bundle(rootfs, efi_a, efi_b, version, args.channel, args.release_notes)
     print("DONE")
 
 

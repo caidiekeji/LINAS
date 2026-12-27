@@ -23,6 +23,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Resolve release version and channel
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            CHANNEL="stable"
+          else
+            BASE="$(python3 - <<'PYVER'
+          import re
+          from pathlib import Path
+          text = Path("Cargo.toml").read_text()
+          m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+          print(m.group(1) if m else "0.1.0")
+          PYVER
+          )"
+            VERSION="${BASE}.${GITHUB_RUN_NUMBER}"
+            CHANNEL="beta"
+          fi
+          if ! [[ "${VERSION}" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$ ]]; then
+            echo "invalid version: ${VERSION}" >&2
+            exit 1
+          fi
+          echo "LINAS_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "LINAS_CHANNEL=${CHANNEL}" >> "$GITHUB_ENV"
+          echo "Resolved version=${VERSION} channel=${CHANNEL}"
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -35,7 +61,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            e2fsprogs gzip xz-utils curl dpkg-dev python3 python3-pefile python3-cryptography \
+            e2fsprogs gzip xz-utils zstd curl dpkg-dev python3 python3-pefile python3-cryptography \
             mtools dosfstools parted openssl
 
       - name: Install Python image tooling
@@ -72,25 +98,32 @@ jobs:
       - name: Test installer layout and target root restore logic
         run: python3 -m unittest discover -s image/tests -p 'test_*.py' -v
 
-      - name: Build 16 GiB minimal image and UEFI installer ISO
-        run: python3 image/build.py --profile minimal --layout compact --size-gib 16 --iso
+      - name: Build 16 GiB image, UEFI installer ISO, and signed online update bundle
+        run: |
+          python3 image/build.py --profile minimal --layout compact --size-gib 16 --iso --update-bundle \
+            --version "${LINAS_VERSION}" --channel "${LINAS_CHANNEL}" \
+            --release-notes "LINAS ${LINAS_VERSION} 在线更新：A/B 双槽切换、双 ESP 同步、签名校验与数据库回滚保护"
 
-      - name: Verify image checksums and ISO structure
+      - name: Verify image checksums, ISO structure, and signed update bundle
         run: |
           set -euo pipefail
+          IMG="linas-${LINAS_VERSION}-amd64-minimal-16g"
+          ISO="linas-${LINAS_VERSION}-amd64-installer.iso"
+          BUNDLE="updates/${LINAS_VERSION}"
           cd image/out
-          sha256sum -c linas-0.1.0-amd64-minimal-16g.img.gz.sha256
+          sha256sum -c "${IMG}.img.gz.sha256"
           # .img.sha256 记录解压后原始镜像的摘要，image/out 只保留 .img.gz，需流式解压核对。
-          expected_raw=$(cut -d' ' -f1 linas-0.1.0-amd64-minimal-16g.img.sha256)
-          actual_raw=$(gzip -dc linas-0.1.0-amd64-minimal-16g.img.gz | sha256sum | cut -d' ' -f1)
+          expected_raw=$(cut -d' ' -f1 "${IMG}.img.sha256")
+          actual_raw=$(gzip -dc "${IMG}.img.gz" | sha256sum | cut -d' ' -f1)
           if [ -z "${expected_raw}" ] || [ "${expected_raw}" != "${actual_raw}" ]; then
             echo "raw image sha256 mismatch: ${actual_raw} != ${expected_raw}" >&2
             exit 1
           fi
-          sha256sum -c linas-0.1.0-amd64-installer.iso.sha256
+          sha256sum -c "${ISO}.sha256"
           python3 - <<'PY'
+          import os
           from pathlib import Path
-          iso = Path("linas-0.1.0-amd64-installer.iso")
+          iso = Path(f"linas-{os.environ['LINAS_VERSION']}-amd64-installer.iso")
           size = iso.stat().st_size
           assert size < 2147483648, f"ISO {size} exceeds GitHub Release 2 GiB asset limit"
           with iso.open("rb") as f:
@@ -124,65 +157,103 @@ jobs:
               assert ent and not ent["is_dir"] and ent["size"] > 0, f"bad ISO directory entry {need}: {ent}"
           print(f"ISO verified: {size} bytes; entries OK")
           PY
+          cd ..
+          base64 -d "out/${BUNDLE}/manifest.sig" > /tmp/linas-manifest.sig
+          openssl pkeyutl -verify -pubin -inkey keys/update.pub -rawin \
+            -in "out/${BUNDLE}/manifest.json" -sigfile /tmp/linas-manifest.sig
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          bundle = Path("out/updates") / os.environ["LINAS_VERSION"]
+          manifest = json.loads((bundle / "manifest.json").read_text())
+          assert manifest["format"] == 2
+          assert manifest["version"] == os.environ["LINAS_VERSION"]
+          assert manifest["channel"] in ("stable", "beta")
+          for name, expected in [
+              (manifest["root_image"], manifest["root_image_sha256"]),
+              (manifest["uki"]["A"]["file"], manifest["uki"]["A"]["sha256"]),
+              (manifest["uki"]["B"]["file"], manifest["uki"]["B"]["sha256"]),
+          ]:
+              actual = hashlib.sha256((bundle / name).read_bytes()).hexdigest()
+              assert actual == expected, f"{name}: {actual} != {expected}"
+          print("update bundle verified:", manifest["version"], manifest["root_image_sha256"])
+          PY
 
       - name: Upload minimal disk image artifact
         uses: actions/upload-artifact@v4
         with:
-          name: linas-0.1.0-amd64-minimal-16g
+          name: linas-${{ env.LINAS_VERSION }}-amd64-minimal-16g
           path: |
-            image/out/linas-0.1.0-amd64-minimal-16g.img.gz
-            image/out/linas-0.1.0-amd64-minimal-16g.img.gz.sha256
-            image/out/linas-0.1.0-amd64-minimal-16g.img.sha256
-            image/out/linas-0.1.0-amd64-minimal-16g.manifest.txt
+            image/out/linas-${{ env.LINAS_VERSION }}-amd64-minimal-16g.img.gz
+            image/out/linas-${{ env.LINAS_VERSION }}-amd64-minimal-16g.img.gz.sha256
+            image/out/linas-${{ env.LINAS_VERSION }}-amd64-minimal-16g.img.sha256
+            image/out/linas-${{ env.LINAS_VERSION }}-amd64-minimal-16g.manifest.txt
           if-no-files-found: error
 
       - name: Upload installer ISO artifact
         uses: actions/upload-artifact@v4
         with:
-          name: linas-0.1.0-amd64-installer-iso
+          name: linas-${{ env.LINAS_VERSION }}-amd64-installer-iso
           path: |
-            image/out/linas-0.1.0-amd64-installer.iso
-            image/out/linas-0.1.0-amd64-installer.iso.sha256
+            image/out/linas-${{ env.LINAS_VERSION }}-amd64-installer.iso
+            image/out/linas-${{ env.LINAS_VERSION }}-amd64-installer.iso.sha256
           if-no-files-found: error
 
-      - name: Publish images to GitHub Release
+      - name: Upload online update bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linas-${{ env.LINAS_VERSION }}-update-bundle
+          path: image/out/updates/${{ env.LINAS_VERSION }}/**
+          if-no-files-found: error
+
+      - name: Publish images and signed update bundle to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd image/out
+          VERSION="${LINAS_VERSION}"
+          IMG="linas-${VERSION}-amd64-minimal-16g"
+          ISO="linas-${VERSION}-amd64-installer.iso"
+          BUNDLE="updates/${VERSION}"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
-            TITLE="LINAS ${TAG} 安装镜像"
+            TITLE="LINAS ${TAG} 安装镜像与在线更新包"
             FLAGS="--verify-tag"
           else
             TAG="latest"
-            TITLE="LINAS 最新构建安装镜像（latest）"
+            TITLE="LINAS 最新构建安装镜像与在线更新包（latest）"
             FLAGS="--prerelease"
           fi
           NOTES="$(mktemp)"
           {
-            echo "## LINAS 镜像与安装介质"
+            echo "## LINAS ${VERSION} 镜像、安装介质与在线更新包"
             echo
             echo "- 提交：\`${GITHUB_SHA}\`"
-            echo "- \`linas-0.1.0-amd64-installer.iso\`：UEFI 安装 ISO（支持虚拟光驱、U 盘 DD 或 ISO 模式写入；目标盘 ≥ 16GB，兼容标称 16GB 硬盘，数据分区自动吃满剩余空间；关闭 Secure Boot）。"
-            echo "- \`linas-0.1.0-amd64-minimal-16g.img.gz\`：16 GiB 布局压缩系统镜像，可直接写入 ≥16GB 整盘启动。"
+            echo "- \`${ISO}\`：UEFI 安装 ISO（支持虚拟光驱、U 盘 DD 或 ISO 模式写入；目标盘 ≥ 16GB，数据分区自动吃满剩余空间；关闭 Secure Boot）。"
+            echo "- \`${IMG}.img.gz\`：16 GiB 布局压缩系统镜像，可直接写入 ≥16GB 整盘启动。"
+            echo "- \`manifest.json\` + \`manifest.sig\`：在线更新签名清单与 Ed25519 签名，更新通道：${LINAS_CHANNEL}。"
+            echo "- \`linas-rootfs-${VERSION}.ext4.zst\` / \`linas-a-${VERSION}.efi\` / \`linas-b-${VERSION}.efi\`：在线更新载荷（根文件系统压缩镜像与 A/B 双槽 UKI）。"
+            echo "- 系统更新页清单位址：\`https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/manifest.json\`"
             echo "- 说明：单文件小于 2 GiB 仅为 GitHub Release 平台单资产上传上限要求，与系统可安装盘容量无关。"
             echo
             echo "### SHA-256"
-            echo '```'
-            cat linas-0.1.0-amd64-installer.iso.sha256 linas-0.1.0-amd64-minimal-16g.img.gz.sha256
-            echo '```'
+            echo '\`\`\`'
+            cat "${ISO}.sha256" "${IMG}.img.gz.sha256"
+            echo '\`\`\`'
           } > "$NOTES"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${FLAGS}
           else
             gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${FLAGS}
           fi
+          shopt -s nullglob
+          UPDATE_ASSETS=("${BUNDLE}"/*)
+          if [ ${#UPDATE_ASSETS[@]} -eq 0 ]; then
+            echo "missing update bundle assets in ${BUNDLE}" >&2
+            exit 1
+          fi
           gh release upload "$TAG" --clobber \
-            linas-0.1.0-amd64-installer.iso \
-            linas-0.1.0-amd64-installer.iso.sha256 \
-            linas-0.1.0-amd64-minimal-16g.img.gz \
-            linas-0.1.0-amd64-minimal-16g.img.gz.sha256 \
-            linas-0.1.0-amd64-minimal-16g.img.sha256 \
-            linas-0.1.0-amd64-minimal-16g.manifest.txt
+            "${ISO}" "${ISO}.sha256" \
+            "${IMG}.img.gz" "${IMG}.img.gz.sha256" "${IMG}.img.sha256" "${IMG}.manifest.txt" \
+            "${UPDATE_ASSETS[@]}"

@@ -47,6 +47,7 @@ pub mod storage;
 pub mod runtime_packages;
 pub mod storage_ext;
 pub mod updates;
+pub mod update_bundle;
 pub mod system;
 pub mod totp;
 pub mod users;

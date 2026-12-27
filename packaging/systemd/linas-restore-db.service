@@ -1,0 +1,11 @@
+[Unit]
+Description=Restore LINAS database snapshot before rolling back an update
+Documentation=file:/usr/share/doc/linas/README.md
+ConditionPathExists=/system-data/update-db-restore.pending
+RequiresMountsFor=/system-data
+Before=linasd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/linas/linas-rollback-finalize
+TimeoutStartSec=120

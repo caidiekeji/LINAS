@@ -25,6 +25,6 @@ fi
 # 备份槽位若是空文件系统也直接覆盖为活动槽位的完整镜像；同步前落盘以减少撕裂窗口。
 sync
 dd if="$SRC" of="$DST" bs=4M conv=fsync status=none
-/usr/sbin/tune2fs -L "LINAS_ROOT_${DST##*_}" "$DST" >/dev/null 2>&1 || true
+/usr/sbin/tune2fs -U random -L "LINAS_ROOT_${DST##*_}" "$DST" >/dev/null 2>&1 || true
 sync
 date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE"

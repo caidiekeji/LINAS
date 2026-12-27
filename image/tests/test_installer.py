@@ -42,8 +42,8 @@ def sample_layout():
         "fs_uuids": {r: str(uuid.uuid4()) for _, r in roles},
         "min_bytes": installer.MIN_BYTES,
         "target_fstab": (
-            "PARTUUID=r1 / ext4 rw 0 1\n"
             "PARTUUID=d1 /system-data ext4 rw 0 2\n"
+            "PARTUUID=s1 none swap sw 0 0\n"
         ),
         "target_wants": [
             {"dir": "multi-user.target.wants", "unit": "linasd.service", "target": "/usr/lib/systemd/system/linasd.service"},

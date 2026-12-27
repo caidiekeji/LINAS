@@ -374,15 +374,40 @@
 
   // ================= 系统更新与生命周期 =================
   define('ops', '系统更新与运行模式', '更新检查、前置检查/应用/确认/回滚、自动更新与系统模式按单功能分页。', [
-    { label:'更新状态与检查', render: async el => {
-      const [st, auto] = await Promise.all([S('/updates/status'), S('/updates/auto')]);
-      el.innerHTML = `<div class="card"><div class="toolbar"><h3>当前系统版本</h3>${B('检查更新','pgAct(\'POST\',\'/updates/check\',{},\'立即检查可用更新？\',\'检查完成\')')}${B('确认新版本','pgAct(\'POST\',\'/updates/confirm\',{},\'确认当前新系统槽位健康并完成更新？\',\'新版本已确认\')')}${B('刷新状态','pgReload()')}</div>${KV(st)}${PRE('更新状态原始数据',st)}</div><div class="card" style="margin-top:14px"><div class="toolbar"><h3>自动更新策略</h3>${B('编辑自动更新','pgJsonModal(\'自动更新策略\',\'/updates/auto\',\'PUT\',auto)')}</div>${KV(auto.config||auto)}${PRE('自动更新策略原始数据',auto)}</div>`;
+    { label:'在线更新', render: async el => {
+      const [st, auto, dl] = await Promise.all([S('/updates/status',{}), S('/updates/auto',{}), S('/updates/download',{state:'idle'})]);
+      window._upState = st; window._upAuto = auto; window._upDl = dl; window._upPageEl = el;
+      const cfg = auto.config || {};
+      const lc = st.last_check || {};
+      const ready = (dl && dl.state === 'ready' && dl.bundle_dir) ? dl : (st.download && st.download.state === 'ready' && st.download.bundle_dir ? st.download : null);
+      const pending = st.pending;
+      const hist = Array.isArray(st.history) ? st.history : [];
+      const histRows = hist.map(h => [E(h.version || '—'), E(h.from_version || '—'), E(h.target_slot || '—'), tag(pgUpDlLabel(h.status), h.status === 'success' ? 'ok' : (h.status === 'rolled_back' || h.status === 'failed' ? 'warn' : '')), E(h.message || ''), E(pgUpTime(h.created_at))]);
+      const latest = lc.latest_version || '';
+      const updateAvailable = lc.update_available === true;
+      const checkBox = lc.checked_at ? `<div class="kv" style="margin-top:10px"><div class="k">最近检查</div><div>${E(pgUpTime(lc.checked_at))} · 签名校验${lc.signature_verified ? '通过' : '未记录'}</div><div class="k">清单版本</div><div>${E(latest || '—')}（${E(lc.channel || cfg.channel || 'stable')}） ${updateAvailable ? tag('有新版本','ok') : tag('已是最新','')}</div><div class="k">说明</div><div style="white-space:pre-wrap">${E(lc.notes || '—')}</div></div>` : '<p class="sub">尚未检查更新。先配置更新通道，然后点击“检查更新”。</p>';
+      el.innerHTML = `
+        <div id="pg-up-page">
+          <div class="card"><div class="toolbar"><h3>在线更新</h3>${B('检查更新',"pgUpdateCheck()")}${B('刷新状态','pgReload()')}</div>
+            <div class="kv"><div class="k">当前版本</div><div><b>${E(st.version || '—')}</b></div><div class="k">当前启动槽位</div><div>${E(st.active_slot || '—')}</div><div class="k">上一版本可回滚</div><div>${st.rollback_available ? tag('可回滚','ok') : '不可回滚'}</div><div class="k">更新包签名</div><div>${st.update_channel?.signed ? 'Ed25519 / RSA 签名校验已启用' : '未配置公钥'}</div></div>
+            ${checkBox}
+            ${updateAvailable ? `<div class="card" style="margin-top:12px;background:rgba(0,122,255,.06)"><h3>发现新版本 ${E(latest)}</h3><p class="sub">${lc.notes ? E(lc.notes) : '包含系统与启动槽位更新。'}</p><div class="toolbar">${(!ready || ready.version !== latest) && !dl.active ? `<button class="btn primary" onclick="pgUpdateDownload()">下载更新包${lc.size_bytes ? '（约 '+E(pgBytes(lc.size_bytes))+'）' : ''}</button>` : ''}${(ready && ready.version === latest) ? `<button class="btn primary" onclick="pgUpdateOpenInstall()">安装更新</button>` : ''}</div></div>` : ''}
+            ${(ready && (!updateAvailable || ready.version !== latest)) ? `<div class="card" style="margin-top:12px"><h3>已下载更新包 v${E(ready.version)}</h3><p class="sub">已完成签名、哈希和解压校验。</p><div class="toolbar"><button class="btn primary" onclick="pgUpdateOpenInstall()">安装更新</button></div></div>` : ''}
+            <div id="pg-up-dlbox" style="margin-top:12px">${pgUpDlHtml(dl)}</div>
+            <div id="pg-up-installbox" style="margin-top:12px"></div>
+          </div>
+          ${pending ? `<div class="card" style="margin-top:14px"><div class="toolbar"><h3>待确认更新</h3><button class="btn sm" onclick="pgUpdateConfirm()">确认当前新版本</button><button class="btn sm danger" onclick="pgUpdateRollback()">回滚上一版本</button></div><div class="kv"><div class="k">目标版本</div><div>${E(pending.version || '')}</div><div class="k">目标槽位</div><div>${E(pending.target_slot || '')}</div><div class="k">状态</div><div>${E(pgUpDlLabel(pending.status || 'installed'))}</div><div class="k">健康检查</div><div>已通过 ${E(pending.health_ok_checks || 0)} 次，失败 ${E(pending.health_failures || 0)} 次</div>${pending.health_last_error ? `<div class="k">最近错误</div><div>${E(pending.health_last_error)}</div>` : ''}</div><p class="sub">新版本启动后会自动进行健康检查；连续通过后自动确认并保留。若新槽启动失败，systemd-boot 会在 3 次尝试后自动回退。</p></div>` : ''}
+          ${st.rollback_available && !pending ? `<div class="card" style="margin-top:14px"><div class="toolbar"><h3>回滚到上一版本</h3><button class="btn sm danger" onclick="pgUpdateRollback()">回滚并重启</button></div><p class="sub">回滚会同时恢复更新前的数据库快照与双 ESP 启动项，当前槽位文件会保留以便重新切换。</p></div>` : ''}
+          <div class="card" style="margin-top:14px"><h3>更新通道</h3><div class="form-row"><div><label>签名清单地址（manifest.json）</label><input id="pg-up-url" placeholder="https://github.com/caidiekeji/LINAS/releases/download/latest/manifest.json" value="${E(cfg.manifest_url || '')}"></div><div><label>检查间隔（小时）</label><input id="pg-up-int" type="number" min="1" max="168" value="${E(cfg.interval_hours || 24)}"></div><div><label>通道</label><select id="pg-up-chan"><option value="stable" ${cfg.channel === 'beta' ? '' : 'selected'}>稳定版 stable</option><option value="beta" ${cfg.channel === 'beta' ? 'selected' : ''}>测试版 beta</option></select></div></div><label style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><input id="pg-up-enabled" type="checkbox" style="width:auto" ${cfg.enabled ? 'checked' : ''}><span>开启自动检查更新（只检查并提示，不自动下载或安装）</span></label><div class="form-actions"><button class="btn primary" onclick="pgUpdateSaveAuto()">保存更新通道</button></div><p class="sub">更新包必须由内置公钥验签；签名、根镜像 SHA-256、A/B 双槽 UKI 哈希全部通过后才允许安装。</p></div>
+          <div class="card" style="margin-top:14px"><h3>更新历史</h3>${table(['版本','原版本','槽位','状态','说明','时间'], histRows, '暂无更新记录')}</div>
+        </div>`;
+      window._upLastDlState = dl.state;
+      if (dl.state === 'downloading' || dl.state === 'verifying' || dl.state === 'extracting' || (st.active_install && st.active_install.id)) pgUpdatePoll(el);
     }},
-    { label:'更新前检查与应用', render: async el => {
-      const [active, pre] = await Promise.all([S('/updates/install-jobs/active', {}), Promise.resolve({})]);
-      el.innerHTML = `<div class="card"><h3>检查更新包</h3><div class="form-row"><div><label>更新包目录（/system-data/updates/… 或 /mnt/…）</label><input id="pg-up-dir" placeholder="/system-data/updates/1.2.3"></div><div><label>当前账户密码</label><input id="pg-up-pass" type="password" autocomplete="current-password"></div></div><div class="form-actions"><button class="btn primary" onclick="pgPreflightUpdate()">执行检查</button></div></div>
-        <div class="card" style="margin-top:14px"><h3>应用更新</h3><p class="sub">应用更新会写入非活动系统槽并重启切换；需先通过前置检查，确认文本为 APPLY UPDATE。</p><div class="form-row"><div><label>更新包目录（可空，使用检查目录）</label><input id="pg-ua-dir" placeholder="/system-data/updates/..."></div><div><label>检查令牌</label><input id="pg-ua-token" autocomplete="off"></div><div><label>确认文本（APPLY UPDATE）</label><input id="pg-ua-confirm" autocomplete="off"></div></div><div class="form-actions"><button class="btn danger" onclick="pgApplyUpdate()">应用更新</button></div></div>
-        <div class="card" style="margin-top:14px"><h3>活动安装任务与回滚</h3><div class="toolbar"><button class="btn sm" onclick="pgAct('POST','/updates/install-jobs/active/cancel',{},'取消正在进行的安装写槽？','已请求取消')">取消活动安装</button><button class="btn sm danger" onclick="pgAct('POST','/updates/rollback',{confirm:prompt('回滚到上一系统槽，输入 ROLLBACK 确认')||''},null,'回滚请求已提交')">回滚上一版本</button></div><pre class="code" style="white-space:pre-wrap">${J(active)}</pre></div>`;
+    { label:'手动更新包', render: async el => {
+      const st = await S('/updates/status',{});
+      el.innerHTML = `<div class="card"><h3>使用本地更新包目录</h3><p class="sub">仅支持已签名的 format 2 更新包目录，且目录必须位于 /system-data/updates/ 或 /mnt/。安装前仍会校验签名、根镜像 SHA-256 和 A/B 双槽 UKI 哈希。</p><div class="form-row"><div><label>更新包目录</label><input id="pg-up-manual-dir" placeholder="/mnt/updates/0.1.0.1"></div></div><div class="form-actions"><button class="btn primary" onclick="pgUpdateManualInstall()">检查并安装</button></div></div>
+        <div class="card" style="margin-top:14px"><h3>当前槽位</h3><div class="kv"><div class="k">当前版本</div><div>${E(st.version || '—')}</div><div class="k">当前槽位</div><div>${E(st.active_slot || '—')}</div><div class="k">可回滚</div><div>${st.rollback_available ? '是' : '否'}</div></div><p class="sub">如需配置在线更新通道或查看历史，请使用“在线更新”页。</p></div>`;
     }},
     { label:'系统模式与离线', render: async el => {
       const [m, off] = await Promise.all([S('/system/modes'), S('/system/privacy/outbound',{})]);
@@ -456,15 +481,108 @@
       });
     }
   };
-  window.pgPreflightUpdate = () => run(async()=>{
-    const r = await api('/updates/preflight',{method:'POST',body:{bundle_dir:val('pg-up-dir'),current_password:val('pg-up-pass')}});
-    modal('更新前检查结果', `<pre class="code" style="white-space:pre-wrap;max-height:50vh;overflow:auto">${J(r)}</pre><p class="sub">检查令牌仅短期有效；应用更新时需带上 preflight_token。请复制上方 token。</p>`);
+  // ---------- 在线更新交互与轮询 ----------
+  const pgUpDlLabel = (s) => ({idle:'空闲', downloading:'下载中', verifying:'校验中', extracting:'解压中', ready:'已就绪', failed:'失败', cancelled:'已取消', installed:'等待重启确认', health_check:'新槽健康检查中', success:'已完成', rolled_back:'已回滚'}[s] || s || '未知');
+  const pgUpTime = (v) => { try { return v && typeof fmtDate === 'function' ? fmtDate(v) : (v || '—'); } catch (_) { return v || '—'; } };
+  const pgBytes = (n) => { n = Number(n) || 0; if (n >= 1073741824) return (n/1073741824).toFixed(2) + ' GiB'; if (n >= 1048576) return (n/1048576).toFixed(1) + ' MiB'; if (n >= 1024) return (n/1024).toFixed(0) + ' KiB'; return n + ' B'; };
+  function pgUpDlHtml(d) {
+    d = d || {state:'idle'};
+    const state = d.state || (d.phase) || 'idle';
+    if (state === 'idle' || (!d.version && !d.phase)) return '<p class="sub">尚未下载更新包。</p>';
+    const pct = (d.percent == null ? 0 : Number(d.percent));
+    const active = !!d.active || state === 'downloading' || state === 'verifying' || state === 'extracting';
+    const bar = `<div style="height:8px;border-radius:999px;background:rgba(127,127,127,.22);overflow:hidden;margin:8px 0"><div style="height:100%;width:${Math.max(0,Math.min(100,pct))}%;background:var(--accent,#0a84ff);transition:width .3s"></div></div>`;
+    if (active) return `<div><div class="toolbar"><b>正在处理 v${E(d.version || '')}：${pgUpDlLabel(d.phase || state)}</b><button class="btn sm" onclick="pgUpdateCancelDownload()">取消下载</button></div>${bar}<div class="sub">${E(d.file || '')} · ${E(pgBytes(d.downloaded_bytes || 0))} / ${E(d.total_bytes ? pgBytes(d.total_bytes) : '未知')} · ${pct}%</div></div>`;
+    if (state === 'ready') return `<div><div class="toolbar"><b>更新包 v${E(d.version || '')} 已就绪</b><button class="btn sm primary" onclick="pgUpdateOpenInstall()">安装更新</button></div><div class="sub">${E(d.bundle_dir || '')}</div></div>`;
+    if (state === 'failed') return `<div><div class="toolbar"><b style="color:var(--danger,#d00)">更新包处理失败</b><button class="btn sm" onclick="pgUpdateDownload()">重新下载</button></div><div class="sub">${E(d.error || '未知错误')}</div></div>`;
+    if (state === 'cancelled') return `<div><div class="toolbar"><b>已取消下载</b><button class="btn sm" onclick="pgUpdateDownload()">重新下载</button></div></div>`;
+    return `<p class="sub">${E(pgUpDlLabel(state))}</p>`;
+  }
+  function pgUpInstallHtml(a) {
+    if (!a || !a.active) return '';
+    return `<div class="toolbar"><b>正在安装 v${E(a.version || '')} → 槽位 ${E(a.target_slot || '')}</b>${a.cancellable ? '<button class="btn sm danger" onclick="pgUpdateCancelInstall()">取消写槽</button>' : ''}</div><p class="sub">阶段：${a.phase === 'writing' ? '写入非活动槽位（可取消）' : (a.phase === 'switching' ? '校验并切换启动项（不可取消）' : E(a.phase))}${a.cancel_requested ? ' · 已请求取消' : ''}</p>`;
+  }
+  window.pgUpdatePoll = (el) => {
+    if (window.pgUpdateTimer) clearInterval(window.pgUpdateTimer);
+    const tick = async () => {
+      const pageRoot = document.getElementById('pg-up-page');
+      if (!el || !el.isConnected || !pageRoot || (el !== pageRoot && !el.contains(pageRoot))) { clearInterval(window.pgUpdateTimer); window.pgUpdateTimer = null; return; }
+      try {
+        const [d, a] = await Promise.all([api('/updates/download'), api('/updates/install-jobs/active')]);
+        window._upDl = d;
+        const box = document.getElementById('pg-up-dlbox'); if (box) box.innerHTML = pgUpDlHtml(d);
+        const ibox = document.getElementById('pg-up-installbox'); if (ibox) ibox.innerHTML = pgUpInstallHtml(a);
+        if (window._upLastDlState && window._upLastDlState !== d.state && (d.state === 'ready' || d.state === 'failed' || d.state === 'cancelled')) {
+          clearInterval(window.pgUpdateTimer); window.pgUpdateTimer = null; pgReload(); return;
+        }
+        window._upLastDlState = d.state;
+        if (!a || !a.active) {
+          if (window._upWasInstalling) { window._upWasInstalling = false; clearInterval(window.pgUpdateTimer); window.pgUpdateTimer = null; pgReload(); return; }
+        } else { window._upWasInstalling = true; }
+      } catch (_) {}
+    };
+    tick(); window.pgUpdateTimer = setInterval(tick, 1200);
+  };
+  window.pgUpdateCheck = () => run(async () => {
+    const r = await api('/updates/check', {method:'POST', body:{}});
+    toast(r.update_available ? `发现新版本 ${r.latest_version}` : `当前已是最新版本（${r.latest_version}）`, 'ok');
+    pgReload();
   });
-  window.pgApplyUpdate = () => run(async()=>{
-    const dir = val('pg-ua-dir') || null;
-    await api('/updates/apply',{method:'POST',body:{bundle_dir:dir,preflight_token:val('pg-ua-token')||null,confirm:val('pg-ua-confirm'),reboot:true}});
-    toast('更新已应用并请求重启，重启后请在有效期内在“更新与回滚”确认新版本','ok');
+  window.pgUpdateSaveAuto = () => run(async () => {
+    const body = { enabled: chk('pg-up-enabled'), manifest_url: val('pg-up-url'), interval_hours: Number(val('pg-up-int') || 24), channel: val('pg-up-chan') || 'stable' };
+    await api('/updates/auto', {method:'PUT', body});
+    toast('更新通道已保存', 'ok'); pgReload();
   });
+  window.pgUpdateDownload = () => run(async () => {
+    const v = window._upState?.last_check?.latest_version || null;
+    await api('/updates/download', {method:'POST', body:{ version: v }});
+    toast('已开始下载并校验更新包', 'ok');
+    if (window._upPageEl) pgUpdatePoll(window._upPageEl); else pgReload();
+  });
+  window.pgUpdateCancelDownload = () => run(async () => { await api('/updates/download/cancel', {method:'POST', body:{}}); toast('已请求取消下载', 'ok'); });
+  window.pgUpdateCancelInstall = () => run(async () => { await api('/updates/install-jobs/active/cancel', {method:'POST', body:{}}); toast('已请求取消写槽，正在清理非活动槽位', 'ok'); });
+  window.pgUpdateConfirm = () => run(async () => { await api('/updates/confirm', {method:'POST', body:{}}); toast('新版本已确认保留', 'ok'); pgReload(); });
+  window.pgUpdateRollback = () => run(async () => {
+    const txt = prompt('回滚会切换回上一版本并恢复更新前数据库快照，系统将重启。请输入 ROLLBACK 确认：');
+    if (txt !== 'ROLLBACK') return;
+    const r = await api('/updates/rollback', {method:'POST', body:{confirm: txt}});
+    toast(`已切回槽位 ${r.to_slot || ''}，系统即将重启`, 'ok');
+  });
+  window.pgUpdateOpenInstall = () => {
+    const d = window._upDl || {};
+    if (!d.bundle_dir || d.state !== 'ready') { toast('请先完成更新包下载与校验', 'warn'); return; }
+    window._upPendingDir = d.bundle_dir;
+    const v = d.version || '';
+    modal('安装系统更新', `<p>即将把 <b>v${E(v)}</b> 写入非活动系统槽并重启。安装过程会停止受管应用与虚拟机，更新前自动保存配置和数据库快照。</p><div class="form-row"><div><label>当前账户密码</label><input id="pg-up-pass" type="password" autocomplete="current-password"></div></div><div class="form-actions"><button class="btn primary" id="pg-up-pre-btn" onclick="pgUpdateStartPreflight()">验证并执行更新前检查</button><button class="btn" onclick="closeModal()">取消</button></div><div id="pg-up-pre-result"></div>`);
+  };
+  window.pgUpdateManualInstall = () => {
+    const dir = val('pg-up-manual-dir'); if (!dir) { toast('请输入更新包目录', 'warn'); return; }
+    window._upPendingDir = dir;
+    modal('使用本地更新包安装', `<p>目录：<code>${E(dir)}</code></p><div class="form-row"><div><label>当前账户密码</label><input id="pg-up-pass" type="password" autocomplete="current-password"></div></div><div class="form-actions"><button class="btn primary" id="pg-up-pre-btn" onclick="pgUpdateStartPreflight()">验证并执行更新前检查</button><button class="btn" onclick="closeModal()">取消</button></div><div id="pg-up-pre-result"></div>`);
+  };
+  window.pgUpdateStartPreflight = async () => {
+    const btn = document.getElementById('pg-up-pre-btn'); if (btn) { btn.disabled = true; btn.textContent = '检查中…'; }
+    try {
+      const r = await api('/updates/preflight', {method:'POST', body:{bundle_dir: window._upPendingDir, current_password: val('pg-up-pass')}});
+      window._upPre = r;
+      const checks = (r.checks || []).map(c => `<tr><td>${E(c.name || '')}</td><td>${c.ok ? tag('通过','ok') : tag('阻止','warn')}</td><td>${E(c.detail || '')}</td></tr>`).join('');
+      const apps = (r.stop_apps || []).length + (r.stop_vms || []).length;
+      document.getElementById('pg-up-pre-result').innerHTML = `<hr style="opacity:.15;margin:14px 0"><h4>更新前检查通过：v${E(r.from_version || '')} → v${E(r.version || '')}</h4>${table(['检查项','结果','说明'], checks, '无检查项')}<p class="sub">目标槽位 ${E(r.target_slot || '')}；将停止 ${apps} 个受管应用/虚拟机；预计中断约 ${E(r.estimated_downtime_seconds || 180)} 秒。</p><div class="form-row"><div><label>确认文本（请输入 APPLY UPDATE）</label><input id="pg-up-confirm" autocomplete="off" placeholder="APPLY UPDATE"></div></div><div class="form-actions"><button class="btn danger" id="pg-up-apply-btn" onclick="pgUpdateApply()">写入非活动槽并重启</button><button class="btn" onclick="closeModal()">取消</button></div>`;
+      if (btn) { btn.disabled = false; btn.textContent = '验证并执行更新前检查'; }
+    } catch (e) { if (btn) { btn.disabled = false; btn.textContent = '验证并执行更新前检查'; } showErr(e); }
+  };
+  window.pgUpdateApply = async () => {
+    if (val('pg-up-confirm') !== 'APPLY UPDATE') { toast('确认文本必须为 APPLY UPDATE', 'warn'); return; }
+    const btn = document.getElementById('pg-up-apply-btn'); if (btn) { btn.disabled = true; btn.textContent = '正在写入并切换…'; }
+    try {
+      const r = await api('/updates/apply', {method:'POST', body:{ bundle_dir: window._upPendingDir, version: window._upPre?.version || null, preflight_token: window._upPre?.preflight_token || null, confirm:'APPLY UPDATE', reboot:true }});
+      closeModal();
+      window._upWasInstalling = true;
+      const ibox = document.getElementById('pg-up-installbox'); if (ibox) ibox.innerHTML = `<div class="toolbar"><b>更新已写入槽位 ${E(r.target_slot || '')}</b></div><p class="sub">读回校验通过，双 ESP 已同步，系统正在重启。重启后新槽会自动健康检查，失败则 3 次尝试后自动回滚。</p>`;
+      toast(r.reboot_requested ? '更新已应用，系统即将重启' : '更新已应用，请手动重启系统', 'ok');
+      if (window._upPageEl) pgUpdatePoll(window._upPageEl);
+    } catch (e) { if (btn) { btn.disabled = false; btn.textContent = '写入非活动槽并重启'; } showErr(e); }
+  };
 
   // ================= 网络带宽 =================
   define('bandwidth', '带宽管理', '按网络接口设置上下行限速；列表与编辑分开。', [

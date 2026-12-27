@@ -241,7 +241,8 @@ def ensure_partitions_visible(device: str) -> None:
 def restore_target_root(target_root: Path, layout: dict) -> None:
     """Undo the live-only rootfs changes so a boot from disk runs the NAS, not the installer."""
     fstab_text = layout.get("target_fstab", "")
-    if " / ext4 " not in fstab_text or "PARTUUID=" not in fstab_text:
+    # Root is mounted from the slot-specific UKI cmdline; fstab must not pin root_a.
+    if " /system-data ext4 " not in fstab_text or "PARTUUID=" not in fstab_text or " / ext4 " in fstab_text:
         raise ValueError("LAYOUT.DAT 缺少有效的目标系统 fstab")
     opt_installer = target_root / "opt/linas-installer"
     if opt_installer.is_dir() and not opt_installer.is_symlink():
@@ -343,7 +344,10 @@ def _efi_boot_entry(lines: list[str], label: str) -> str | None:
     for raw in lines:
         line = raw.strip()
         m = re.match(r"^Boot([0-9A-Fa-f]{4})\*?\s+(.*)$", line)
-        if m and m.group(2).strip().split()[0:1] == [label]:
+        if not m:
+            continue
+        desc = m.group(2).split("\t", 1)[0].strip()
+        if desc.split(" ", 1)[0] == label:
             entry = m.group(1)
     return entry
 
@@ -357,35 +361,42 @@ def _efi_boot_order(lines: list[str]) -> list[str]:
 
 
 def prefer_target_boot(device: str) -> None:
-    """让固件从已安装磁盘启动：设置 BootNext，并把该启动项移到 BootOrder 首位。"""
+    """让固件从已安装磁盘启动：ESP_A/ESP_B 各建一个启动项，A 优先、B 作为后备。"""
     if not device or not Path("/sys/firmware/efi").exists():
         return
     tool = shutil.which("efibootmgr")
     if not tool:
         log("警告：安装环境缺少 efibootmgr，无法自动调整 UEFI 启动顺序；请在虚拟机设置中把硬盘设为第一启动项")
         return
-    part = _find_part_number(Path("/dev/disk/by-partlabel/esp_a"))
-    if not part:
-        log("警告：未找到目标盘 ESP 分区号，跳过 UEFI 启动项设置")
+    created: list[tuple[str, str]] = []
+    for label, part_label in [("LINAS", "esp_a"), ("LINAS-B", "esp_b")]:
+        part = _find_part_number(Path("/dev/disk/by-partlabel") / part_label)
+        if not part:
+            log(f"警告：未找到目标盘 {part_label} 分区号，跳过对应 UEFI 启动项")
+            continue
+        out = run([tool, "-c", "-d", device, "-p", str(part), "-L", label, "-l", r"\EFI\BOOT\BOOTX64.EFI"], allow_fail=True)
+        lines = ((out.stdout or "") + "\n" + (out.stderr or "")).splitlines()
+        entry = _efi_boot_entry(lines, label)
+        if out.returncode != 0 or not entry:
+            log(f"创建 UEFI 启动项 {label} 失败（忽略）：{(out.stderr or out.stdout).strip()[:200]}")
+            continue
+        created.append((label, entry))
+    if not created:
         return
-    out = run([tool, "-c", "-d", device, "-p", str(part), "-L", "LINAS", "-l", r"\EFI\BOOT\BOOTX64.EFI"], allow_fail=True)
-    lines = ((out.stdout or "") + "\n" + (out.stderr or "")).splitlines()
-    entry = _efi_boot_entry(lines, "LINAS")
-    if out.returncode != 0 or not entry:
-        log(f"创建 UEFI 启动项失败（忽略）：{(out.stderr or out.stdout).strip()[:200]}")
-        return
-    run([tool, "-n", entry], allow_fail=True)
+    primary = created[0][1]
+    run([tool, "-n", primary], allow_fail=True)
     listed = run([tool], allow_fail=True)
     order = _efi_boot_order(((listed.stdout or "") + "\n" + (listed.stderr or "")).splitlines())
-    new_order = [entry] + [x for x in order if x.upper() != entry.upper()]
+    new_entries = [entry for _, entry in created]
+    new_order = new_entries + [x for x in order if x.upper() not in {e.upper() for e in new_entries}]
     order_ok = False
     if new_order:
         ordered = run([tool, "-o", ",".join(new_order)], allow_fail=True)
         order_ok = ordered.returncode == 0
     if order_ok:
-        log(f"已设置从 {device} 启动（BootNext {entry}，BootOrder 首位）")
+        log(f"已设置从 {device} 启动（BootNext {primary}，BootOrder 首位为 ESP_A/ESP_B）")
     else:
-        log(f"已设置下次从 {device} 启动（BootNext {entry}）")
+        log(f"已设置下次从 {device} 启动（BootNext {primary}）")
 
 
 def _start_reboot(delay: float) -> bool:

@@ -122,6 +122,7 @@ const ALLOWED_PROGRAMS: &[&str] = &[
     "ssh", "ssh-keyscan", "pv", "iw", "wpa_cli",
     "nft", "ip", "networkctl", "wg", "wg-quick", "docker", "virsh", "efibootmgr", "blkid",
     "wipefs", "mkfs.ext4", "mkswap", "swapon", "swapoff", "partprobe", "blockdev", "chown",
+    "tune2fs", "e2fsck", "linas-rollback-finalize",
     "chmod", "mkdir", "mv", "rm", "cp", "ln", "useradd", "usermod", "userdel", "ssh-keygen",
     "openssl", "smartctl", "upsc", "chattr", "lsattr", "dumpe2fs", "ping", "traceroute", "dig", "qemu-img", "curl", "journalctl", "sshd", "chpasswd", "setfacl",
     "smbstatus", "showmount", "targetcli", "mount", "umount", "findmnt", "lsblk", "blkdiscard", "ffmpeg", "clamscan", "clamdscan", "freshclam",

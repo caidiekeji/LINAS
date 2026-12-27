@@ -1,0 +1,34 @@
+#!/bin/sh
+# 在旧槽位启动前（或回滚切换后）原子恢复更新前数据库快照。
+# 快照由 linasd 使用 SQLite VACUUM INTO 生成，是单文件一致性副本，因此必须
+# 在 linasd 停止、数据库没有活动连接时替换，避免 WAL/SHM 残留覆盖恢复结果。
+set -eu
+PENDING=/system-data/update-db-restore.pending
+REBOOT=0
+[ "${1:-}" = "--reboot" ] && REBOOT=1
+[ -f "$PENDING" ] || exit 0
+SNAP=$(head -n 1 "$PENDING")
+case "$SNAP" in
+  /system-data/update-db-snapshots/*.db) ;;
+  *) echo "invalid database snapshot path: $SNAP" >&2; exit 1 ;;
+esac
+case "$SNAP" in
+  *..*|*[![:print:]]*) echo "invalid database snapshot path: $SNAP" >&2; exit 1 ;;
+esac
+[ -f "$SNAP" ] || { echo "database snapshot missing: $SNAP" >&2; exit 1; }
+# 启动前由 linas-restore-db.service 调用时 linasd 尚未启动，不能在此 stop 造成 systemd 作业等待。
+if [ "$REBOOT" = "1" ]; then
+  systemctl stop linasd.service 2>/dev/null || true
+fi
+DB=/system-data/linas.db
+rm -f "${DB}-wal" "${DB}-shm"
+cp -f "$SNAP" "${DB}.restore.tmp"
+chown 985:985 "${DB}.restore.tmp" 2>/dev/null || true
+chmod 0600 "${DB}.restore.tmp"
+mv -f "${DB}.restore.tmp" "$DB"
+sync
+rm -f "$PENDING"
+echo "restored LINAS database from $SNAP"
+if [ "$REBOOT" = "1" ]; then
+  systemctl reboot --no-block || true
+fi
