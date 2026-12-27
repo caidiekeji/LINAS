@@ -889,8 +889,8 @@ function osStartResize(e, win, edge) {
   };
   window.addEventListener('pointermove', move); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
 }
-function osResetDesktopLayout() {
-  if (!confirm('重置桌面布局？将关闭全部窗口、恢复默认快捷方式、Dock 与小组件，不影响用户数据。')) return;
+async function osResetDesktopLayout() {
+  if (!await uiConfirm('重置桌面布局？将关闭全部窗口、恢复默认快捷方式、Dock 与小组件，不影响用户数据。')) return;
   [...OSK.windows].forEach(w => osCloseWindow(w.id));
   OSK.pinned = OS_APPS.filter(a => a.pinned && osAllowed(a)).map(a => a.id);
   const available = new Set(osShortcutCatalog().filter(osAllowedShortcut).map(s => s.key));
@@ -1718,7 +1718,7 @@ window.osUnlock = async () => {
 };
 window.desktopUnlock = osUnlock;
 window.osSwitchAccount = async () => {
-  if (!confirm('切换账户将退出当前会话并关闭全部应用窗口，继续？')) return;
+  if (!await uiConfirm('切换账户将退出当前会话并关闭全部应用窗口，继续？')) return;
   await osLogout();
 };
 window.osLogout = async () => {

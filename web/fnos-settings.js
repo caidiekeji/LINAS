@@ -287,12 +287,12 @@
     return true;
   }, 'SSH 设置已保存');
   window.fnSshDisconnect = sid => run(async () => {
-    if (!confirm('断开该 SSH 会话？对方连接会立即中断。')) return;
+    if (!await uiConfirm('断开该 SSH 会话？对方连接会立即中断。')) return;
     await api(`/security/ssh-sessions/${encodeURIComponent(sid)}/disconnect`, { method:'POST', body:{ confirm:'DISCONNECT SESSION' } });
     await loadAux(true);
   }, 'SSH 会话已断开');
   window.fnSshRuleDel = id => run(async () => {
-    if (!confirm('删除这条 SSH 访问规则？')) return;
+    if (!await uiConfirm('删除这条 SSH 访问规则？')) return;
     await api(`/security/ssh-access-rules/${encodeURIComponent(id)}`, { method:'DELETE' });
     await loadAux(true);
   }, '访问规则已删除');

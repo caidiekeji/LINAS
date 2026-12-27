@@ -716,11 +716,11 @@
     try{ toast('正在扫描媒体库…','info'); const r=await api(`/media/libraries/${encodeURIComponent(id)}/scan`,{method:'POST'}); toast(`扫描完成：发现 ${r.files_indexed||0} 个媒体文件`,'ok'); mmxRerender(); }catch(e){ showErr(e); }
   };
   window.delMediaLib = async id => {
-    if(!confirm('删除该媒体库及其索引？原文件仍保留在数据集目录中。')) return;
+    if(!await uiConfirm('删除该媒体库及其索引？原文件仍保留在数据集目录中。')) return;
     try{ await api(`/media/libraries/${encodeURIComponent(id)}`,{method:'DELETE'}); toast('媒体库已删除','ok'); mmxRerender(); }catch(e){ showErr(e); }
   };
   window.aiIndexMedia = async () => {
-    if(!confirm('重新运行本地视觉索引？照片将更新 AI 标签与人物聚类，原文件不会改变。')) return;
+    if(!await uiConfirm('重新运行本地视觉索引？照片将更新 AI 标签与人物聚类，原文件不会改变。')) return;
     toast('正在建立本地视觉索引，请稍候…','info');
     try{ await api('/media/photos/ai-index',{method:'POST'}); toast('本地视觉索引已完成','ok'); if(typeof window.phxRefreshLight==='function') window.phxRefreshLight(); }catch(e){ showErr(e); }
   };
@@ -891,7 +891,7 @@
     try{ const r=await api('/media/albums',{method:'POST',body:{name,description}}); closeModal(); toast('相册已创建','ok'); PH.tab='albums'; PH.albumId=r.id; PH.album={id:r.id,name,description,item_count:0,mine:true}; document.querySelectorAll('#phx-tabs .seg-btn').forEach(b=>b.classList.toggle('active',b.dataset.tab==='albums')); await phxLoadAlbums(); await phxOpenAlbum(r.id); }catch(e){ showErr(e); }
   };
   window.phxDeleteAlbum = async (id,name) => {
-    if(!confirm(`删除相册「${name}」？照片与视频原文件不会删除。`)) return;
+    if(!await uiConfirm(`删除相册「${name}」？照片与视频原文件不会删除。`)) return;
     try{ await api('/media/albums/'+encodeURIComponent(id),{method:'DELETE'}); toast('相册已删除','ok'); PH.album=null; PH.albumId=null; PH.tab='albums'; phxLoadAlbums(); }catch(e){ showErr(e); }
   };
   window.phxRemoveAlbumItem = async photoId => {
@@ -971,11 +971,11 @@
   };
   window.phxDoMergePerson = async id => {
     const target=field('person-target'); if(!target) return;
-    if(!confirm('确认将这两个人物合并？')) return;
+    if(!await uiConfirm('确认将这两个人物合并？')) return;
     try{ await api('/media/people/merge',{method:'POST',body:{source_id:id,target_id:target}}); closeModal(); toast('人物已合并','ok'); phxLoadPeople(); }catch(e){ showErr(e); }
   };
   window.phxHidePerson = async (id,name) => {
-    if(!confirm(`隐藏人物「${name}」？可随时恢复。`)) return;
+    if(!await uiConfirm(`隐藏人物「${name}」？可随时恢复。`)) return;
     try{ await api(`/media/people/${encodeURIComponent(id)}/hide`,{method:'POST'}); toast('人物状态已更新','ok'); phxLoadPeople(); }catch(e){ showErr(e); }
   };
 
@@ -1003,7 +1003,7 @@
     }catch(e){ const b=document.getElementById('dup-body'); if(b) b.innerHTML=emptyBlock('i-alert-triangle','检测失败',e.message,'<button class="btn" onclick="showMediaDuplicates()">重试</button>'); }
   };
   window.deindexMedia = async id => {
-    if(!confirm('从媒体索引中移除该条目？原文件仍会保留在数据集目录中。')) return;
+    if(!await uiConfirm('从媒体索引中移除该条目？原文件仍会保留在数据集目录中。')) return;
     try{ await api(`/media/photos/${encodeURIComponent(id)}`,{method:'DELETE'}); remCache([id]); PROG.delete(id); toast('已移出索引，原文件已保留','ok'); await showMediaDuplicates(); phxRefreshLight(); mmxRerender(); }catch(e){ showErr(e); }
   };
 

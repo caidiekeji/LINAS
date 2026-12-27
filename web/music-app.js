@@ -250,7 +250,7 @@
     try{ const r=await api('/media/playlists',{method:'POST',body:{name,is_public}}); closeModal(); toast('歌单已创建','ok'); const pr=await api('/media/playlists'); MU.playlists=pr.items||[]; MU.view='playlist'; MU.playlistId=r.id; MU.playlist=(MU.playlists.find(p=>p.id===r.id)||{id:r.id,name,is_public,mine:true}); renderMusicSide(); MU.playlistItems=[]; renderPlaylistView(); }catch(e){ showErr(e); }
   };
   window.muxDeletePlaylist = async (id,name) => {
-    if(!confirm(`删除歌单「${name}」？音乐原文件不会删除。`)) return;
+    if(!await uiConfirm(`删除歌单「${name}」？音乐原文件不会删除。`)) return;
     try{ await api('/media/playlists/'+encodeURIComponent(id),{method:'DELETE'}); toast('歌单已删除','ok'); const pr=await api('/media/playlists'); MU.playlists=pr.items||[]; MU.view='library'; MU.playlistId=null; MU.playlist=null; renderMusicSide(); renderMusicMain(); }catch(e){ showErr(e); }
   };
   window.muxAddToPlaylist = async trackId => {

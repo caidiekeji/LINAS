@@ -31,7 +31,7 @@
 | 通知渠道 | A-93：邮件/Webhook/桌面 | 已扩展企业微信群机器人、钉钉机器人（支持加签）、飞书机器人、Bark、Server 酱；保留 Webhook 签名与 SMTP | 已实现并同步 A-93；短信渠道未实现 |
 | 应用模板 | 模板仅 5 个（Jellyfin/Nextcloud/Immich/Vaultwarden/Home Assistant） | 新增 qBittorrent、AList、Transmission、Syncthing，共 9 个内置模板；均通过 Compose 安全策略（不挂 Docker Socket、不 privileged、不挂敏感宿主路径） | 已实现并同步 |
 | 在线更新体验 | 自动检查只提示、不自动下载 | 新增 `auto_download` 配置：发现新版本后可后台预下载并校验到数据分区，不写槽、不重启；安装仍需管理员确认 | 已实现；全量压缩镜像策略保持（O-14） |
-| 操作体验 | 多处原始 JSON 弹窗 | DDNS/ACME、通知渠道、API 令牌、安全 Webhook、应用仓库、设备名/区域/时区/NTP/系统时间已改为字段化表单；通用 JSON 弹窗增加“格式化并校验”与错误提示 | 部分改善；其余高级页面仍保留 JSON 编辑器（见 §5 遗留） |
+| 操作体验 | 多处原始 JSON 弹窗与浏览器原生对话框 | 全部原始 JSON 编辑表单替换为字段化表单、动态行编辑、键值行或勾选列表（账户偏好、LDAP/AD、SSO、SSH、Syslog、UPS、磁盘电源、外接自动挂载、计划任务、认证策略、云端远端/任务、同步文件夹、PC 备份、K8s、Seek、SMB/NFS/WebDAV 参数、反向代理请求头、应用策略/治理/下载策略、VM 网卡/磁盘/PCI、风扇曲线）；原生 `confirm`/`prompt`/`alert` 全部替换为站内模态框 `uiConfirm`/`uiPrompt`；外接存储改为按挂载点行内开关，修复原 UI 调用不存在的 GET `/storage/external/auto-mount` 与 PUT 请求体不符问题；修复偏好 PUT 请求体形状与 SSO 列表域名字段展示 | 已完成前端替换并通过语法检查；尚未做真实浏览器端到端验收 |
 
 ## 3. 实际目录与进程（覆盖 50-stack 旧描述）
 
@@ -63,7 +63,7 @@
 7. **国内网盘原生备份未集成**：备份目标仍为标准本地/USB/S3/SFTP/WebDAV/LINAS；百度网盘、阿里云盘无原生集成（PRD 以标准协议为边界，不宣称已支持）。
 8. **i18n 未完成**：O-08 要求中英文资源，实际以中文硬编码为主。
 9. **系统盘物理损坏恢复**：A/B 只防升级失败，不防系统盘硬件损坏；多盘系统冗余/恢复介质制作器仍未实现（O-09/O-13）。
-10. **操作体验遗留**：SSH/Syslog/UPS/目录/SSO/外接策略/云端远端/云任务/部分 Compose 及高级配置仍使用 JSON 编辑器或手填绝对路径；后续按页面优先级逐步组件化。
+10. **操作体验遗留**：全量原始 JSON 编辑表单及浏览器原生 `confirm`/`prompt`/`alert` 已清理；仍存在只读 JSON 诊断折叠（`PRE` 组件，仅用于查看日志/属性/事件详情）和由后端路径校验决定的手填服务器绝对路径字段（后续可增加目录选择器）；尚无浏览器自动化回归测试。
 
 ## 6. 本轮验证记录（v1.1）
 
@@ -72,6 +72,14 @@
 - `node --check web/pages.js`、`node --check web/gap_ext.js` 通过。
 - `image/build.py` 已将 `linas-dns-update` 注入镜像并生成 `/usr/bin/linas-dns-update`；`linasd-priv` 允许列表已加入 `linas-dns-update`。
 - 迁移 `0046_dns_notifications_domestic.sql` 将纳入签发构建；旧库升级必须执行迁移后再启动新版 `linasd`。
+
+## 6.1 本轮补充验证（前端表单与对话框清理）
+
+- `node --check web/app.js web/desktop.js web/fnos-settings.js web/gap_ext.js web/media-apps.js web/music-app.js web/pages.js` 全部通过。
+- `web/*.js` 中已无 `pgJsonModal` 调用；无原生 `confirm()`/`prompt()`/`alert()` 可执行调用（仅保留说明注释）；无 `<textarea>` 预填 `JSON.stringify` 的编辑表单。
+- 逐项核对后端请求结构：偏好 PUT 为扁平对象；目录测试返回 `result`；外接存储列表返回 `devices/mounts` 且自动挂载仅 PUT；SSO `allowed_domains` 为字符串；VM 宿主桥为 `{bridges:[]}`；下载/应用策略与权限字段范围按 `crates/linasd/src/p4.rs`、`storage_ext.rs`、`p4.rs` VM 校验实现。
+- 无头 Chromium 冒烟（API 使用 Mock）：20 个新表单弹窗全部可打开并提交，校验了 29 个写请求的请求体字段；`uiPrompt` 提交/取消与 `uiConfirm` 确认/取消均正确 resolve；83 个已注册页面全部渲染无模板异常。
+- 未执行：真实后端联调与硬件/Libvirt 外设验收（当前云主机未运行完整 LINAS 服务与真实存储/UPS/虚拟机环境）。
 
 ## 7. 维护规则
 
