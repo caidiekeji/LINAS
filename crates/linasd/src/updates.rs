@@ -938,7 +938,7 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
             return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-READBACK", "目标槽读回校验失败", "写入内容与镜像 SHA-256 不一致，已清理非活动槽并保持当前系统槽运行"));
         }
         // Give each slot a unique filesystem UUID and slot label. Root is mounted by
-        // PARTUUID from the UKI, but duplicate ext4 UUIDs would confuse udev/by-uuid.
+        // Root is mounted by PARTLABEL from the UKI, but duplicate ext4 UUIDs would confuse udev/by-uuid.
         let tune = priv_exec(&state, "tune2fs", &["-U".into(), "random".into(), "-L".into(), format!("LINAS_ROOT_{target_slot}"), target_dev.clone()], None, trace).await?;
         if !tune.ok { let _ = wipe_inactive_slot(&state, &target_dev, trace).await; return Err(bad_cmd_error(trace, "初始化目标槽位文件系统标识", &tune)); }
         let fsck = priv_exec(&state, "e2fsck", &["-f".into(), "-n".into(), target_dev.clone()], None, trace).await?;
@@ -1422,9 +1422,13 @@ async fn run_download_job(state: &AppState, job: &Arc<DownloadJob>, manifest_tex
     tokio::fs::write(format!("{dir}/manifest.sig"), sig_text).await.map_err(job_failed)?;
     let mut completed: u64 = 0;
     let total: u64 = job.total.load(Ordering::SeqCst);
-    // Remove stale managed final artifacts so a resumed job cannot mix versions.
-    for artifact in manifest.artifacts() { let _ = tokio::fs::remove_file(format!("{dir}/{}", artifact.file)).await; }
-    let _ = tokio::fs::remove_file(format!("{dir}/{}", manifest.root_raw.file)).await;
+    // Keep already verified compressed/UKI artifacts so resuming after a failed
+    // UKI download or extraction does not redownload the multi-hundred-MiB root
+    // image; download_artifact re-verifies every existing file before reuse.
+    // Only stale raw-image output from a previous extraction is discarded.
+    let raw_dest = format!("{dir}/{}", manifest.root_raw.file);
+    let _ = tokio::fs::remove_file(&raw_dest).await;
+    let _ = tokio::fs::remove_file(format!("{raw_dest}.part")).await;
 
     let root_dest = format!("{dir}/{}", manifest.root_image.file);
     *lock_m(&job.file) = manifest.root_image.file.clone();
@@ -1435,7 +1439,6 @@ async fn run_download_job(state: &AppState, job: &Arc<DownloadJob>, manifest_tex
         completed += download_artifact(state, job, &job.manifest_url, artifact, &format!("{dir}/{}", artifact.file), completed, total, trace).await?;
     }
     check_job_cancel(job)?;
-    let raw_dest = format!("{dir}/{}", manifest.root_raw.file);
     if let Some(compression) = manifest.root_compression.as_deref() {
         *lock_m(&job.phase) = "extracting".into();
         *lock_m(&job.file) = manifest.root_raw.file.clone();

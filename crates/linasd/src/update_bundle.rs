@@ -124,7 +124,7 @@ pub fn parse_manifest(text: &str) -> Result<UpdateManifest, String> {
     let uki_a = artifact_from(uki_a_doc, "uki.A")?;
     let uki_b = artifact_from(uki_b_doc, "uki.B")?;
     if uki_a.file == uki_b.file {
-        return Err("A/B 槽 UKI 不能共用同一个文件（各槽 UKI 内嵌自己的 root PARTUUID）".into());
+        return Err("A/B 槽 UKI 不能共用同一个文件（各槽 UKI 启动自己的 root PARTLABEL）".into());
     }
     if uki_a.file == root_image.file || uki_b.file == root_image.file || uki_a.file == root_raw.file || uki_b.file == root_raw.file {
         return Err("UKI 与根镜像文件名冲突".into());
