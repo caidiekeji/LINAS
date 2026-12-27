@@ -49,7 +49,12 @@
   window.pgJsonModal = async (title, path, method='PUT', initial) => {
     try { if (initial === undefined || initial === null) initial = await api(path); } catch (e) { initial = {}; }
     if (initial && typeof initial === 'object' && initial.policy && method === 'PUT') initial = initial.policy;
-    modal(title, `<p class="sub">编辑<strong>${E(title.replace(/^修改|^编辑|^新建|^新增/, '') || '配置')}</strong>并保存；系统会自动校验格式与版本号。</p><textarea id="pg-json" rows="16" spellcheck="false">${J(initial)}</textarea><div class="form-actions"><button class="btn primary" onclick="pgSaveJson(${js(method)},${js(path)})">保存</button></div>`);
+    modal(title, `<p class="sub">这是高级/结构化配置：请按 JSON 对象填写，保存前建议先点击“格式化并校验”。字段值必须与服务端接口一致，系统会自动校验格式与版本号。</p><textarea id="pg-json" rows="16" spellcheck="false">${J(initial)}</textarea><div id="pg-json-err" class="sub" style="color:var(--danger,#d00);min-height:18px"></div><div class="form-actions"><button class="btn" onclick="pgFormatJson()">格式化并校验</button><button class="btn primary" onclick="pgSaveJson(${js(method)},${js(path)})">保存</button></div>`);
+  };
+  window.pgFormatJson = () => {
+    const el = $('#pg-json'), box = $('#pg-json-err'); if(!el) return false;
+    try { el.value = JSON.stringify(JSON.parse(el.value || '{}'), null, 2); if(box) box.textContent='格式正确'; return true; }
+    catch(e) { if(box) box.textContent='JSON 格式错误：'+e.message; return false; }
   };
   window.pgSaveJson = (method, path) => run(async () => {
     let v; try { v = JSON.parse($('#pg-json').value || '{}'); } catch (_) { throw new Error('请检查填写内容是否为合法 JSON'); }
@@ -222,11 +227,11 @@
     }},
     { label:'API 令牌', render: async el => {
       const r = await S('/security/tokens',{items:[]}); const rows = R(r).map(t=>[E(t.name),E((t.scopes||[]).join(', ')||t.scope||'-'),fmtDate(t.created_at),t.last_used_at?fmtDate(t.last_used_at):'从未',fmtDate(t.expires_at),B('吊销','pgAct(\'DELETE\',\'/security/tokens/'+encodeURIComponent(t.id)+'\',null,\'吊销该 API 令牌？该操作不可恢复。\',\'令牌已吊销\')','sm danger')]);
-      el.innerHTML = `<div class="card"><div class="toolbar"><h3>API 令牌</h3>${B('新建令牌','pgJsonModal(\'新建 API 令牌\',\'/security/tokens\',\'POST\',{name:\'\',scopes:[\'files.read\']})','primary')}</div>${table(['名称','权限','创建时间','最近使用','过期时间','操作'],rows,'暂无 API 令牌')}</div>`;
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>API 令牌</h3>${B('新建令牌','pgCreateToken()','primary')}</div>${table(['名称','权限','创建时间','最近使用','过期时间','操作'],rows,'暂无 API 令牌')}</div>`;
     }},
     { label:'Webhook', render: async el => {
       const r = await S('/security/webhooks',{items:[]}); const rows = R(r).map(w=>[E(w.name||'-'),E(w.url||'-'),p2tag(w.enabled),fmtDate(w.created_at),`<div class="row-actions">${B('测试','pgAct(\'POST\',\'/security/webhooks/'+encodeURIComponent(w.id)+'/test\',{},\'发送测试事件？\',\'测试已发送\')')}${B('删除','pgAct(\'DELETE\',\'/security/webhooks/'+encodeURIComponent(w.id)+'\',null,\'删除该 Webhook？\',\'已删除\')','sm danger')}</div>`]);
-      el.innerHTML = `<div class="card"><div class="toolbar"><h3>安全事件 Webhook</h3>${B('新建 Webhook','pgJsonModal(\'新建 Webhook\',\'/security/webhooks\',\'POST\',{name:\'\',url:\'https://\',events:[\'security.incident\']})','primary')}</div>${table(['名称','URL','状态','创建时间','操作'],rows,'暂无 Webhook')}</div>`;
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>安全事件 Webhook</h3>${B('新建安全 Webhook','pgCreateSecWebhook()','primary')}</div>${table(['名称','URL','状态','创建时间','操作'],rows,'暂无 Webhook')}</div>`;
     }},
     { label:'SSH 服务', render: async el => {
       const s = await S('/security/ssh',{}); el.innerHTML = `<div class="card"><div class="toolbar"><h3>SSH 服务配置</h3>${B('编辑 JSON','pgJsonModal(\'编辑 SSH 配置\',\'/security/ssh\',\'PUT\')')}</div><pre class="code" style="white-space:pre-wrap">${J(s)}</pre></div>`;
@@ -236,6 +241,17 @@
     }}
   ]);
   const p2tag = (en) => en === false ? tag('停用','warn') : tag('启用','ok');
+  window.pgShowTokenCreated = () => { const r=window._pgTokenResult||{}; modal('API 令牌已创建', `<p>${tag('请立即保存','warn')} 令牌明文仅显示一次：</p><pre class="code" style="white-space:pre-wrap">${esc(r.token||r.api_token||'')}</pre><div class="form-actions"><button class="btn primary" onclick="closeModal();pgReload()">已保存</button></div>`); };
+  window.pgCreateToken = () => modal('新建 API 令牌', `<label>名称</label><input id="pg-tk-tname" placeholder="自动化脚本" maxlength="64"><label>权限范围（逗号分隔；留空使用当前账户全部权限）</label><input id="pg-tk-tscopes" placeholder="files.read, storage.read"><label>到期时间（可选）</label><input id="pg-tk-texp" type="datetime-local"><p class="sub">令牌明文只在创建成功后显示一次，请妥善保存。</p><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const scopes=val('pg-tk-tscopes').split(/[\s,，]+/).filter(Boolean); const exp=val('pg-tk-texp'); const r=await api('/security/tokens',{method:'POST',body:{name:val('pg-tk-tname'),scopes,expires_at:exp?new Date(exp).toISOString():null}}); window._pgTokenResult=r; closeModal(); pgShowTokenCreated(); })">创建</button></div>`);
+  window.pgCreateSecWebhook = () => modal('新建安全事件 Webhook', `<label>名称</label><input id="pg-sw-name" placeholder="安全告警推送" maxlength="64"><label>HTTPS Webhook 地址</label><input id="pg-sw-url" placeholder="https://hooks.example.com/security"><label>签名密钥（8–256 字符）</label><input id="pg-sw-secret" type="password" autocomplete="new-password"><label>订阅事件（逗号分隔）</label><input id="pg-sw-events" value="alert.created, backup.failed, security.login_failed"><p class="sub">安全事件 Webhook 使用 HMAC 签名，事件名称须为服务端支持的类型。</p><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/security/webhooks',{method:'POST',body:{name:val('pg-sw-name'),url:val('pg-sw-url'),secret:val('pg-sw-secret'),events:val('pg-sw-events').split(/[\s,，]+/).filter(Boolean),enabled:true}}); closeModal(); toast('安全 Webhook 已创建','ok'); pgReload(); })">创建</button></div>`);
+  window.pgCreateAppRepo = () => modal('新增应用仓库', `<label>仓库名称</label><input id="pg-ar-name" placeholder="团队应用仓库" maxlength="64"><label>HTTPS 仓库地址</label><input id="pg-ar-url" placeholder="https://apps.example.com/index.json"><label>签名公钥（PEM，PUBLIC KEY）</label><textarea id="pg-ar-pub" rows="6" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"></textarea><p class="sub">自定义仓库必须提供发布者签名公钥；提交后需要再次确认系统计算出的公钥指纹。</p><div class="form-actions"><button class="btn primary" onclick="pgSubmitAppRepo()">下一步：确认指纹</button></div>`);
+  window.pgSubmitAppRepo = () => run(async()=>{ const body={name:val('pg-ar-name'),url:val('pg-ar-url'),pubkey_pem:$('#pg-ar-pub').value}; const res=await api('/apps/repositories',{method:'POST',body,raw:true}); let d={}; try{d=await res.json();}catch(_){} if(res.status===422 && d.code==='LINAS-REPO-FINGERPRINT'){ const m=String(d.detail||'').match(/(?:[0-9A-Fa-f]{2}:){15,}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{16,}:[0-9A-Fa-f]{16,}|[0-9A-Fa-f]{32,}/); if(!m){ throw new Error('服务端未返回可确认的公钥指纹'); } const fp=m[0]; window._pgRepoDraft=body; closeModal(); modal('确认应用仓库公钥指纹', `<p>请核对仓库发布方提供的公钥指纹：</p><pre class="code" style="white-space:pre-wrap">${esc(fp)}</pre><label class="check-line"><input type="checkbox" id="pg-ar-confirm"><span>我已通过可信渠道核对以上指纹</span></label><div class="form-actions"><button class="btn primary" onclick="pgConfirmAppRepo(${js(fp)})">确认并创建</button></div>`); return; } if(!res.ok){ throw new Error(errText(d)); } closeModal(); toast('应用仓库已创建','ok'); pgReload(); });
+  window.pgConfirmAppRepo = fp => run(async()=>{ if(!chk('pg-ar-confirm')) throw new Error('请先勾选确认指纹'); await api('/apps/repositories',{method:'POST',body:{...window._pgRepoDraft,confirmed_fingerprint:fp}}); closeModal(); toast('应用仓库已创建','ok'); pgReload(); });
+  window.pgEditDeviceName = current => modal('修改设备名称', `<label>设备名称（1–64 字符）</label><input id="pg-dn-val" value="${esc(current||'')}" maxlength="64"><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/settings/device-name',{method:'PATCH',body:{device_name:val('pg-dn-val')}}); closeModal(); toast('设备名称已更新','ok'); pgReload(); })">保存</button></div>`);
+  window.pgEditLocale = current => modal('修改界面语言', `<label>界面语言</label><select id="pg-loc-val"><option value="zh-CN" ${current==='en-US'?'':'selected'}>简体中文（zh-CN）</option><option value="en-US" ${current==='en-US'?'selected':''}>English（en-US）</option></select><p class="sub">当前支持简体中文与英文；保存后对应账户与系统默认语言使用所选值。</p><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/settings/locale',{method:'PUT',body:{locale:val('pg-loc-val')}}); closeModal(); toast('语言设置已更新','ok'); pgReload(); })">保存</button></div>`);
+  window.pgEditTimezone = current => modal('修改时区', `<label>IANA 时区</label><input id="pg-tz-val" value="${esc(current||'Asia/Shanghai')}" list="pg-tz-list"><datalist id="pg-tz-list"><option value="Asia/Shanghai"><option value="Asia/Hong_Kong"><option value="Asia/Taipei"><option value="Asia/Tokyo"><option value="UTC"></datalist><p class="sub">使用系统 tzdata 中的 IANA 时区名称，如 Asia/Shanghai。</p><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/settings/timezone',{method:'PUT',body:{timezone:val('pg-tz-val')}}); closeModal(); toast('时区已更新','ok'); pgReload(); })">保存</button></div>`);
+  window.pgSetSystemTime = () => modal('设置系统时间', `<label>新的系统时间</label><input id="pg-st-val" type="datetime-local"><p class="sub">时间将转换为 RFC 3339 UTC 提交；如果已开启 NTP，设置后 NTP 可能再次校正时间。</p><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const v=val('pg-st-val'); if(!v) throw new Error('请选择系统时间'); await api('/system/time',{method:'PUT',body:{utc_time:new Date(v).toISOString()}}); closeModal(); toast('系统时间已设置','ok'); pgReload(); })">保存</button></div>`);
+  window.pgEditNtp = ntp => modal('修改 NTP 配置', `<label class="check-line"><input type="checkbox" id="pg-ntp-en" ${ntp&&ntp.enabled!==false?'checked':''}><span>启用 NTP 自动校时</span></label><label>NTP 服务器（每行一个，至少一个合法域名）</label><textarea id="pg-ntp-servers" rows="4">${esc(((ntp&&ntp.servers)||['ntp.aliyun.com','ntp.tencent.com','pool.ntp.org']).join('\n'))}</textarea><p class="sub">中国大陆推荐使用 ntp.aliyun.com、ntp.tencent.com；需填写含点的合法主机名。</p><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const servers=($('#pg-ntp-servers').value||'').split(/\n|,/).map(x=>x.trim()).filter(Boolean); await api('/settings/ntp',{method:'PUT',body:{enabled:chk('pg-ntp-en'),servers}}); closeModal(); toast('NTP 配置已保存','ok'); pgReload(); })">保存</button></div>`);
 
   // ================= 审计 =================
   define('audit', '审计中心', '审计事件检索、链式校验与导出；保留期限与基线检查在“能力与治理 → 审计导出与保留”。', [
@@ -317,24 +333,76 @@
   window.pgRepRuns = (id,name) => run(async()=>{ const r=await api('/replication/jobs/'+encodeURIComponent(id)+'/runs'); modal('运行记录 · '+name, table(['开始时间','状态','结束时间','摘要'],R(r).map(x=>[fmtDate(x.started_at),stateTag(x.state||x.status),fmtDate(x.finished_at),E(x.summary||x.error||'-')]),'暂无运行记录')); });
 
   // ================= DDNS 与 ACME =================
-  define('ddns', '动态域名与证书', 'DDNS 更新与 ACME 自动证书分开管理。', [
+  const ddnsDefaultMeta = [
+    {id:'alidns',name:'阿里云 DNS',username_label:'AccessKey ID',username_placeholder:'LTAI...',secret_label:'AccessKey Secret',domain_placeholder:'nas.example.com'},
+    {id:'dnspod',name:'腾讯云 DNSPod',username_label:'SecretId',username_placeholder:'AKID...',secret_label:'SecretKey',domain_placeholder:'nas.example.com'},
+    {id:'cloudflare',name:'Cloudflare',username_label:'Zone ID',username_placeholder:'32 位 Zone ID',secret_label:'API Token',domain_placeholder:'nas.example.com'},
+    {id:'duckdns',name:'DuckDNS',username_label:'无需填写',username_placeholder:'',secret_label:'Token',domain_placeholder:'mynas 或 mynas.duckdns.org',username_required:false},
+    {id:'dynv6',name:'dynv6',username_label:'无需填写',username_placeholder:'',secret_label:'Token',domain_placeholder:'mynas.dynv6.net',username_required:false},
+    {id:'noip',name:'No-IP',username_label:'用户名 / 邮箱',username_placeholder:'user@example.com',secret_label:'密码',domain_placeholder:'nas.ddns.net'},
+    {id:'custom',name:'自定义更新 URL',username_label:'用户名（可选）',username_placeholder:'',secret_label:'密码 / 令牌',domain_placeholder:'nas.example.com'}
+  ];
+  const acmeDefaultMeta = [
+    {id:'alidns',name:'阿里云 DNS',username_label:'AccessKey ID',username_placeholder:'LTAI...',secret_label:'AccessKey Secret',username_required:true},
+    {id:'dnspod',name:'腾讯云 DNSPod',username_label:'SecretId',username_placeholder:'AKID...',secret_label:'SecretKey',username_required:true},
+    {id:'cloudflare',name:'Cloudflare',username_label:'Zone ID',username_placeholder:'32 位 Zone ID',secret_label:'API Token',username_required:true},
+    {id:'duckdns',name:'DuckDNS',username_label:'无需填写',username_placeholder:'',secret_label:'Token',username_required:false}
+  ];
+  const ddnsMetaOf = id => (window._pgDdnsMeta||ddnsDefaultMeta).find(x=>x.id===id) || ddnsDefaultMeta[0];
+  const acmeMetaOf = id => (window._pgAcmeMeta||acmeDefaultMeta).find(x=>x.id===id) || acmeDefaultMeta[0];
+  window.pgDdnsProviderChange = () => {
+    const id = val('pg-dd-p'); const m = ddnsMetaOf(id); const needU = m.username_required !== false;
+    $('#pg-dd-u-label').textContent = m.username_label || '用户名 / ID' + (needU?'（必填）':'（可留空）');
+    const u = $('#pg-dd-u'); u.placeholder = m.username_placeholder || ''; u.disabled = !needU; if(!needU) u.value='';
+    $('#pg-dd-pw-label').textContent = m.secret_label || '令牌 / 密码';
+    $('#pg-dd-d').placeholder = m.domain_placeholder || 'nas.example.com';
+    $('#pg-dd-url-wrap').style.display = id==='custom' ? '' : 'none';
+    const hints = {alidns:'阿里云 DNS 使用 AccessKey ID 与 AccessKey Secret；域名填完整记录名（如 nas.example.com），系统自动识别托管区域。',dnspod:'腾讯云 DNSPod 使用 SecretId 与 SecretKey；域名填完整记录名，系统自动识别托管区域。',cloudflare:'Zone ID 在 Cloudflare 域名概览页右下角（32 位十六进制）；API Token 建议仅授予 Zone.DNS 编辑权限。',duckdns:'令牌在 DuckDNS 首页获取；域名填子域名（如 mynas）或 mynas.duckdns.org。'};
+    $('#pg-dd-hint').textContent = hints[id] || (id==='custom' ? '更新 URL 支持 {ip}、{domain}、{username}、{password} 占位符。' : '');
+  };
+  window.pgCreateDdns = () => {
+    const metas = window._pgDdnsMeta || ddnsDefaultMeta; const m0 = metas[0];
+    modal('新增 DDNS', `<div class="form-row"><div><label>服务商</label><select id="pg-dd-p" onchange="pgDdnsProviderChange()">${metas.map(m=>`<option value="${E(m.id)}">${E(m.name)}</option>`).join('')}</select></div><div><label>域名 / 记录名</label><input id="pg-dd-d" placeholder="${E(m0.domain_placeholder||'nas.example.com')}"></div><div><label id="pg-dd-u-label">${E(m0.username_label||'用户名 / ID')}</label><input id="pg-dd-u" placeholder="${E(m0.username_placeholder||'')}" autocomplete="off"></div><div><label id="pg-dd-pw-label">${E(m0.secret_label||'令牌 / 密码')}</label><input id="pg-dd-pw" type="password" autocomplete="new-password"></div></div><p class="sub" id="pg-dd-hint" style="margin:8px 0"></p><div id="pg-dd-url-wrap" style="display:none"><label>自定义更新 URL</label><input id="pg-dd-url" placeholder="https://example.com/update?ip={ip}&domain={domain}"></div><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const p=val('pg-dd-p'); const m=ddnsMetaOf(p); await api('/ddns',{method:'POST',body:{provider:p,domain:val('pg-dd-d'),username:m.username_required===false?'':val('pg-dd-u'),password:val('pg-dd-pw')||null,update_url:p==='custom'?val('pg-dd-url'):'',enabled:true}}); closeModal(); toast('DDNS 已创建','ok'); pgReload(); })">创建</button></div>`);
+    pgDdnsProviderChange();
+  };
+  window.pgAcmeChallengeChange = () => {
+    const ch = val('pg-ac-ch'); const isDns = ch==='dns01';
+    $('#pg-ac-dns-fields').style.display = isDns ? '' : 'none';
+    $('#pg-ac-dp-wrap').style.display = isDns ? '' : 'none';
+    $('#pg-ac-http-hint').style.display = isDns ? 'none' : '';
+    if (isDns) pgAcmeProviderChange();
+  };
+  window.pgAcmeProviderChange = () => {
+    const id = val('pg-ac-dp'); const m = acmeMetaOf(id); const needU = m.username_required !== false;
+    $('#pg-ac-du-label').textContent = (m.username_label||'用户名 / ID') + (needU?'（必填）':'（可留空）');
+    const u = $('#pg-ac-du'); u.placeholder = m.username_placeholder || ''; u.disabled = !needU; if(!needU) u.value='';
+    $('#pg-ac-ds-label').textContent = m.secret_label || '密钥 / 令牌';
+  };
+  window.pgCreateAcme = () => {
+    const metas = window._pgAcmeMeta || acmeDefaultMeta;
+    modal('申请 ACME 证书', `<label>域名</label><input id="pg-ac-d" placeholder="nas.example.com"><label>联系邮箱</label><input id="pg-ac-e" type="email" placeholder="admin@example.com"><div class="form-row"><div><label>验证方式</label><select id="pg-ac-ch" onchange="pgAcmeChallengeChange()"><option value="http01">HTTP-01（需要公网 80 端口）</option><option value="dns01">DNS-01（推荐，适合内网与端口受限）</option></select></div><div id="pg-ac-dp-wrap"><label>DNS 服务商</label><select id="pg-ac-dp" onchange="pgAcmeProviderChange()">${metas.map(m=>`<option value="${E(m.id)}">${E(m.name)}</option>`).join('')}</select></div></div><p class="sub" id="pg-ac-http-hint">HTTP-01 使用 Let's Encrypt 与 webroot 校验，需要域名解析到公网且 80 端口可被访问。</p><div id="pg-ac-dns-fields" style="display:none"><div class="form-row"><div><label id="pg-ac-du-label">用户名 / ID</label><input id="pg-ac-du" autocomplete="off"></div><div><label id="pg-ac-ds-label">密钥 / 令牌</label><input id="pg-ac-ds" type="password" autocomplete="new-password"></div></div><p class="sub">DNS-01 通过服务商 API 自动创建 _acme-challenge TXT 记录并在验证后清理；凭据加密保存，不会回显。</p></div><label class="sub"><input id="pg-ac-auto" type="checkbox" checked style="width:auto"> 自动续期（到期前 30 天自动续期）</label><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const ch=val('pg-ac-ch'); const body={domain:val('pg-ac-d'),email:val('pg-ac-e'),challenge:ch,auto_renew:chk('pg-ac-auto')}; if(ch==='dns01'){ body.dns_provider=val('pg-ac-dp'); const m=acmeMetaOf(body.dns_provider); body.dns_username=m.username_required===false?'':val('pg-ac-du'); body.dns_secret=val('pg-ac-ds'); } await api('/acme',{method:'POST',body}); closeModal(); toast('证书申请已提交，可在列表查看状态','ok'); pgReload(); })">申请证书</button></div>`);
+    pgAcmeChallengeChange();
+  };
+  define('ddns', '动态域名与证书', 'DDNS 更新与 ACME 自动证书分开管理；支持阿里云 DNS、腾讯云 DNSPod、Cloudflare、DuckDNS、dynv6、No-IP 与自定义接口。', [
     { label:'DDNS', render: async el => {
-      const r = await S('/ddns',{items:[]}); const rows = R(r).map(d=>[E(d.provider),E(d.domain),E(d.username||'-'),d.enabled?tag('启用','ok'):tag('停用','warn'),d.last_run_at?fmtDate(d.last_run_at):'从未',d.last_status||d.last_error||'-',`<div class="row-actions">${B('立即更新','pgAct(\'POST\',\'/ddns/'+encodeURIComponent(d.id)+'/run\',{},\'立即执行 DDNS 更新？\',\'更新指令已执行\')')}${B('删除','pgAct(\'DELETE\',\'/ddns/'+encodeURIComponent(d.id)+'\',null,\'删除该 DDNS 配置？\',\'已删除\')','sm danger')}</div>`]);
-      el.innerHTML = `<div class="card"><div class="toolbar"><h3>DDNS 配置</h3>${B('新增 DDNS','pgCreateDdns()','primary')}</div>${table(['服务商','域名','用户名','状态','最近更新','结果','操作'],rows,'暂无 DDNS 配置')}</div>`;
+      const r = await S('/ddns',{items:[]}); window._pgDdnsMeta = r.provider_meta || null;
+      const metaName = p => (ddnsMetaOf(p).name || p);
+      const rows = R(r).map(d=>[E(metaName(d.provider)),E(d.domain),E(d.username||'-'),d.enabled?tag('启用','ok'):tag('停用','warn'),d.last_run_at?fmtDate(d.last_run_at):'从未',`${E(d.last_status||'-')}${d.failure_count?` <span class="sub">连续失败 ${d.failure_count} 次${d.next_retry_at?'，下次重试 '+fmtDate(d.next_retry_at):''}</span>`:''}`,`<div class="row-actions">${B('立即更新','pgAct(\'POST\',\'/ddns/'+encodeURIComponent(d.id)+'/run\',{},\'立即执行 DDNS 更新？\',\'DDNS 更新成功\')')}${B('删除','pgAct(\'DELETE\',\'/ddns/'+encodeURIComponent(d.id)+'\',null,\'删除该 DDNS 配置？\',\'已删除\')','sm danger')}</div>`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>DDNS 配置</h3>${B('新增 DDNS','pgCreateDdns()','primary')}</div>${table(['服务商','域名','用户名 / ID','状态','最近更新','结果','操作'],rows,'暂无 DDNS 配置')}</div>`;
     }},
     { label:'Let\'s Encrypt 证书', render: async el => {
-      const r = await S('/acme',{items:[]}); const rows = R(r).map(a=>[E(a.domain),E(a.email),a.auto_renew?tag('自动续期','ok'):tag('手动','warn'),E(a.status||'-'),a.expires_at?fmtDate(a.expires_at):'-',B('续期','pgAct(\'POST\',\'/acme/'+encodeURIComponent(a.id)+'/renew\',{},\'立即续期该证书？\',\'续期请求已提交\')')]);
-      el.innerHTML = `<div class="card"><div class="toolbar"><h3>ACME 证书</h3>${B('申请证书','pgCreateAcme()','primary')}</div>${table(['域名','邮箱','续期','状态','到期时间','操作'],rows,'暂无 ACME 证书记录')}</div>`;
+      const r = await S('/acme',{items:[]}); window._pgAcmeMeta = r.dns_providers || null;
+      const metaName = id => (acmeMetaOf(id).name || id);
+      const rows = R(r).map(a=>[E(a.domain),E(a.email),a.challenge==='dns01'?tag('DNS-01 · '+metaName(a.dns_provider),'info'):tag('HTTP-01','info'),a.auto_renew?tag('自动续期','ok'):tag('手动','warn'),a.status==='issued'?tag('已签发','ok'):a.status==='failed'?tag('失败','err'):tag(a.status||'-','warn'),a.expires_at?fmtDate(a.expires_at):'-',`${a.last_error?`<span class="sub">${E(a.last_error)}</span>`:''}${B('续期','pgAct(\'POST\',\'/acme/'+encodeURIComponent(a.id)+'/renew\',{},\'立即续期该证书？\',\'续期请求已提交\')')}`]);
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>ACME 证书</h3>${B('申请证书','pgCreateAcme()','primary')}</div>${table(['域名','邮箱','验证方式','续期','状态','到期时间','操作'],rows,'暂无 ACME 证书记录')}</div>`;
     }}
   ]);
-  window.pgCreateDdns = () => modal('新增 DDNS', `<div class="form-row"><div><label>服务商</label><select id="pg-dd-p"><option value="duckdns">DuckDNS</option><option value="dynv6">dynv6</option><option value="noip">No-IP</option><option value="cloudflare">Cloudflare</option><option value="custom">Custom</option></select></div><div><label>域名</label><input id="pg-dd-d"></div><div><label>用户名</label><input id="pg-dd-u"></div><div><label>令牌 / 密码</label><input id="pg-dd-pw" type="password"></div></div><label>Custom 更新 URL（仅 custom 必填）</label><input id="pg-dd-url"><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/ddns',{method:'POST',body:{provider:val('pg-dd-p'),domain:val('pg-dd-d'),username:val('pg-dd-u'),password:val('pg-dd-pw')||null,update_url:val('pg-dd-url'),enabled:true}}); closeModal(); toast('DDNS 已创建','ok'); pgReload(); })">创建</button></div>`);
-  window.pgCreateAcme = () => modal('申请 ACME 证书', `<label>域名</label><input id="pg-ac-d" placeholder="nas.example.com"><label>联系邮箱</label><input id="pg-ac-e" type="email" placeholder="admin@example.com"><label class="sub"><input id="pg-ac-auto" type="checkbox" checked style="width:auto"> 自动续期</label><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ await api('/acme',{method:'POST',body:{domain:val('pg-ac-d'),email:val('pg-ac-e'),auto_renew:chk('pg-ac-auto')}}); closeModal(); toast('证书申请已提交','ok'); pgReload(); })">申请</button></div>`);
 
   // ================= 组合应用 =================
   define('compose', '组合应用与模板', '应用仓库、目录、模板与 Docker Compose 项目逐页管理。', [
     { label:'应用仓库', render: async el => {
       const r = await S('/apps/repositories',{items:[]}); const rows = R(r).map(x=>[E(x.name||x.url),E(x.url||'-'),fmtDate(x.last_refreshed_at||x.last_sync_at),`<div class="row-actions">${B('刷新','pgAct(\'POST\',\'/apps/repositories/'+encodeURIComponent(x.id)+'/refresh\',{},\'刷新该应用仓库？\',\'刷新完成\')')}${B('删除','pgAct(\'DELETE\',\'/apps/repositories/'+encodeURIComponent(x.id)+'\',null,\'删除该应用仓库？\',\'已删除\')','sm danger')}</div>`]);
-      el.innerHTML = `<div class="card"><div class="toolbar"><h3>应用仓库</h3>${B('新增仓库','pgJsonModal(\'新增应用仓库\',\'/apps/repositories\',\'POST\',{name:\'\',url:\'\'})','primary')}</div>${table(['名称','地址','最近刷新','操作'],rows,'暂无应用仓库')}</div>`;
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>应用仓库</h3>${B('新增仓库','pgCreateAppRepo()','primary')}</div>${table(['名称','地址','最近刷新','操作'],rows,'暂无应用仓库')}</div>`;
     }},
     { label:'应用目录', render: async el => {
       const r = await S('/apps/catalog',{items:[]}); const rows = R(r).map(a=>[E(a.name),E(a.version||'-'),E(a.description||'-'),a.installed?tag('已安装','ok'):B('安装','pgAct(\'POST\',\'/apps/catalog/'+encodeURIComponent(a.id)+'/install\',{},\'从目录安装该应用？\',\'安装任务已创建\')','sm primary')]);
@@ -398,7 +466,7 @@
           </div>
           ${pending ? `<div class="card" style="margin-top:14px"><div class="toolbar"><h3>待确认更新</h3><button class="btn sm" onclick="pgUpdateConfirm()">确认当前新版本</button><button class="btn sm danger" onclick="pgUpdateRollback()">回滚上一版本</button></div><div class="kv"><div class="k">目标版本</div><div>${E(pending.version || '')}</div><div class="k">目标槽位</div><div>${E(pending.target_slot || '')}</div><div class="k">状态</div><div>${E(pgUpDlLabel(pending.status || 'installed'))}</div><div class="k">健康检查</div><div>已通过 ${E(pending.health_ok_checks || 0)} 次，失败 ${E(pending.health_failures || 0)} 次</div>${pending.health_last_error ? `<div class="k">最近错误</div><div>${E(pending.health_last_error)}</div>` : ''}</div><p class="sub">新版本启动后会自动进行健康检查；连续通过后自动确认并保留。若新槽启动失败，systemd-boot 会在 3 次尝试后自动回退。</p></div>` : ''}
           ${st.rollback_available && !pending ? `<div class="card" style="margin-top:14px"><div class="toolbar"><h3>回滚到上一版本</h3><button class="btn sm danger" onclick="pgUpdateRollback()">回滚并重启</button></div><p class="sub">回滚会同时恢复更新前的数据库快照与双 ESP 启动项，当前槽位文件会保留以便重新切换。</p></div>` : ''}
-          <div class="card" style="margin-top:14px"><h3>更新通道</h3><div class="form-row"><div><label>签名清单地址（manifest.json）</label><input id="pg-up-url" placeholder="https://github.com/caidiekeji/LINAS/releases/latest/download/manifest.json" value="${E(cfg.manifest_url || '')}"></div><div><label>检查间隔（小时）</label><input id="pg-up-int" type="number" min="1" max="168" value="${E(cfg.interval_hours || 24)}"></div><div><label>通道</label><select id="pg-up-chan"><option value="stable" ${cfg.channel === 'beta' ? '' : 'selected'}>稳定版 stable</option><option value="beta" ${cfg.channel === 'beta' ? 'selected' : ''}>测试版 beta</option></select></div></div><label style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><input id="pg-up-enabled" type="checkbox" style="width:auto" ${cfg.enabled ? 'checked' : ''}><span>开启自动检查更新（只检查并提示，不自动下载或安装）</span></label><div class="form-actions"><button class="btn primary" onclick="pgUpdateSaveAuto()">保存更新通道</button></div><p class="sub">更新包必须由内置公钥验签；签名、根镜像 SHA-256、A/B 双槽 UKI 哈希全部通过后才允许安装。</p></div>
+          <div class="card" style="margin-top:14px"><h3>更新通道</h3><div class="form-row"><div><label>签名清单地址（manifest.json）</label><input id="pg-up-url" placeholder="https://github.com/caidiekeji/LINAS/releases/latest/download/manifest.json" value="${E(cfg.manifest_url || '')}"></div><div><label>检查间隔（小时）</label><input id="pg-up-int" type="number" min="1" max="168" value="${E(cfg.interval_hours || 24)}"></div><div><label>通道</label><select id="pg-up-chan"><option value="stable" ${cfg.channel === 'beta' ? '' : 'selected'}>稳定版 stable</option><option value="beta" ${cfg.channel === 'beta' ? 'selected' : ''}>测试版 beta</option></select></div></div><label style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><input id="pg-up-enabled" type="checkbox" style="width:auto" ${cfg.enabled ? 'checked' : ''}><span>开启自动检查更新</span></label><label style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><input id="pg-up-autodl" type="checkbox" style="width:auto" ${cfg.auto_download ? 'checked' : ''}><span>发现新版本后后台预下载并校验（不会自动安装或重启；需约 1 GiB 数据分区空闲空间）</span></label><div class="form-actions"><button class="btn primary" onclick="pgUpdateSaveAuto()">保存更新通道</button></div><p class="sub">在线更新只写非活动系统槽位，用户数据与系统配置不变，不是重装或刷机。更新包必须由内置公钥验签；签名、根镜像 SHA-256、A/B 双槽 UKI 哈希全部通过后才允许安装。</p></div>
           <div class="card" style="margin-top:14px"><h3>更新历史</h3>${table(['版本','原版本','槽位','状态','说明','时间'], histRows, '暂无更新记录')}</div>
         </div>`;
       window._upLastDlState = dl.state;
@@ -415,10 +483,10 @@
     }},
     { label:'设备、时间与认证策略', render: async el => {
       const [loc, tz, ntp, name, idn, auth] = await Promise.all([S('/settings/locale'), S('/settings/timezone'), S('/settings/ntp'), S('/settings/device-name'), S('/system/identity'), S('/settings/auth-policy')]);
-      el.innerHTML = `<div class="card"><div class="toolbar"><h3>设备标识</h3><button class="btn sm" onclick="pgJsonModal('修改设备名称','/settings/device-name','PATCH',null)">修改名称</button></div>${KV(name)}${PRE('系统身份',idn)}</div>
-      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>区域与语言</h3><button class="btn sm" onclick="pgJsonModal('修改区域与语言','/settings/locale','PUT')">编辑</button></div><pre class="code" style="white-space:pre-wrap">${J(loc)}</pre></div>
-      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>时区与系统时间</h3><button class="btn sm" onclick="pgJsonModal('修改时区','/settings/timezone','PUT')">修改时区</button><button class="btn sm" onclick="pgJsonModal('设置系统时间','/system/time','PUT')">设置时间</button><button class="btn sm" onclick="pgAct('POST','/system/ntp/sync',{},\'立即与 NTP 服务器同步时间？\',\'时间已同步\')">立即 NTP 同步</button></div>${KV(tz)}</div>
-      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>NTP 服务</h3><button class="btn sm" onclick="pgJsonModal('修改 NTP 配置','/settings/ntp','PUT')">编辑 NTP</button></div><pre class="code" style="white-space:pre-wrap">${J(ntp)}</pre></div>
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>设备标识</h3><button class="btn sm" onclick="pgEditDeviceName(${js(name.device_name||name.name||'')})">修改名称</button></div>${KV(name)}${PRE('系统身份',idn)}</div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>区域与语言</h3><button class="btn sm" onclick="pgEditLocale(${js(loc.locale||'zh-CN')})">编辑</button></div><pre class="code" style="white-space:pre-wrap">${J(loc)}</pre></div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>时区与系统时间</h3><button class="btn sm" onclick="pgEditTimezone(${js(tz.timezone||'Asia/Shanghai')})">修改时区</button><button class="btn sm" onclick="pgSetSystemTime()">设置时间</button><button class="btn sm" onclick="pgAct('POST','/system/ntp/sync',{},\'立即与 NTP 服务器同步时间？\',\'时间已同步\')">立即 NTP 同步</button></div>${KV(tz)}</div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>NTP 服务</h3><button class="btn sm" onclick="pgEditNtp(${js(ntp)})">编辑 NTP</button></div><pre class="code" style="white-space:pre-wrap">${J(ntp)}</pre></div>
       <div class="card" style="margin-top:14px"><div class="toolbar"><h3>双因素认证与登录策略</h3><button class="btn sm" onclick="pgEditAuthPolicyJson()">高级参数 JSON</button></div>
         <p class="sub">双因素认证默认关闭，各角色按需勾选；开启后对应角色的用户下次登录会被要求绑定身份验证器；若当前账户尚未绑定，保存后需先完成绑定。</p>
         <div style="display:grid;gap:10px;margin:10px 0 14px">
@@ -529,7 +597,7 @@
     pgReload();
   });
   window.pgUpdateSaveAuto = () => run(async () => {
-    const body = { enabled: chk('pg-up-enabled'), manifest_url: val('pg-up-url'), interval_hours: Number(val('pg-up-int') || 24), channel: val('pg-up-chan') || 'stable' };
+    const body = { enabled: chk('pg-up-enabled'), manifest_url: val('pg-up-url'), interval_hours: Number(val('pg-up-int') || 24), channel: val('pg-up-chan') || 'stable', auto_download: chk('pg-up-autodl') };
     await api('/updates/auto', {method:'PUT', body});
     toast('更新通道已保存', 'ok'); pgReload();
   });

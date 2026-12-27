@@ -3,6 +3,7 @@ use axum::{
     extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode},
 };
+use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,6 +23,17 @@ type HmacSha256 = Hmac<Sha256>;
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
 fn nf(trace: &str, what: &str) -> ApiError { ApiError::new(trace, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { out.push(b as char); }
+        else { out.push('%'); out.push_str(&format!("{b:02X}")); }
+    }
+    out
+}
+const NOTIFICATION_KINDS: &[&str] = &["webhook", "email", "wecom", "dingtalk", "feishu", "bark", "serverchan"];
+pub fn notification_kind_supported(kind: &str) -> bool { NOTIFICATION_KINDS.contains(&kind) }
+pub fn notification_requires_secret(kind: &str) -> bool { matches!(kind, "bark" | "serverchan") }
 
 
 /// A-93 引用 A-86：通知 Webhook URL 仅允许 HTTPS；LAN http 需显式允许且目标为 RFC1918。
@@ -97,9 +109,31 @@ fn classify_smtp_error(stderr: &str, status: Option<i32>) -> String {
     format!("{stage}失败（curl 退出码 {code}）：{}", stderr.chars().take(400).collect::<String>())
 }
 
+async fn post_json_via_file(state: &AppState, url: &str, content_type: &str, body: &str, event_id: &str) -> Result<(u16, String, String), String> {
+    let path = format!("/run/linas/notify-{event_id}.body");
+    priv_write_file(state, &path, body, 0o600, "notification").await.map_err(|_| "无法写入通知临时文件".to_string())?;
+    let args = vec![
+        "-sS".into(), "--max-time".into(), "8".into(), "-w".into(), "\n%{http_code}".into(),
+        "-X".into(), "POST".into(), "-H".into(), format!("Content-Type: {content_type}"),
+        "--data-binary".into(), format!("@{path}"), "--url".into(), url.to_string(),
+    ];
+    let out = priv_exec(state, "curl", &args, None, "notification").await;
+    let _ = priv_exec(state, "rm", &["-f".into(), path], None, "notification").await;
+    let out = out.map_err(|_| "执行通知发送失败".to_string())?;
+    let mut parts = out.stdout.rsplitn(2, '\n');
+    let code: u16 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+    let resp_body = parts.next().unwrap_or("").to_string();
+    if code == 0 || !(200..300).contains(&code) {
+        let stage = if code == 0 { classify_network_error(out.stderr.trim()) } else { "响应阶段" };
+        return Err(format!("{stage}：通知端点返回 HTTP {code} {}", out.stderr.trim().chars().take(200).collect::<String>()));
+    }
+    Ok((code, resp_body, out.stderr))
+}
+
 async fn deliver_external(state: &AppState, kind: &str, name: &str, config: &Value, secret: &str, severity: &str, title: &str, body: &str, event_id: &str) -> Result<Value, String> {
     let now = iso_now();
     let payload = json!({"event": "linas.alert", "severity": severity, "title": title, "message": body, "notification": name, "timestamp": now}).to_string();
+    let text = format!("【{}】{}：{}", severity, title, body.chars().take(1800).collect::<String>());
     match kind {
         "webhook" => {
             let url = config["url"].as_str().unwrap_or("").to_string();
@@ -152,6 +186,63 @@ async fn deliver_external(state: &AppState, kind: &str, name: &str, config: &Val
                 if out.ok { Ok(json!({"smtp": host})) } else { Err(format!("{}（SMTP 服务器 {}:{}）", classify_smtp_error(out.stderr.trim(), out.status), host, port)) }
             }
         }
+        "wecom" => {
+            let url = config["webhook_url"].as_str().unwrap_or("").trim();
+            let allow_lan = config["allow_lan_http"].as_bool().unwrap_or(false);
+            if !url.starts_with("https://") && !(allow_lan && url.starts_with("http://")) { return Err("企业微信机器人需要 HTTPS Webhook 地址（局域网 HTTP 需显式允许）".into()); }
+            let data = json!({"msgtype": "text", "text": {"content": text}}).to_string();
+            let (code, resp, _) = post_json_via_file(state, url, "application/json", &data, event_id).await?;
+            let j: Value = serde_json::from_str(&resp).map_err(|_| format!("企业微信返回非 JSON 响应（HTTP {code}）：{}", resp.chars().take(160).collect::<String>()))?;
+            if j["errcode"].as_i64().unwrap_or(-1) == 0 { Ok(json!({"http_status": code})) } else { Err(format!("企业微信返回 errcode={} {}", j["errcode"], j["errmsg"].as_str().unwrap_or(""))) }
+        }
+        "dingtalk" => {
+            let base = config["webhook_url"].as_str().unwrap_or("").trim();
+            let allow_lan = config["allow_lan_http"].as_bool().unwrap_or(false);
+            if !base.starts_with("https://") && !(allow_lan && base.starts_with("http://")) { return Err("钉钉机器人需要 HTTPS Webhook 地址（局域网 HTTP 需显式允许）".into()); }
+            let mut url = base.to_string();
+            if !secret.is_empty() {
+                let ts = chrono::Utc::now().timestamp_millis();
+                let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| "钉钉签名初始化失败")?;
+                mac.update(format!("{ts}\n{secret}").as_bytes());
+                let sign = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+                url.push_str(if url.contains('?') { "&" } else { "?" });
+                url.push_str(&format!("timestamp={ts}&sign={}", url_encode(&sign)));
+            }
+            let data = json!({"msgtype": "text", "text": {"content": text}}).to_string();
+            let (code, resp, _) = post_json_via_file(state, &url, "application/json", &data, event_id).await?;
+            let j: Value = serde_json::from_str(&resp).map_err(|_| format!("钉钉返回非 JSON 响应（HTTP {code}）：{}", resp.chars().take(160).collect::<String>()))?;
+            if j["errcode"].as_i64().unwrap_or(-1) == 0 { Ok(json!({"http_status": code})) } else { Err(format!("钉钉返回 errcode={} {}", j["errcode"], j["errmsg"].as_str().unwrap_or(""))) }
+        }
+        "feishu" => {
+            let url = config["webhook_url"].as_str().unwrap_or("").trim();
+            let allow_lan = config["allow_lan_http"].as_bool().unwrap_or(false);
+            if !url.starts_with("https://") && !(allow_lan && url.starts_with("http://")) { return Err("飞书机器人需要 HTTPS Webhook 地址（局域网 HTTP 需显式允许）".into()); }
+            let data = json!({"msg_type": "text", "content": {"text": text}}).to_string();
+            let (code, resp, _) = post_json_via_file(state, url, "application/json", &data, event_id).await?;
+            let j: Value = serde_json::from_str(&resp).map_err(|_| format!("飞书返回非 JSON 响应（HTTP {code}）：{}", resp.chars().take(160).collect::<String>()))?;
+            let err_ok = j["code"].as_i64().map(|v| v == 0).unwrap_or(true) && j["StatusCode"].as_i64().map(|v| v == 0).unwrap_or(true);
+            if err_ok { Ok(json!({"http_status": code})) } else { Err(format!("飞书返回 code={} {}", j["code"], j["msg"].as_str().unwrap_or(""))) }
+        }
+        "bark" => {
+            let server = config["server_url"].as_str().filter(|v| !v.is_empty()).unwrap_or("https://api.day.app").trim_end_matches('/');
+            let allow_lan = config["allow_lan_http"].as_bool().unwrap_or(false);
+            let valid_scheme = server.starts_with("https://") || (allow_lan && server.starts_with("http://"));
+            if !valid_scheme { return Err("Bark 服务器地址必须以 https:// 开头（局域网 HTTP 需显式允许）".into()); }
+            if secret.is_empty() { return Err("Bark 需要设备 Key".into()); }
+            let url = format!("{server}/push");
+            let data = json!({"device_key": secret, "title": title, "body": body, "group": "LINAS"}).to_string();
+            let (code, resp, _) = post_json_via_file(state, &url, "application/json", &data, event_id).await?;
+            let j: Value = serde_json::from_str(&resp).map_err(|_| format!("Bark 返回非 JSON 响应（HTTP {code}）：{}", resp.chars().take(160).collect::<String>()))?;
+            if j["code"].as_i64().map(|v| v == 200).unwrap_or(false) { Ok(json!({"http_status": code})) } else { Err(format!("Bark 返回 code={} {}", j["code"], j["message"].as_str().unwrap_or(""))) }
+        }
+        "serverchan" => {
+            if secret.is_empty() || !secret.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) { return Err("Server 酱 SendKey 不合法".into()); }
+            let url = format!("https://sctapi.ftqq.com/{secret}.send");
+            let data = format!("title={}&desp={}", url_encode(&format!("[LINAS] {title}")), url_encode(&format!("**级别**：{severity}\n\n{body}")));
+            let (code, resp, _) = post_json_via_file(state, &url, "application/x-www-form-urlencoded", &data, event_id).await?;
+            let j: Value = serde_json::from_str(&resp).map_err(|_| format!("Server 酱返回非 JSON 响应（HTTP {code}）：{}", resp.chars().take(160).collect::<String>()))?;
+            if j["code"].as_i64().unwrap_or(-1) == 0 { Ok(json!({"http_status": code})) } else { Err(format!("Server 酱返回 code={} {}", j["code"], j["message"].as_str().unwrap_or(""))) }
+        }
         _ => Ok(json!({"in_app": true})),
     }
 }
@@ -187,7 +278,7 @@ async fn send_notification_row(state: &AppState, row: &sqlx::sqlite::SqliteRow, 
     let _ = sqlx::query("INSERT INTO notification_events (id, notification_id, severity, title, body, status, error, created_at, sent_at, retry_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)")
         .bind(&event_id).bind(&id).bind(severity).bind(title).bind(body).bind(status).bind(&error).bind(&now).bind(&sent_at).execute(&state.pool).await;
     if let Err(first_err) = result {
-        if matches!(kind.as_str(), "webhook" | "email") {
+        if kind != "inapp" {
             let st = state.clone(); let eid = event_id.clone(); let nid = id.clone(); let nm = name.clone(); let sv = severity.to_string();
             let tt = title.to_string(); let bb = body.to_string(); let fe = first_err.clone();
             tokio::spawn(async move {
@@ -266,7 +357,7 @@ pub async fn notify_event_categorized(state: &AppState, severity: &str, category
         // 维护窗口内仅保留站内记录，不发送邮件/Webhook 等外部渠道。
         return;
     }
-    let rows = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE enabled = 1 AND kind IN ('webhook', 'email')").fetch_all(&state.pool).await.unwrap_or_default();
+    let rows = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE enabled = 1 AND kind <> 'inapp'").fetch_all(&state.pool).await.unwrap_or_default();
     for row in rows {
         if severity_rank(severity) < severity_rank(&row_str(&row, "min_severity")) { continue; }
         let cid = row_str(&row, "id");
@@ -329,6 +420,54 @@ pub async fn list_notifications(State(state): State<AppState>, Extension(req): E
     Ok(Json(json!({"items": items, "events": events})))
 }
 
+/// 通知渠道配置白名单校验；创建与编辑共用，避免两处规则漂移。
+pub fn validate_notification_config(kind: &str, config: &Value, t: &str) -> Result<(), ApiError> {
+    match kind {
+        "webhook" => {
+            let url = config["url"].as_str().unwrap_or("").trim();
+            if url.is_empty() { return Err(ApiError::field(t, "config.url", "Webhook URL 必填")); }
+            validate_webhook_url(url, config["allow_lan_http"].as_bool().unwrap_or(false), t)?;
+        }
+        "wecom" | "dingtalk" | "feishu" => {
+            let url = config["webhook_url"].as_str().unwrap_or("").trim();
+            if url.is_empty() { return Err(ApiError::field(t, "config.webhook_url", "机器人 Webhook 地址必填")); }
+            let allow_lan = config["allow_lan_http"].as_bool().unwrap_or(false);
+            validate_webhook_url(url, allow_lan, t).map_err(|_| ApiError::field(t, "config.webhook_url", "机器人 Webhook 必须是 HTTPS 地址，且不能包含凭据或指向本机管理端口"))?;
+        }
+        "bark" => {
+            let server = config["server_url"].as_str().unwrap_or("").trim();
+            if !server.is_empty() {
+                validate_webhook_url(server, config["allow_lan_http"].as_bool().unwrap_or(false), t)
+                    .map_err(|_| ApiError::field(t, "config.server_url", "Bark 服务器地址不合法（自建 HTTP 仅允许显式允许的局域网地址）"))?;
+            }
+        }
+        "serverchan" => {}
+        "email" => {
+            let host = config["smtp_host"].as_str().or_else(|| config["smtp"].as_str()).unwrap_or("");
+            if host.is_empty() || host.len() > 253 || host.contains(char::is_whitespace) || host.contains('/') { return Err(ApiError::field(t, "config.smtp_host", "SMTP 主机必填且必须合法")); }
+            let port = config["smtp_port"].as_i64().or_else(|| config["port"].as_i64()).unwrap_or(587);
+            if !(1..=65535).contains(&port) { return Err(ApiError::field(t, "config.port", "端口允许 1–65535")); }
+            let enc = config["encryption"].as_str().unwrap_or("starttls");
+            if !matches!(enc, "tlsx" | "tls" | "starttls") { return Err(ApiError::field(t, "config.encryption", "邮件加密必须为 STARTTLS 或 TLS")); }
+            let from = config["from"].as_str().unwrap_or("");
+            if !from.contains('@') || from.len() > 320 { return Err(ApiError::field(t, "config.from", "发件地址不合法")); }
+            let to = config["to"].as_array().ok_or_else(|| ApiError::field(t, "config.to", "收件人列表必填"))?;
+            if to.is_empty() || to.len() > 10 { return Err(ApiError::field(t, "config.to", "收件人数量允许 1–10 个")); }
+            for x in to { let s = x.as_str().unwrap_or(""); if !s.contains('@') || s.len() > 320 { return Err(ApiError::field(t, "config.to", "收件地址不合法")); } }
+        }
+        "inapp" => {}
+        _ => return Err(ApiError::field(t, "kind", "不支持的通知渠道类型")),
+    }
+    Ok(())
+}
+
+pub fn validate_notification_secret(kind: &str, has_secret: bool, t: &str) -> Result<(), ApiError> {
+    if notification_requires_secret(kind) && !has_secret {
+        return Err(ApiError::field(t, "secret", if kind == "bark" { "Bark 需要设备 Key" } else { "Server 酱需要 SendKey" }));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationReq { pub kind: String, pub name: String, #[serde(default)] pub config: Value, pub secret: Option<String>, #[serde(default = "default_min_sev")] pub min_severity: String, #[serde(default = "default_true")] pub enabled: bool }
@@ -337,25 +476,13 @@ fn default_min_sev() -> String { "warning".into() } fn default_true() -> bool { 
 pub async fn create_notification(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<NotificationReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0; require_cap(&ctx, trace, "security.manage")?;
     if body.kind == "inapp" { return Err(ApiError::field(trace, "kind", "桌面与站内通知为系统固定渠道，不可新增")); }
-    if !matches!(body.kind.as_str(), "webhook" | "email") { return Err(ApiError::field(trace, "kind", "kind 允许 webhook、email")); }
+    if !notification_kind_supported(&body.kind) { return Err(ApiError::field(trace, "kind", "kind 允许 webhook、email、wecom、dingtalk、feishu、bark、serverchan")); }
     if !valid_name(&body.name, 80) || body.name.trim().is_empty() { return Err(ApiError::field(trace, "name", "通知名称不合法")); }
     if !matches!(body.min_severity.as_str(), "info" | "warning" | "critical") { return Err(ApiError::field(trace, "min_severity", "min_severity 允许 info、warning、critical")); }
     if !body.config.is_object() { return Err(ApiError::field(trace, "config", "config 必须是 JSON 对象")); }
-    if body.kind == "webhook" {
-        let url = body.config["url"].as_str().unwrap_or("");
-        let allow_lan = body.config["allow_lan_http"].as_bool().unwrap_or(false);
-        validate_webhook_url(url, allow_lan, trace)?;
-    }
-    if body.kind == "email" {
-        let host = body.config["smtp_host"].as_str().or_else(|| body.config["smtp"].as_str()).unwrap_or("");
-        if host.is_empty() || host.len() > 253 || host.contains(char::is_whitespace) || host.contains('/') { return Err(ApiError::field(trace, "config.smtp_host", "SMTP 主机必填且必须合法")); }
-        if !body.config["from"].as_str().unwrap_or("").contains('@') || body.config["to"].as_array().map(|a| a.is_empty() || a.len() > 10).unwrap_or(true) { return Err(ApiError::field(trace, "config", "邮件通知需要 smtp_host、from、to（1–10 个收件人）")); }
-    }
-    if body.kind == "email" {
-        let enc = body.config["encryption"].as_str().unwrap_or("starttls");
-        if !matches!(enc, "starttls" | "tls" | "tlsx") { return Err(ApiError::field(trace, "config.encryption", "邮件加密仅支持 STARTTLS 或 TLS，不允许无加密")); }
-        let to = body.config["to"].as_array().map(|a| a.len()).unwrap_or(0);
-        if to == 0 || to > 10 { return Err(ApiError::field(trace, "config.to", "收件人数量允许 1–10 个")); }
+    validate_notification_config(&body.kind, &body.config, trace)?;
+    if notification_requires_secret(&body.kind) && body.secret.as_deref().unwrap_or("").is_empty() {
+        return Err(ApiError::field(trace, "secret", if body.kind == "bark" { "Bark 需要设备 Key" } else { "Server 酱需要 SendKey" }));
     }
     // Webhook 首次创建自动生成签名密钥 whsec_*，仅响应中显示一次，加密落库用于 HMAC-SHA256。
     let generated_secret: Option<String> = if body.kind == "webhook" && body.secret.as_deref().unwrap_or("").is_empty() { use rand::RngCore; let mut b = [0u8; 32]; rand::thread_rng().fill_bytes(&mut b); Some(format!("whsec_{}", hex(&b))) } else { None };
@@ -914,39 +1041,61 @@ pub async fn set_auto_update(State(state): State<AppState>, Extension(req): Exte
 
 // ---------------- DDNS & ACME ----------------
 
-fn ddns_curl_url(provider: &str, update_url: &str, domain: &str, username: &str, password: &str, ip: &str) -> Result<String, String> {
-    if !update_url.is_empty() {
-        let u = update_url.replace("{ip}", ip).replace("{domain}", domain).replace("{username}", username).replace("{password}", password);
-        if !u.starts_with("http://") && !u.starts_with("https://") { return Err("update_url 必须以 http:// 或 https:// 开头".into()); }
-        return Ok(u);
-    }
-    match provider {
-        "duckdns" => Ok(format!("https://www.duckdns.org/update?domains={domain}&token={}&ip={ip}&verbose=true", password.replace(' ', ""))),
-        "dynv6" => Ok(format!("https://dynv6.com/api/update?hostname={domain}&token={}&ipv4={ip}", password.replace(' ', ""))),
-        "noip" => Ok(format!("https://{username}:{}@dynupdate.no-ip.com/nic/update?hostname={domain}&myip={ip}", password)),
-        "cloudflare" => Ok(format!("https://api.cloudflare.com/client/v4/zones/{username}/dns_records/{domain}")),
-        _ => Err("未知的 DDNS 服务商".into()),
-    }
+fn ddns_provider_meta() -> Value {
+    json!([
+        {"id":"cloudflare","name":"Cloudflare","username_label":"Zone ID","username_placeholder":"32 位 Zone ID","secret_label":"API Token","domain_placeholder":"nas.example.com"},
+        {"id":"alidns","name":"阿里云 DNS","username_label":"AccessKey ID","username_placeholder":"LTAI...","secret_label":"AccessKey Secret","domain_placeholder":"nas.example.com"},
+        {"id":"dnspod","name":"腾讯云 DNSPod","username_label":"SecretId","username_placeholder":"AKID...","secret_label":"SecretKey","domain_placeholder":"nas.example.com"},
+        {"id":"duckdns","name":"DuckDNS","username_label":"无需填写","username_placeholder":"","secret_label":"Token","domain_placeholder":"mynas 或 mynas.duckdns.org","username_required":false},
+        {"id":"dynv6","name":"dynv6","username_label":"无需填写","username_placeholder":"","secret_label":"Token","domain_placeholder":"mynas.dynv6.net","username_required":false},
+        {"id":"noip","name":"No-IP","username_label":"用户名 / 邮箱","username_placeholder":"user@example.com","secret_label":"密码","domain_placeholder":"nas.ddns.net"},
+        {"id":"custom","name":"自定义更新 URL","username_label":"用户名（可选）","username_placeholder":"","secret_label":"密码 / 令牌","domain_placeholder":"nas.example.com"}
+    ])
 }
 
-/// Execute a DDNS update with curl using argv directly. A curl config file (-K) is
-/// deliberately avoided because user-supplied values containing newlines could inject
-/// config directives such as `url` or `upload-file`.
-async fn ddns_http_call(state: &AppState, provider: &str, url: &str, domain: &str, password: &str, ip: &str, trace: &str) -> Result<CmdOutput, ApiError> {
-    let mut args: Vec<String> = vec!["-fsS".into(), "--max-time".into(), "15".into(), "--proto".into(), "=http,https".into()];
-    if provider == "cloudflare" {
-        let body = serde_json::json!({"type": "A", "name": domain, "content": ip, "ttl": 120}).to_string();
-        args.extend(["-X".into(), "PATCH".into(), "-H".into(), format!("Authorization: Bearer {password}"), "-H".into(), "Content-Type: application/json".into(), "--data-raw".into(), body]);
+fn valid_ddns_domain(provider: &str, domain: &str) -> Result<(), String> {
+    let d = domain.trim();
+    if d.is_empty() || d.len() > 253 || d.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '&' | '/' | '\\' | '*' | '#')) {
+        return Err("域名不合法".into());
     }
-    args.extend(["--url".into(), url.to_string()]);
-    priv_exec(state, "curl", &args, None, trace).await
+    if provider == "duckdns" {
+        if d.contains('.') && (!d.ends_with(".duckdns.org") || d == ".duckdns.org") { return Err("DuckDNS 请填写子域名（如 mynas）或 mynas.duckdns.org".into()); }
+        return Ok(());
+    }
+    if !d.contains('.') || d.starts_with('.') || d.ends_with('.') || d.contains("..") { return Err("请输入完整域名，如 nas.example.com".into()); }
+    Ok(())
+}
+
+fn valid_ddns_username(provider: &str, username: &str) -> Result<(), String> {
+    let u = username.trim();
+    if u.len() > 200 || u.chars().any(|c| c.is_control() || c.is_whitespace()) { return Err("用户名或 ID 不合法".into()); }
+    let required = matches!(provider, "cloudflare" | "alidns" | "dnspod" | "noip");
+    if required && u.is_empty() {
+        return Err(match provider {
+            "cloudflare" => "Cloudflare 必须填写 Zone ID（32 位十六进制）".into(),
+            "alidns" => "阿里云 DNS 必须填写 AccessKey ID".into(),
+            "dnspod" => "腾讯云 DNSPod 必须填写 SecretId".into(),
+            _ => "No-IP 必须填写用户名".into(),
+        });
+    }
+    if provider == "cloudflare" && (u.len() != 32 || !u.chars().all(|c| c.is_ascii_hexdigit())) {
+        return Err("Cloudflare Zone ID 应为 32 位十六进制字符串（在域名概览页获取）".into());
+    }
+    Ok(())
 }
 
 pub async fn list_ddns(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
-    let rows = sqlx::query("SELECT id, provider, domain, username, update_url, enabled, last_ip, last_status, last_run_at, created_at FROM ddns_configs ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "provider": row_str(&r,"provider"), "domain": row_str(&r,"domain"), "username": row_str(&r,"username"), "update_url": row_str(&r,"update_url"), "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "last_ip": row_opt_str(&r,"last_ip"), "last_status": row_opt_str(&r,"last_status"), "last_run_at": row_opt_str(&r,"last_run_at"), "created_at": row_str(&r,"created_at")})).collect();
-    Ok(Json(json!({"items": items, "providers": ["duckdns", "dynv6", "noip", "cloudflare", "custom"]})))
+    let rows = sqlx::query("SELECT id, provider, domain, username, update_url, enabled, last_ip, last_status, last_run_at, failure_count, next_retry_at, created_at FROM ddns_configs ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({
+        "id": row_str(&r,"id"), "provider": row_str(&r,"provider"), "domain": row_str(&r,"domain"),
+        "username": row_str(&r,"username"), "update_url": row_str(&r,"update_url"),
+        "enabled": r.try_get::<i64,_>("enabled").unwrap_or(1) != 0, "last_ip": row_opt_str(&r,"last_ip"),
+        "last_status": row_opt_str(&r,"last_status"), "last_run_at": row_opt_str(&r,"last_run_at"),
+        "failure_count": r.try_get::<i64,_>("failure_count").unwrap_or(0), "next_retry_at": row_opt_str(&r,"next_retry_at"),
+        "created_at": row_str(&r,"created_at")
+    })).collect();
+    Ok(Json(json!({"items": items, "providers": ["duckdns", "dynv6", "noip", "cloudflare", "alidns", "dnspod", "custom"], "provider_meta": ddns_provider_meta()})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -955,21 +1104,32 @@ pub struct DdnsReq { pub provider: String, pub domain: String, #[serde(default)]
 
 pub async fn create_ddns(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<DdnsReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
-    if !matches!(body.provider.as_str(), "duckdns" | "dynv6" | "noip" | "cloudflare" | "custom") { return Err(ApiError::field(trace, "provider", "不支持的服务商")); }
-    if body.domain.len() > 253 || body.domain.contains([' ', '\n', '\r', '?', '&', '/', '\\']) || body.domain.is_empty() { return Err(ApiError::field(trace, "domain", "域名不合法")); }
-    if body.username.len() > 200 || body.username.contains(['\n', '\r', ' ']) { return Err(ApiError::field(trace, "username", "用户名不合法")); }
-    if body.provider == "custom" && body.update_url.is_empty() { return Err(ApiError::field(trace, "update_url", "custom 服务商必须提供 update_url")); }
-    if !body.update_url.is_empty() && body.update_url.len() > 1024 { return Err(ApiError::field(trace, "update_url", "update_url 过长")); }
-    if body.update_url.chars().any(|c| c.is_control() || c.is_whitespace()) { return Err(ApiError::field(trace, "update_url", "update_url 不得包含空白或控制字符")); }
+    if !matches!(body.provider.as_str(), "duckdns" | "dynv6" | "noip" | "cloudflare" | "alidns" | "dnspod" | "custom") {
+        return Err(ApiError::field(trace, "provider", "不支持的服务商"));
+    }
+    let domain = body.domain.trim().to_string();
+    valid_ddns_domain(&body.provider, &domain).map_err(|e| ApiError::field(trace, "domain", e))?;
+    let username = body.username.trim().to_string();
+    valid_ddns_username(&body.provider, &username).map_err(|e| ApiError::field(trace, "username", e))?;
+    if body.provider == "custom" {
+        let u = body.update_url.trim();
+        if u.is_empty() { return Err(ApiError::field(trace, "update_url", "custom 服务商必须提供 update_url")); }
+        if u.len() > 1024 || !u.starts_with("http://") && !u.starts_with("https://") || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(ApiError::field(trace, "update_url", "update_url 必须是不含空白/控制字符的 http:// 或 https:// 地址，最长 1024"));
+        }
+    }
+    if body.update_url.len() > 1024 || body.update_url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ApiError::field(trace, "update_url", "update_url 不得包含空白或控制字符"));
+    }
     let pass = body.password.unwrap_or_default();
     if pass.is_empty() { return Err(ApiError::field(trace, "password", "DDNS 需要鉴权令牌或密码")); }
-    if pass.chars().any(char::is_control) { return Err(ApiError::field(trace, "password", "令牌或密码不得包含换行或其他控制字符")); }
+    if pass.chars().any(char::is_control) || pass.len() > 2048 { return Err(ApiError::field(trace, "password", "令牌或密码不得包含换行/控制字符或过长")); }
     let enc = state.master_key.seal(pass.as_bytes()).map_err(|_| internal(trace))?;
     let id = new_id(); let now = iso_now();
     sqlx::query("INSERT INTO ddns_configs (id, provider, domain, username, password_enc, update_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(&id).bind(&body.provider).bind(&body.domain).bind(&body.username).bind(&enc).bind(&body.update_url).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    audit_action(&state, &headers, &ctx, "ddns.create", "ddns", Some(&id), json!({"provider": body.provider, "domain": body.domain})).await;
-    Ok((StatusCode::CREATED, Json(json!({"id": id, "domain": body.domain, "provider": body.provider}))))
+        .bind(&id).bind(&body.provider).bind(&domain).bind(&username).bind(&enc).bind(body.update_url.trim()).bind(if body.enabled {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
+    audit_action(&state, &headers, &ctx, "ddns.create", "ddns", Some(&id), json!({"provider": body.provider, "domain": domain})).await;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "domain": domain, "provider": body.provider}))))
 }
 
 pub async fn delete_ddns(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
@@ -980,104 +1140,191 @@ pub async fn delete_ddns(State(state): State<AppState>, Extension(req): Extensio
     Ok(Json(json!({"deleted": true, "id": id})))
 }
 
-async fn public_ip(state: &AppState, trace: &str) -> Result<String, String> {
-    for url in ["https://api.ipify.org", "https://ifconfig.me/ip"] {
-        if let Ok(out) = priv_exec(state, "curl", &["-4".into(), "-fsS".into(), "--max-time".into(), "8".into(), url.into()], None, trace).await {
-            let ip = out.stdout.trim().to_string();
-            if out.ok && ip.parse::<std::net::Ipv4Addr>().is_ok() { return Ok(ip); }
+fn extract_public_ipv4(text: &str) -> Option<String> {
+    for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        if let Ok(ip) = token.parse::<std::net::Ipv4Addr>() {
+            if !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_broadcast() && !ip.is_unspecified() {
+                return Some(ip.to_string());
+            }
         }
     }
-    Err("无法从公网探测 IPv4 地址".into())
+    None
+}
+
+async fn public_ip(state: &AppState, trace: &str) -> Result<String, String> {
+    // 优先使用国内可达的纯文本回显服务，同时保留国际服务作为兜底。
+    for url in ["https://4.ipw.cn", "https://ip.3322.net", "https://api.ipify.org", "https://ifconfig.me/ip"] {
+        if let Ok(out) = priv_exec(state, "curl", &["-4".into(), "-fsS".into(), "--max-time".into(), "8".into(), url.into()], None, trace).await {
+            if out.ok {
+                if let Some(ip) = extract_public_ipv4(&out.stdout) { return Ok(ip); }
+            }
+        }
+    }
+    Err("无法从公网探测 IPv4 地址（已尝试 api.ipify.org、4.ipw.cn、ip.3322.net、ifconfig.me）".into())
+}
+
+struct DdnsOutcome { ip: Option<String>, ok: bool, message: String }
+
+async fn mark_ddns_failure(state: &AppState, id: &str, ip: Option<&str>, message: &str) {
+    let prev: i64 = sqlx::query_scalar("SELECT failure_count FROM ddns_configs WHERE id = ?").bind(id).fetch_optional(&state.pool).await.ok().flatten().unwrap_or(0);
+    let count = prev.saturating_add(1);
+    let delays = [1i64, 5, 15, 30];
+    let mins = delays[(count as usize).saturating_sub(1).min(delays.len() - 1)];
+    let now = chrono::Utc::now();
+    let next = (now + chrono::Duration::minutes(mins)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let status: String = message.chars().take(500).collect();
+    let _ = sqlx::query("UPDATE ddns_configs SET last_ip = COALESCE(?, last_ip), last_status = ?, last_run_at = ?, failure_count = ?, next_retry_at = ?, updated_at = ? WHERE id = ?")
+        .bind(ip).bind(status).bind(&now_s).bind(count).bind(&next).bind(&now_s).bind(id).execute(&state.pool).await;
+}
+
+async fn execute_ddns_update(state: &AppState, id: &str, trace: &str) -> Result<DdnsOutcome, ApiError> {
+    if get_setting(state, "offline_mode").await.as_deref() == Some("true") {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-OFFLINE", "离线模式已启用", "离线模式下禁止访问外部 DDNS 服务"));
+    }
+    let r = sqlx::query("SELECT provider, domain, username, password_enc, update_url FROM ddns_configs WHERE id = ?").bind(id)
+        .fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "DDNS 配置"))?;
+    let provider = row_str(&r, "provider"); let domain = row_str(&r, "domain"); let username = row_str(&r, "username"); let update_url = row_str(&r, "update_url");
+    let password = row_opt_str(&r, "password_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    if password.is_empty() {
+        let msg = "DDNS 凭据无法解密或为空，请重新填写后保存";
+        mark_ddns_failure(state, id, None, msg).await;
+        return Ok(DdnsOutcome { ip: None, ok: false, message: msg.into() });
+    }
+    let ip = match public_ip(state, trace).await {
+        Ok(ip) => ip,
+        Err(msg) => {
+            mark_ddns_failure(state, id, None, &msg).await;
+            return Err(ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-DDNS-IP", "公网 IP 探测失败", msg));
+        }
+    };
+    let cfg_path = format!("/run/linas/ddns-{}.json", new_id());
+    let cfg = json!({"provider": provider, "domain": domain, "username": username, "secret": password, "update_url": update_url, "ip": ip}).to_string();
+    priv_write_file(state, &cfg_path, &cfg, 0o600, trace).await?;
+    let exec = priv_exec(state, "linas-dns-update", &["update-a".into(), cfg_path.clone()], None, "ddns").await;
+    let _ = priv_exec(state, "rm", &["-f".into(), cfg_path], None, "ddns").await;
+    match exec {
+        Ok(o) if o.ok => {
+            let raw = o.stdout.trim();
+            let msg: String = if raw.is_empty() { format!("ok ip={ip}") } else { raw.chars().take(500).collect() };
+            let now = iso_now();
+            let _ = sqlx::query("UPDATE ddns_configs SET last_ip = ?, last_status = ?, last_run_at = ?, failure_count = 0, next_retry_at = NULL, updated_at = ? WHERE id = ?")
+                .bind(&ip).bind(&msg).bind(&now).bind(&now).bind(id).execute(&state.pool).await;
+            Ok(DdnsOutcome { ip: Some(ip), ok: true, message: msg })
+        }
+        Ok(o) => {
+            let err = if o.stderr.trim().is_empty() { format!("DNS 更新助手返回失败（退出码 {:?}）", o.status) } else { o.stderr.trim().chars().take(500).collect::<String>() };
+            mark_ddns_failure(state, id, Some(&ip), &err).await;
+            Ok(DdnsOutcome { ip: Some(ip), ok: false, message: err })
+        }
+        Err(e) => {
+            let err = format!("无法调用 DNS 更新助手：{}", e.detail.chars().take(300).collect::<String>());
+            mark_ddns_failure(state, id, Some(&ip), &err).await;
+            Ok(DdnsOutcome { ip: Some(ip), ok: false, message: err })
+        }
+    }
 }
 
 pub async fn run_ddns(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
-    if get_setting(&state, "offline_mode").await.as_deref() == Some("true") { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-OFFLINE", "离线模式已启用", "离线模式下禁止访问外部 DDNS 服务")); }
-    let r = sqlx::query("SELECT provider, domain, username, password_enc, update_url FROM ddns_configs WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "DDNS 配置"))?;
-    let provider = row_str(&r, "provider"); let domain = row_str(&r, "domain"); let username = row_str(&r, "username"); let update_url = row_str(&r, "update_url");
-    let password = row_opt_str(&r, "password_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
-    let ip = public_ip(&state, trace).await.map_err(|e| ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-DDNS-IP", "公网 IP 探测失败", e))?;
-    let url = ddns_curl_url(&provider, &update_url, &domain, &username, &password, &ip).map_err(|e| ApiError::field(trace, "update_url", e))?;
-    let out = ddns_http_call(&state, &provider, &url, &domain, &password, &ip, trace).await;
-    let (ok, status_text) = match out {
-        Ok(o) if o.ok && !o.stdout.to_ascii_lowercase().contains("badauth") && !o.stdout.to_ascii_lowercase().contains("nohost") && !o.stdout.to_ascii_lowercase().contains("\"success\":false") => (true, format!("ok ip={ip} {}", o.stdout.trim().chars().take(120).collect::<String>())),
-        Ok(o) => (false, format!("failed {}", o.stderr.trim().chars().take(200).collect::<String>())),
-        Err(_) => (false, "curl 执行失败".to_string()),
-    };
-    let now = iso_now();
-    let _ = sqlx::query("UPDATE ddns_configs SET last_ip = ?, last_status = ?, last_run_at = ?, updated_at = ? WHERE id = ?").bind(&ip).bind(&status_text).bind(&now).bind(&now).bind(&id).execute(&state.pool).await;
-    audit_action(&state, &headers, &ctx, "ddns.run", "ddns", Some(&id), json!({"ok": ok, "ip": ip})).await;
-    if ok { Ok(Json(json!({"ok": true, "ip": ip, "status": status_text}))) } else { Err(ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-DDNS-UPDATE", "DDNS 更新失败", status_text)) }
+    let outcome = execute_ddns_update(&state, &id, trace).await?;
+    audit_action(&state, &headers, &ctx, "ddns.run", "ddns", Some(&id), json!({"ok": outcome.ok, "ip": outcome.ip})).await;
+    if outcome.ok {
+        Ok(Json(json!({"ok": true, "ip": outcome.ip, "status": outcome.message})))
+    } else {
+        Err(ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-DDNS-UPDATE", "DDNS 更新失败", outcome.message))
+    }
 }
 
 pub async fn tick_ddns(state: &AppState) {
     if get_setting(state, "offline_mode").await.as_deref() == Some("true") { return; }
-    let rows = sqlx::query("SELECT id FROM ddns_configs WHERE enabled = 1 AND (last_run_at IS NULL OR last_run_at < ?)").bind((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339()).fetch_all(&state.pool).await.unwrap_or_default();
+    let now = chrono::Utc::now();
+    let stale = (now - chrono::Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let due = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let rows = sqlx::query("SELECT id FROM ddns_configs WHERE enabled = 1 AND (next_retry_at IS NULL OR next_retry_at <= ?) AND (last_run_at IS NULL OR last_run_at < ?) ORDER BY created_at ASC LIMIT 20")
+        .bind(&due).bind(&stale).fetch_all(&state.pool).await.unwrap_or_default();
     for r in rows {
         let id = row_str(&r, "id");
-        let _ = run_ddns_internal(state, &id).await;
+        match execute_ddns_update(state, &id, "ddns-tick").await {
+            Ok(o) if o.ok => tracing::info!(ddns = %id, ip = ?o.ip, "DDNS 更新成功"),
+            Ok(o) => tracing::warn!(ddns = %id, error = %o.message, "DDNS 更新失败，已按指数退避安排重试"),
+            Err(e) => tracing::warn!(ddns = %id, code = %e.code, "DDNS 更新未能执行"),
+        }
     }
 }
 
-async fn run_ddns_internal(state: &AppState, id: &str) -> Result<(), String> {
-    if get_setting(state, "offline_mode").await.as_deref() == Some("true") { return Err("offline".into()); }
-    let r = sqlx::query("SELECT provider, domain, username, password_enc, update_url FROM ddns_configs WHERE id = ?").bind(id).fetch_optional(&state.pool).await.map_err(|_| "db")?.ok_or("missing")?;
-    let provider = row_str(&r, "provider"); let domain = row_str(&r, "domain"); let username = row_str(&r, "username"); let update_url = row_str(&r, "update_url");
-    let password = row_opt_str(&r, "password_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
-    let ip = public_ip(state, "ddns-tick").await?;
-    let url = ddns_curl_url(&provider, &update_url, &domain, &username, &password, &ip)?;
-    let out = ddns_http_call(state, &provider, &url, &domain, &password, &ip, "ddns-tick").await;
-    let (ok, status_text) = match out { Ok(o) if o.ok => (true, format!("ok ip={ip} {}", o.stdout.trim().chars().take(120).collect::<String>())), Ok(o) => (false, format!("failed {}", o.stderr.trim().chars().take(200).collect::<String>())), Err(_) => (false, "curl 执行失败".into()) };
-    let now = iso_now();
-    let _ = sqlx::query("UPDATE ddns_configs SET last_ip = ?, last_status = ?, last_run_at = ?, updated_at = ? WHERE id = ?").bind(&ip).bind(&status_text).bind(&now).bind(&now).bind(id).execute(&state.pool).await;
-    if ok { Ok(()) } else { Err(status_text) }
+fn acme_provider_meta() -> Value {
+    json!([
+        {"id":"cloudflare","name":"Cloudflare","username_label":"Zone ID","username_placeholder":"32 位 Zone ID","secret_label":"API Token","username_required":true},
+        {"id":"alidns","name":"阿里云 DNS","username_label":"AccessKey ID","username_placeholder":"LTAI...","secret_label":"AccessKey Secret","username_required":true},
+        {"id":"dnspod","name":"腾讯云 DNSPod","username_label":"SecretId","username_placeholder":"AKID...","secret_label":"SecretKey","username_required":true},
+        {"id":"duckdns","name":"DuckDNS","username_label":"无需填写","username_placeholder":"","secret_label":"Token","username_required":false}
+    ])
 }
 
 pub async fn list_acme(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
-    let rows = sqlx::query("SELECT id, domain, email, provider, auto_renew, status, cert_path, key_path, expires_at, last_error, created_at FROM dns_acme ORDER BY created_at DESC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "domain": row_str(&r,"domain"), "email": row_str(&r,"email"), "provider": row_str(&r,"provider"), "auto_renew": r.try_get::<i64,_>("auto_renew").unwrap_or(1) != 0, "status": row_str(&r,"status"), "cert_path": row_str(&r,"cert_path"), "key_path": row_str(&r,"key_path"), "expires_at": row_opt_str(&r,"expires_at"), "last_error": row_opt_str(&r,"last_error"), "created_at": row_str(&r,"created_at")})).collect();
-    Ok(Json(json!({"items": items, "provider": "letsencrypt-http01-webroot", "webroot": "/var/www/linas-acme"})))
+    let rows = sqlx::query("SELECT id, domain, email, provider, challenge, dns_provider, auto_renew, status, cert_path, key_path, expires_at, last_error, created_at FROM dns_acme ORDER BY created_at DESC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
+    let items: Vec<Value> = rows.into_iter().map(|r| json!({
+        "id": row_str(&r,"id"), "domain": row_str(&r,"domain"), "email": row_str(&r,"email"),
+        "provider": row_str(&r,"provider"), "challenge": row_str(&r,"challenge"), "dns_provider": row_str(&r,"dns_provider"),
+        "auto_renew": r.try_get::<i64,_>("auto_renew").unwrap_or(1) != 0, "status": row_str(&r,"status"),
+        "cert_path": row_str(&r,"cert_path"), "key_path": row_str(&r,"key_path"),
+        "expires_at": row_opt_str(&r,"expires_at"), "last_error": row_opt_str(&r,"last_error"), "created_at": row_str(&r,"created_at")
+    })).collect();
+    Ok(Json(json!({"items": items, "provider": "letsencrypt-http01-webroot", "webroot": "/var/www/linas-acme", "dns_providers": acme_provider_meta()})))
 }
+
+fn default_acme_challenge() -> String { "http01".into() }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AcmeReq { pub domain: String, pub email: String, #[serde(default = "default_true")] pub auto_renew: bool }
+pub struct AcmeReq {
+    pub domain: String, pub email: String,
+    #[serde(default = "default_acme_challenge")] pub challenge: String,
+    #[serde(default)] pub dns_provider: String,
+    #[serde(default)] pub dns_username: String,
+    #[serde(default)] pub dns_secret: Option<String>,
+    #[serde(default = "default_true")] pub auto_renew: bool,
+}
 
 pub async fn request_acme(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<AcmeReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
-    if body.domain.len() > 253 || !body.domain.contains('.') || !body.domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) { return Err(ApiError::field(trace, "domain", "域名不合法")); }
+    if body.domain.len() > 253 || !body.domain.contains('.') || !body.domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
+        return Err(ApiError::field(trace, "domain", "域名不合法"));
+    }
     if !body.email.contains('@') || body.email.len() > 254 || body.email.contains([' ', '\n', '\r']) { return Err(ApiError::field(trace, "email", "邮箱不合法")); }
-    if get_setting(&state, "offline_mode").await.as_deref() == Some("true") { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-OFFLINE", "离线模式已启用", "离线模式下无法向 ACME 服务申请证书")); }
+    if !matches!(body.challenge.as_str(), "http01" | "dns01") { return Err(ApiError::field(trace, "challenge", "challenge 允许 http01 或 dns01")); }
+    let mut dns_provider = String::new();
+    let mut credentials_enc: Option<String> = None;
+    if body.challenge == "dns01" {
+        if !matches!(body.dns_provider.as_str(), "cloudflare" | "alidns" | "dnspod" | "duckdns") {
+            return Err(ApiError::field(trace, "dns_provider", "DNS-01 服务商允许 cloudflare、alidns、dnspod、duckdns"));
+        }
+        dns_provider = body.dns_provider.clone();
+        let username = body.dns_username.trim().to_string();
+        valid_ddns_username(&dns_provider, &username).map_err(|e| ApiError::field(trace, "dns_username", e))?;
+        let secret = body.dns_secret.unwrap_or_default();
+        if secret.is_empty() || secret.len() > 2048 || secret.chars().any(char::is_control) {
+            return Err(ApiError::field(trace, "dns_secret", "DNS-01 必须提供有效的 API 密钥/令牌"));
+        }
+        let cred_json = json!({"provider": dns_provider, "username": username, "secret": secret}).to_string();
+        credentials_enc = Some(state.master_key.seal(cred_json.as_bytes()).map_err(|_| internal(trace))?);
+    }
+    if get_setting(&state, "offline_mode").await.as_deref() == Some("true") {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-OFFLINE", "离线模式已启用", "离线模式下无法向 ACME 服务申请证书"));
+    }
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM dns_acme WHERE domain = ?").bind(&body.domain).fetch_optional(&state.pool).await.unwrap_or(None);
     if exists.is_some() { return Err(ApiError::conflict(trace, "该域名已有证书申请记录")); }
+    let provider_label = if body.challenge == "http01" { "letsencrypt-http01".to_string() } else { format!("letsencrypt-dns01-{dns_provider}") };
     let id = new_id(); let now = iso_now();
-    sqlx::query("INSERT INTO dns_acme (id, domain, email, provider, auto_renew, status, created_at, updated_at) VALUES (?, ?, ?, 'letsencrypt-http01', ?, 'requesting', ?, ?)")
-        .bind(&id).bind(&body.domain).bind(&body.email).bind(if body.auto_renew {1} else {0}).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    let state2 = state.clone(); let id2 = id.clone(); let domain = body.domain.clone(); let email = body.email.clone(); let domain_for_audit = body.domain.clone();
-    tokio::spawn(async move {
-        let _ = priv_exec(&state2, "mkdir", &["-p".into(), format!("/var/www/linas-acme/.well-known/acme-challenge")], None, "acme").await;
-        let out = priv_exec(&state2, "certbot", &["certonly".into(), "--non-interactive".into(), "--agree-tos".into(), "--email".into(), email, "--webroot".into(), "-w".into(), "/var/www/linas-acme".into(), "-d".into(), domain.clone(), "--keep-until-expiring".into()], None, "acme").await;
-        let now = iso_now();
-        match out {
-            Ok(o) if o.ok => {
-                let cert = format!("/etc/letsencrypt/live/{domain}/fullchain.pem"); let key = format!("/etc/letsencrypt/live/{domain}/privkey.pem");
-                let cp1 = priv_exec(&state2, "cp", &[cert.clone(), "/etc/nginx/tls/linas.crt".into()], None, "acme").await; let cp2 = priv_exec(&state2, "cp", &[key.clone(), "/etc/nginx/tls/linas.key".into()], None, "acme").await;
-                let expires = extract_cert_expiry(&state2, &cert).await;
-                if cp1.as_ref().map(|o| o.ok).unwrap_or(false) && cp2.as_ref().map(|o| o.ok).unwrap_or(false) {
-                    let _ = priv_exec(&state2, "chmod", &["0600".into(), "/etc/nginx/tls/linas.key".into()], None, "acme").await;
-                    let _ = priv_exec(&state2, "systemctl", &["reload".into(), "nginx".into()], None, "acme").await;
-                    let _ = sqlx::query("UPDATE dns_acme SET status = 'issued', cert_path = ?, key_path = ?, expires_at = ?, updated_at = ? WHERE id = ?").bind(&cert).bind(&key).bind(&expires).bind(&now).bind(&id2).execute(&state2.pool).await;
-                } else {
-                    let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = '无法安装证书到 nginx TLS 目录', updated_at = ? WHERE id = ?").bind(&now).bind(&id2).execute(&state2.pool).await;
-                }
-            }
-            Ok(o) => { let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?").bind(o.stderr.trim().chars().take(500).collect::<String>()).bind(&now).bind(&id2).execute(&state2.pool).await; }
-            Err(_) => { let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = '无法启动 certbot', updated_at = ? WHERE id = ?").bind(&now).bind(&id2).execute(&state2.pool).await; }
-        }
-    });
-    audit_action(&state, &headers, &ctx, "acme.request", "acme_certificate", Some(&id), json!({"domain": body.domain})).await;
-    Ok((StatusCode::ACCEPTED, Json(json!({"id": id, "domain": body.domain, "status": "requesting"}))))
+    sqlx::query("INSERT INTO dns_acme (id, domain, email, provider, credentials_enc, challenge, dns_provider, auto_renew, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'requesting', ?, ?)")
+        .bind(&id).bind(&body.domain).bind(&body.email).bind(&provider_label).bind(&credentials_enc).bind(&body.challenge).bind(&dns_provider).bind(if body.auto_renew {1} else {0}).bind(&now).bind(&now)
+        .execute(&state.pool).await.map_err(|_| internal(trace))?;
+    let state2 = state.clone(); let id2 = id.clone();
+    tokio::spawn(async move { let _ = run_acme_cert(&state2, &id2).await; });
+    audit_action(&state, &headers, &ctx, "acme.request", "acme_certificate", Some(&id), json!({"domain": body.domain, "challenge": body.challenge, "dns_provider": dns_provider})).await;
+    Ok((StatusCode::ACCEPTED, Json(json!({"id": id, "domain": body.domain, "challenge": body.challenge, "dns_provider": dns_provider, "status": "requesting"}))))
 }
 
 async fn extract_cert_expiry(state: &AppState, cert: &str) -> Option<String> {
@@ -1087,34 +1334,108 @@ async fn extract_cert_expiry(state: &AppState, cert: &str) -> Option<String> {
     chrono::DateTime::parse_from_str(&raw, "%b %d %H:%M:%S %Y %Z").ok().map(|d| d.with_timezone(&chrono::Utc).to_rfc3339())
 }
 
+async fn run_acme_cert(state: &AppState, id: &str) -> Result<(), String> {
+    let r = sqlx::query("SELECT domain, email, challenge, dns_provider, credentials_enc FROM dns_acme WHERE id = ?").bind(id)
+        .fetch_optional(&state.pool).await.map_err(|_| "读取证书申请失败".to_string())?.ok_or_else(|| "证书申请不存在".to_string())?;
+    let domain = row_str(&r, "domain"); let email = row_str(&r, "email");
+    let challenge = row_str(&r, "challenge"); let dns_provider = row_str(&r, "dns_provider");
+    let now = iso_now();
+    let config_path = format!("/run/linas/acme-{}.json", id);
+    let mut args: Vec<String> = vec![
+        "certonly".into(), "--non-interactive".into(), "--agree-tos".into(), "--email".into(), email.clone(),
+        "--cert-name".into(), domain.clone(), "-d".into(), domain.clone(), "--keep-until-expiring".into(),
+    ];
+    let mut wrote_config = false;
+    let out = if challenge == "dns01" {
+        let creds = row_opt_str(&r, "credentials_enc").and_then(|s| state.master_key.open(&s).ok()).and_then(|b| String::from_utf8(b).ok());
+        let Some(creds) = creds else {
+            let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?").bind("DNS-01 凭据缺失或无法解密").bind(&now).bind(id).execute(&state.pool).await;
+            return Err("DNS-01 凭据缺失".into());
+        };
+        if let Err(e) = priv_write_file(state, &config_path, &creds, 0o600, "acme").await {
+            tracing::error!(error = ?e, "写入 ACME DNS 凭据失败");
+            let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?").bind("写入 ACME DNS 凭据失败").bind(&now).bind(id).execute(&state.pool).await;
+            return Err("写入 ACME DNS 凭据失败".into());
+        }
+        wrote_config = true;
+        args.extend([
+            "--manual".into(), "--preferred-challenges".into(), "dns".into(),
+            "--manual-auth-hook".into(), format!("/usr/bin/linas-dns-update acme-auth {config_path}"),
+            "--manual-cleanup-hook".into(), format!("/usr/bin/linas-dns-update acme-cleanup {config_path}"),
+        ]);
+        let _ = priv_exec(state, "mkdir", &["-p".into(), "/var/www/linas-acme/.well-known/acme-challenge".into()], None, "acme").await;
+        priv_exec(state, "certbot", &args, None, "acme").await
+    } else {
+        let _ = priv_exec(state, "mkdir", &["-p".into(), "/var/www/linas-acme/.well-known/acme-challenge".into()], None, "acme").await;
+        args.extend(["--webroot".into(), "-w".into(), "/var/www/linas-acme".into()]);
+        priv_exec(state, "certbot", &args, None, "acme").await
+    };
+    if wrote_config { let _ = priv_exec(state, "rm", &["-f".into(), config_path], None, "acme").await; }
+    let now = iso_now();
+    match out {
+        Ok(o) if o.ok => {
+            let cert = format!("/etc/letsencrypt/live/{domain}/fullchain.pem"); let key = format!("/etc/letsencrypt/live/{domain}/privkey.pem");
+            let cp1 = priv_exec(state, "cp", &[cert.clone(), "/etc/nginx/tls/linas.crt".into()], None, "acme").await;
+            let cp2 = priv_exec(state, "cp", &[key.clone(), "/etc/nginx/tls/linas.key".into()], None, "acme").await;
+            if cp1.as_ref().map(|o| o.ok).unwrap_or(false) && cp2.as_ref().map(|o| o.ok).unwrap_or(false) {
+                let _ = priv_exec(state, "chmod", &["0600".into(), "/etc/nginx/tls/linas.key".into()], None, "acme").await;
+                let _ = priv_exec(state, "systemctl", &["reload".into(), "nginx".into()], None, "acme").await;
+                let expires = extract_cert_expiry(state, &cert).await;
+                let _ = sqlx::query("UPDATE dns_acme SET status = 'issued', cert_path = ?, key_path = ?, expires_at = ?, last_error = NULL, last_renew_at = ?, updated_at = ? WHERE id = ?")
+                    .bind(&cert).bind(&key).bind(&expires).bind(&now).bind(&now).bind(id).execute(&state.pool).await;
+                Ok(())
+            } else {
+                let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?").bind("无法安装证书到 nginx TLS 目录").bind(&now).bind(id).execute(&state.pool).await;
+                Err("无法安装证书到 nginx TLS 目录".into())
+            }
+        }
+        Ok(o) => {
+            let err: String = if o.stderr.trim().is_empty() { o.stdout.trim().chars().take(500).collect() } else { o.stderr.trim().chars().take(500).collect() };
+            let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?").bind(&err).bind(&now).bind(id).execute(&state.pool).await;
+            Err(err)
+        }
+        Err(e) => {
+            let err = format!("无法启动 certbot：{}", e.detail.chars().take(300).collect::<String>());
+            let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?").bind(&err).bind(&now).bind(id).execute(&state.pool).await;
+            Err(err)
+        }
+    }
+}
+
 pub async fn renew_acme(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "network.manage")?;
-    let r = sqlx::query("SELECT domain, email FROM dns_acme WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "证书申请"))?;
-    let domain = row_str(&r, "domain"); let _email = row_str(&r, "email");
-    if get_setting(&state, "offline_mode").await.as_deref() == Some("true") { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-OFFLINE", "离线模式已启用", "离线模式下无法续期证书")); }
+    let r = sqlx::query("SELECT domain, status FROM dns_acme WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "证书申请"))?;
+    let domain = row_str(&r, "domain");
+    if matches!(row_str(&r, "status").as_str(), "requesting" | "renewing") {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-ACME-BUSY", "证书正在申请或续期", "请等待当前任务结束后再操作"));
+    }
+    if get_setting(&state, "offline_mode").await.as_deref() == Some("true") {
+        return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-OFFLINE", "离线模式已启用", "离线模式下无法续期证书"));
+    }
     let now = iso_now();
-    let _ = sqlx::query("UPDATE dns_acme SET status = 'renewing', updated_at = ? WHERE id = ?").bind(&now).bind(&id).execute(&state.pool).await;
-    let state2 = state.clone(); let id2 = id.clone(); let domain_audit = domain.clone();
-    tokio::spawn(async move {
-        let out = priv_exec(&state2, "certbot", &["renew".into(), "--cert-name".into(), domain.clone(), "--non-interactive".into(), "--webroot".into(), "--webroot-path".into(), "/var/www/linas-acme".into()], None, "acme").await;
-        let now = iso_now();
-        match out {
-            Ok(o) if o.ok => {
-                let cert = format!("/etc/letsencrypt/live/{domain}/fullchain.pem"); let key = format!("/etc/letsencrypt/live/{domain}/privkey.pem");
-                let cp1 = priv_exec(&state2, "cp", &[cert.clone(), "/etc/nginx/tls/linas.crt".into()], None, "acme").await; let cp2 = priv_exec(&state2, "cp", &[key.clone(), "/etc/nginx/tls/linas.key".into()], None, "acme").await;
-                if cp1.as_ref().map(|o| o.ok).unwrap_or(false) && cp2.as_ref().map(|o| o.ok).unwrap_or(false) {
-                    let _ = priv_exec(&state2, "chmod", &["0600".into(), "/etc/nginx/tls/linas.key".into()], None, "acme").await;
-                    let _ = priv_exec(&state2, "systemctl", &["reload".into(), "nginx".into()], None, "acme").await;
-                    let expires = extract_cert_expiry(&state2, &cert).await;
-                    let _ = sqlx::query("UPDATE dns_acme SET status = 'issued', cert_path = ?, key_path = ?, expires_at = ?, last_error = NULL, updated_at = ? WHERE id = ?").bind(&cert).bind(&key).bind(&expires).bind(&now).bind(&id2).execute(&state2.pool).await;
-                } else { let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = '无法安装续期证书', updated_at = ? WHERE id = ?").bind(&now).bind(&id2).execute(&state2.pool).await; }
-            }
-            Ok(o) => { let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?").bind(o.stderr.trim().chars().take(500).collect::<String>()).bind(&now).bind(&id2).execute(&state2.pool).await; }
-            Err(_) => { let _ = sqlx::query("UPDATE dns_acme SET status = 'failed', last_error = '无法启动 certbot', updated_at = ? WHERE id = ?").bind(&now).bind(&id2).execute(&state2.pool).await; }
-        }
-    });
-    audit_action(&state, &headers, &ctx, "acme.renew", "acme_certificate", Some(&id), json!({"domain": domain_audit})).await;
+    let claimed = sqlx::query("UPDATE dns_acme SET status = 'renewing', updated_at = ? WHERE id = ? AND status NOT IN ('requesting', 'renewing')").bind(&now).bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?.rows_affected();
+    if claimed == 0 { return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-ACME-BUSY", "证书正在申请或续期", "请等待当前任务结束后再操作")); }
+    let state2 = state.clone(); let id2 = id.clone();
+    tokio::spawn(async move { let _ = run_acme_cert(&state2, &id2).await; });
+    audit_action(&state, &headers, &ctx, "acme.renew", "acme_certificate", Some(&id), json!({"domain": domain})).await;
     Ok(Json(json!({"id": id, "status": "renewing"})))
+}
+
+/// 自动续期：仅处理开启 auto_renew 且到期时间落在 30 天内的已签发证书，避免并发重复续期。
+pub async fn tick_acme(state: &AppState) {
+    if get_setting(state, "offline_mode").await.as_deref() == Some("true") { return; }
+    let cutoff = (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let rows = sqlx::query("SELECT id FROM dns_acme WHERE auto_renew = 1 AND status = 'issued' AND expires_at IS NOT NULL AND datetime(expires_at) <= datetime(?) LIMIT 10")
+        .bind(&cutoff).fetch_all(&state.pool).await.unwrap_or_default();
+    for r in rows {
+        let id = row_str(&r, "id");
+        let claimed = sqlx::query("UPDATE dns_acme SET status = 'renewing', updated_at = ? WHERE id = ? AND status = 'issued'").bind(iso_now()).bind(&id).execute(&state.pool).await.map(|x| x.rows_affected()).unwrap_or(0);
+        if claimed == 0 { continue; }
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(err) = run_acme_cert(&st, &id).await { tracing::warn!(acme = %id, error = %err, "ACME 自动续期失败"); }
+        });
+    }
 }
 
 async fn require_local_console(headers: &HeaderMap, trace: &str) -> ApiResult<()> {
@@ -1243,7 +1564,7 @@ pub async fn notification_tick(state: &AppState) {
     // 1) 渠道限频队列汇总：额度恢复（滚动 1 小时 <30 条且距上次摘要 ≥1 小时）后发送一条摘要（最多列出 50 条）。
     let channel_ids: Vec<String> = sqlx::query_scalar("SELECT DISTINCT notification_id FROM notification_rate_queue").fetch_all(&state.pool).await.unwrap_or_default();
     for cid in channel_ids {
-        let Some(ch) = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE id = ? AND enabled = 1 AND kind IN ('webhook','email')").bind(&cid).fetch_optional(&state.pool).await.ok().flatten() else { continue; };
+        let Some(ch) = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE id = ? AND enabled = 1 AND kind <> 'inapp'").bind(&cid).fetch_optional(&state.pool).await.ok().flatten() else { continue; };
         let cutoff = (now - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let sent_count: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM notification_events WHERE notification_id = ? AND created_at >= ? AND status IN ('sent','failed')").bind(&cid).bind(&cutoff).fetch_one(&state.pool).await.unwrap_or(0);
         if sent_count >= 30 { continue; }
@@ -1283,7 +1604,7 @@ pub async fn notification_tick(state: &AppState) {
                     let _ = sqlx::query("INSERT INTO user_notifications (id, user_id, severity, category, title, body, resource_type, resource_id, state, created_at) VALUES (?, ?, 'info', 'system', ?, ?, 'maintenance_window', ?, 'unread', ?)")
                         .bind(new_id()).bind(&uid).bind(&title).bind(&detail).bind(&id).bind(&now_s).execute(&state.pool).await;
                 }
-                let channels = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE enabled = 1 AND kind IN ('webhook','email')").fetch_all(&state.pool).await.unwrap_or_default();
+                let channels = sqlx::query("SELECT id, kind, name, config_json, secret_enc, min_severity FROM notifications WHERE enabled = 1 AND kind <> 'inapp'").fetch_all(&state.pool).await.unwrap_or_default();
                 for ch in channels {
                     if severity_rank("warning") < severity_rank(&row_str(&ch, "min_severity")) { continue; }
                     let cid = row_str(&ch, "id");

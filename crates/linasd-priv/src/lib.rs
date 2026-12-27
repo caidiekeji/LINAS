@@ -126,7 +126,7 @@ const ALLOWED_PROGRAMS: &[&str] = &[
     "chmod", "mkdir", "mv", "rm", "cp", "ln", "useradd", "usermod", "userdel", "ssh-keygen",
     "openssl", "smartctl", "upsc", "chattr", "lsattr", "dumpe2fs", "ping", "traceroute", "dig", "qemu-img", "curl", "journalctl", "sshd", "chpasswd", "setfacl",
     "smbstatus", "showmount", "targetcli", "mount", "umount", "findmnt", "lsblk", "blkdiscard", "ffmpeg", "clamscan", "clamdscan", "freshclam",
-    "certbot", "ss", "dd", "sync", "rclone", "tc", "k3s", "rsync", "netatalk", "afpd", "vsftpd", "kubectl", "linas-package-install",
+    "certbot", "ss", "dd", "sync", "rclone", "tc", "k3s", "rsync", "netatalk", "afpd", "vsftpd", "kubectl", "linas-package-install", "linas-dns-update",
     "hostnamectl", "hdparm", "nvme", "mkfs.exfat", "mkfs.ntfs", "systemd-run",
     "btrfs", "mkfs.btrfs", "mdadm",
 ];

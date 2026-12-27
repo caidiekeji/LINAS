@@ -576,6 +576,7 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict, versi
         ("linas-slot-sync", ROOT / "packaging/linas-slot-sync", 0o755),
         ("linas-rollback-finalize", ROOT / "packaging/linas-rollback-finalize", 0o755),
         ("linas-package-install", ROOT / "packaging/linas-package-install", 0o755),
+        ("linas-dns-update", ROOT / "packaging/linas-dns-update", 0o755),
     ]:
         copy_file(src, overlay / "usr/lib/linas" / name, mode)
     # linasd-priv resolves commands only from /usr/{s,}bin; expose the rollback
@@ -585,6 +586,10 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict, versi
     if rollback_link.is_symlink() or rollback_link.exists():
         rollback_link.unlink()
     rollback_link.symlink_to("../lib/linas/linas-rollback-finalize")
+    dns_link = overlay / "usr/bin/linas-dns-update"
+    if dns_link.is_symlink() or dns_link.exists():
+        dns_link.unlink()
+    dns_link.symlink_to("../lib/linas/linas-dns-update")
     for unit, src in [
         ("linasd.service", ROOT / "packaging/systemd/linasd.service"),
         ("linas-cinema.service", ROOT / "packaging/systemd/linas-cinema.service"),
@@ -1312,6 +1317,7 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
         "/usr/lib/linas/linasd", "/usr/lib/linas/linasd-priv", "/usr/lib/linas/linas-tls-init",
         "/usr/lib/linas/linas-firstboot", "/usr/lib/linas/linas-slot-sync",
         "/usr/lib/linas/linas-package-install", "/usr/lib/linas/linas-rollback-finalize",
+        "/usr/lib/linas/linas-dns-update", "/usr/bin/linas-dns-update",
         "/usr/bin/linas-rollback-finalize",
         "/usr/lib/systemd/system/linasd.service", "/usr/lib/systemd/system/linasd-priv.service",
         "/usr/lib/systemd/system/linas-tls-init.service",

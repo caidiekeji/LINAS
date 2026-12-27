@@ -41,6 +41,18 @@ fn templates() -> Vec<Value> {
         json!({"id": "homeassistant", "name": "Home Assistant", "category": "smart-home", "description": "本地智能家居自动化平台", "icon": "homeassistant",
             "ports": ["8123:8123"], "volumes": ["homeassistant_config:/config", "/etc/localtime:/etc/localtime:ro"],
             "compose": "services:\n  homeassistant:\n    image: ghcr.io/home-assistant/home-assistant:stable\n    container_name: linas-homeassistant\n    restart: unless-stopped\n    ports:\n      - \"8123:8123\"\n    volumes:\n      - homeassistant_config:/config\n      - /etc/localtime:/etc/localtime:ro\nvolumes:\n  homeassistant_config:\n"}),
+        json!({"id": "qbittorrent", "name": "qBittorrent 下载器", "category": "download", "description": "国内常用的 BT/PT 下载工具，数据保存到 /mnt", "icon": "qbittorrent",
+            "ports": ["8081:8081", "6881:6881", "6881:6881/udp"], "volumes": ["qbittorrent_config:/config", "/mnt:/downloads"],
+            "compose": "services:\n  qbittorrent:\n    image: lscr.io/linuxserver/qbittorrent:latest\n    container_name: linas-qbittorrent\n    restart: unless-stopped\n    environment:\n      - PUID=985\n      - PGID=985\n      - TZ=Asia/Shanghai\n      - WEBUI_PORT=8081\n    ports:\n      - \"8081:8081\"\n      - \"6881:6881\"\n      - \"6881:6881/udp\"\n    volumes:\n      - qbittorrent_config:/config\n      - /mnt:/downloads\nvolumes:\n  qbittorrent_config:\n"}),
+        json!({"id": "alist", "name": "AList 网盘聚合", "category": "productivity", "description": "统一聚合本地文件与常见网盘目录", "icon": "alist",
+            "ports": ["5244:5244"], "volumes": ["alist_data:/opt/alist/data", "/mnt:/data"],
+            "compose": "services:\n  alist:\n    image: xhofe/alist:latest\n    container_name: linas-alist\n    restart: unless-stopped\n    ports:\n      - \"5244:5244\"\n    volumes:\n      - alist_data:/opt/alist/data\n      - /mnt:/data\nvolumes:\n  alist_data:\n"}),
+        json!({"id": "transmission", "name": "Transmission 下载器", "category": "download", "description": "轻量 BT 下载工具，带 Web 管理界面", "icon": "transmission",
+            "ports": ["9091:9091", "51413:51413", "51413:51413/udp"], "volumes": ["transmission_config:/config", "/mnt:/downloads"],
+            "compose": "services:\n  transmission:\n    image: lscr.io/linuxserver/transmission:latest\n    container_name: linas-transmission\n    restart: unless-stopped\n    environment:\n      - PUID=985\n      - PGID=985\n      - TZ=Asia/Shanghai\n    ports:\n      - \"9091:9091\"\n      - \"51413:51413\"\n      - \"51413:51413/udp\"\n    volumes:\n      - transmission_config:/config\n      - /mnt:/downloads\nvolumes:\n  transmission_config:\n"}),
+        json!({"id": "syncthing", "name": "Syncthing 文件同步", "category": "productivity", "description": "多设备点对点文件同步，数据目录映射 /mnt", "icon": "syncthing",
+            "ports": ["8384:8384", "22000:22000", "21027:21027/udp"], "volumes": ["syncthing_config:/var/syncthing", "/mnt:/data"],
+            "compose": "services:\n  syncthing:\n    image: syncthing/syncthing:latest\n    container_name: linas-syncthing\n    restart: unless-stopped\n    environment:\n      - PUID=985\n      - PGID=985\n      - TZ=Asia/Shanghai\n    ports:\n      - \"8384:8384\"\n      - \"22000:22000\"\n      - \"21027:21027/udp\"\n    volumes:\n      - syncthing_config:/var/syncthing\n      - /mnt:/data\nvolumes:\n  syncthing_config:\n"}),
     ]
 }
 

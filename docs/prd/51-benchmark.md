@@ -76,12 +76,12 @@
 
 ## 3. 能力对照矩阵
 
-图例：● 官方明确支持；◐ 官方明确但带条件、Early Access 或附计划时间；○ 官方材料未提及或本次未核实；— 不在 LINAS 范围。
+图例：● 官方明确支持；◐ 官方明确但带条件、Early Access 或附计划时间；○ 官方材料未提及或本次未核实；— 不在 LINAS 范围。**本表“LINAS 设计”列已按 92-change-register 同步当前实际交付：浏览器 Web 桌面、systemd-boot/UKI/自研更新器；本地物理 Qt 桌面与 RAUC 为已替代的 v1.0 规划，仅保留作对照依据。**
 
 | 能力 | LINAS 设计 | 飞牛 fnOS | 群晖 DSM 7.4 | TrueNAS 27 | Unraid | LINAS 依据 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 本地物理显示器桌面 | 原生 Qt 6/QML 桌面壳 + QtWebEngine | ○（官方页面展示 Web 桌面） | ○（官方页面展示 DSM Web 桌面） | ○（Web 界面） | ○（WebGUI） | F-01..F-07、T-41 |
-| 浏览器/PWA 管理台 | 同一 Vue 工程，响应式 + PWA | ● Web 桌面 | ● DSM Web 桌面 | ● Web 管理界面 | ● WebGUI | F-01..F-07 |
+| 本地物理显示器桌面 | 当前不交付（浏览器 Web 桌面；本地物理 kiosk 延后，K-10/O-13） | ○（官方页面展示 Web 桌面） | ○（官方页面展示 DSM Web 桌面） | ○（Web 界面） | ○（WebGUI） | F-01..F-07（本地部分延后）、K-10 |
+| 浏览器/PWA 管理台 | 原生 HTML/CSS/JS Web 桌面宿主，响应式布局（完整 PWA 离线能力按验收为准） | ● Web 桌面 | ● DSM Web 桌面 | ● Web 管理界面 | ● WebGUI | F-01..F-07、K-09 |
 | 存储文件系统 | OpenZFS 2.4 唯一托管数据池 | ● ext4/Btrfs/ZFS | ● Storage Manager（官方规格列出） | ● OpenZFS 2.4 | ● 奇偶校验阵列 + Btrfs/ZFS cache pool | A-04、A-07、T-21 |
 | 快照/时间线 | ZFS 快照、自动方案、保护 hold | ○（官方材料未在本次核实） | ● Snapshot Replication | ● ZFS 快照与复制 | ○（本次材料未核实） | A-08、A-09 |
 | ZFS 整 Dataset 复制 | ZFS send/receive 异机、原始加密 | ○ | ◐ Snapshot Replication 官方规格列出 | ● OpenZFS 复制基础 | ○ | A-10、A-72 |
@@ -124,10 +124,10 @@
 
 | 编号 | 结论 | 证据/说明 |
 | --- | --- | --- |
-| B-05 | 本地桌面是 LINAS 与四家 Web 管理台最显著的形态差异 | 四家官方公开资料均以 Web 界面为主；LINAS F-01..F-07 直接接显示器可用，用于首次安装、无网络恢复、系统监视与应急；浏览器/PWA 保持同等管理能力 |
+| B-05 | 本地物理桌面原为 LINAS v1.0 规划的形态差异，但当前发布基线已改为浏览器 Web 桌面（K-10 延后本地 kiosk） | 四家官方公开资料均以 Web 界面为主；LINAS 当前同样以浏览器桌面交付，本地物理显示器恢复/应急入口尚未交付；后续若补 kiosk 再恢复此差异说明，不能把规划写成已具备 |
 | B-06 | 数据面统一到 OpenZFS 2.4 是 LINAS 的简化优势也是约束 | 与 TrueNAS 同源；相较 fnOS 多文件系统并存，LINAS 只维护一套快照/复制/配额/加密语义；代价是不支持 Btrfs 与 ext4 作为 Pool 主数据系统（外接卷仍支持 ext4/XFS/exFAT 只读或读写挂载） |
 | B-07 | 隐私默认是无厂商云账号、无中继、无遥测 | 对照 fnOS FN Connect、Unraid Connect、TrueNAS Connect 的云/远程入口；LINAS 把这些能力改成 WireGuard、DDNS、用户自配反向代理与通知渠道，用户承担公网可达性的配置责任 |
-| B-08 | 可验证的更新与回滚是功能不是口号 | RAUC EFI 后端与 A/B 槽、S-13 的 boot_ok 三次健康检查、断电回滚写进验收断言；竞品公开材料未在本次调研中逐条核对启动失败自动回滚机制，LINAS 将其作为 P0 能力包硬门槛 |
+| B-08 | 可验证的更新与回滚是功能不是口号，但当前真实 UEFI 端到端验收尚未完成 | 当前已替换为 systemd-boot/UKI 双 ESP + 自研 format 2 签名更新器 + A/B 槽 + S-13 boot_ok 三次健康检查与断电回滚写进验收断言（K-09）；RAUC 为已废弃方案。竞品公开材料未在本次调研中逐条核对启动失败自动回滚机制；LINAS 需完成 V-02 真实 UEFI 验收后才能宣称该能力通过 |
 | B-09 | 本地 AI 只在用户选择启用时运行，且可清除 | fnOS 的 AI 相册功能是官方卖点；LINAS 同样提供以文搜图与人脸，但模型包需签名验证、可关、清除只清派生索引不删原图；不提供云端 AI 顾问 |
 | B-10 | 不拼套件数量，拼协议兼容与数据可搬走 | DSM 套件范围显著更广；LINAS 只覆盖 01 定义范围，所有用户数据在 ZFS Dataset 中，可通过标准协议、ZFS send/receive 与 restic 仓库迁出；不提供专有数据格式 |
 | B-11 | 远程访问是责任边界而非产品短板 | 不提供官方中心化中继意味着用户需要自行处理公网 IP、端口、DDNS 或 WireGuard；A-37/A-38 提供可验证配置、UPnP 白名单与失败提示，但不在文档中承诺“无需配置即可远程” |
@@ -154,8 +154,8 @@
 | S-15 | Unraid 官方文档：What is Unraid | https://docs.unraid.net/unraid-os/getting-started/what-is-unraid/ | USB 启动、内存根、阵列与奇偶校验、cache pool、Docker、KVM/VFIO |
 | S-16 | Unraid 官方文档：FAQ | https://docs.unraid.net/unraid-os/troubleshooting/faq/ | 产品常见问题（补充核验） |
 | S-17 | Unraid Connect 概览（中文） | https://docs.unraid.net/zh/unraid-connect/overview-and-setup/ | 云端仪表盘、通知、Flash 备份、可选远程访问 |
-| S-18 | RAUC 集成文档（EFI） | https://rauc.readthedocs.io/en/v1.10.1/integration.html | EFI 后端、BootNext/BootOrder 与双槽引导（用于 3.1 更新验证） |
-| S-19 | RAUC 参考（bootloader/EFI 流程） | https://rauc.readthedocs.io/en/latest/reference.html | EFI 后端状态切换与厂商实现差异说明 |
+| S-18 | RAUC 集成文档（EFI，历史选型来源；RAUC 已由 K-09 替代为 systemd-boot/UKI/自研更新器，仅保留追溯） | https://rauc.readthedocs.io/en/v1.10.1/integration.html | EFI 后端、BootNext/BootOrder 与双槽引导；不再作为当前实现依赖 |
+| S-19 | RAUC 参考（bootloader/EFI 流程，历史选型来源；已替代） | https://rauc.readthedocs.io/en/latest/reference.html | EFI 后端状态切换；仅在追溯历史方案时参考 |
 | S-20 | OpenZFS on Linux 发布页 | https://zfsonlinux.org/index.html | OpenZFS 2.4.5、2.3.9 发布信息 |
 | S-21 | OpenZFS 官方文档构建页 | https://openzfs.github.io/openzfs-docs/Developer%20Resources/Building%20ZFS.html | OpenZFS 2.4 构建说明 |
 

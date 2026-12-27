@@ -148,7 +148,7 @@ pub async fn mute_alert_rule(State(state): State<AppState>, Extension(req): Exte
 #[derive(Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct NotificationEdit { #[serde(default)] pub kind: Option<String>, #[serde(default)] pub name: Option<String>, #[serde(default)] pub config: Option<Value>, #[serde(default)] pub secret: Option<String>, #[serde(default)] pub clear_secret: Option<bool>, #[serde(default)] pub min_severity: Option<String>, #[serde(default)] pub enabled: Option<bool> }
 pub async fn update_notification(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(b): NasJson<NotificationEdit>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"security.manage")?; let r=sqlx::query("SELECT kind,name,config_json,secret_enc,min_severity,enabled FROM notifications WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"通知渠道"))?;
-    let old_kind=row_str(&r,"kind"); let kind=b.kind.unwrap_or_else(||old_kind.clone()); if !matches!(kind.as_str(),"webhook"|"email"|"inapp"){return Err(ApiError::field(t,"kind","kind 允许 webhook、email、inapp"));} if old_kind=="inapp"&&kind!="inapp"{return Err(ApiError::field(t,"kind","内置桌面渠道不可更改类型"));}
+    let old_kind=row_str(&r,"kind"); let kind=b.kind.unwrap_or_else(||old_kind.clone()); if !matches!(kind.as_str(), "inapp") && !crate::ops_ext::notification_kind_supported(&kind) { return Err(ApiError::field(t,"kind","不支持的接收渠道类型")); } if old_kind=="inapp"&&kind!="inapp"{return Err(ApiError::field(t,"kind","内置桌面渠道不可更改类型"));} if old_kind!="inapp"&&kind=="inapp"{return Err(ApiError::field(t,"kind","站内通知为系统固定内置渠道，不可将其他渠道改为站内通知"));}
     let name=b.name.unwrap_or_else(||row_str(&r,"name")); if !valid_name(&name,80)||name.trim().is_empty(){return Err(ApiError::field(t,"name","通知名称不合法"));}
     let config=b.config.unwrap_or_else(||serde_json::from_str(&row_str(&r,"config_json")).unwrap_or_else(|_|json!({})));
     if !config.is_object(){return Err(ApiError::field(t,"config","config 必须是对象"));}
@@ -156,10 +156,13 @@ pub async fn update_notification(State(state): State<AppState>, Extension(req): 
     let sev=b.min_severity.unwrap_or_else(||row_str(&r,"min_severity")); if !matches!(sev.as_str(),"info"|"warning"|"critical"){return Err(ApiError::field(t,"min_severity","最低级别允许 info、warning、critical"));}
     let enabled=b.enabled.unwrap_or_else(||r.try_get::<i64,_>("enabled").unwrap_or(1)!=0); if enabled && kind=="webhook" && config["url"].as_str().unwrap_or("").trim().is_empty(){return Err(ApiError::field(t,"enabled","Webhook 未配置 URL 时不可启用"));}
     let secret_changed=b.secret.as_deref().is_some_and(|s|!s.is_empty())||b.clear_secret.unwrap_or(false); let secret_enc=if b.clear_secret==Some(true){None}else if let Some(s)=b.secret.as_deref().filter(|s|!s.is_empty()){Some(state.master_key.seal(s.as_bytes()).map_err(|_|internal(t))?)}else{row_opt_str(&r,"secret_enc")};
+    // 不同渠道的 secret 语义不同（Webhook 签名密钥 vs Bark Key vs 钉钉加签），切换类型时必须重新提供，不能复用旧渠道的密钥。
+    let secret_matches_kind = secret_enc.is_some() && (old_kind == kind || secret_changed);
+    crate::ops_ext::validate_notification_secret(&kind, secret_matches_kind, t)?;
     sqlx::query("UPDATE notifications SET kind=?,name=?,config_json=?,secret_enc=?,min_severity=?,enabled=?,updated_at=? WHERE id=?").bind(&kind).bind(&name).bind(config.to_string()).bind(&secret_enc).bind(&sev).bind(if enabled{1}else{0}).bind(iso_now()).bind(&id).execute(&state.pool).await.map_err(|_|internal(t))?;
     // 编辑渠道后自动测试；测试失败则保存为 disabled（保留配置供修正），并返回失败原因。
     let mut test_ok: Option<bool> = None; let mut test_error: Option<String> = None; let mut test_ms: Option<i64> = None;
-    if enabled && matches!(kind.as_str(), "webhook" | "email") {
+    if enabled && kind != "inapp" {
         if let Some(res) = crate::ops_ext::probe_notification_channel(&state, &id).await {
             match res { Ok(ms) => { test_ok = Some(true); test_ms = Some(ms); }, Err(e) => { test_ok = Some(false); test_error = Some(e); let _ = sqlx::query("UPDATE notifications SET enabled = 0, updated_at = ? WHERE id = ?").bind(iso_now()).bind(&id).execute(&state.pool).await; } }
         }
@@ -168,22 +171,7 @@ pub async fn update_notification(State(state): State<AppState>, Extension(req): 
     audit_action(&state,&headers,&ctx,"notification.update","notification",Some(&id),json!({"kind":kind,"enabled":final_enabled,"secret_changed":secret_changed,"test_ok":test_ok})).await;
     Ok(Json(json!({"id":id,"kind":kind,"name":name,"enabled":final_enabled,"min_severity":sev,"test_ok":test_ok,"test_error":test_error,"test_ms":test_ms})))
 }
-fn validate_notification_config(kind:&str,c:&Value,t:&str)->Result<(),ApiError>{
-    match kind {
-        "webhook"=>{ let url=c["url"].as_str().unwrap_or(""); if !url.is_empty(){ crate::ops_ext::validate_webhook_url(url, c["allow_lan_http"].as_bool().unwrap_or(false), t)?; } },
-        "email"=>{
-            let host=c["smtp_host"].as_str().or_else(|| c["smtp"].as_str()).unwrap_or("");
-            if host.is_empty() || host.len()>253 || host.contains(char::is_whitespace) || host.contains('/') { return Err(ApiError::field(t,"config.smtp_host","SMTP 主机必填且必须合法")); }
-            let port=c["smtp_port"].as_i64().or_else(|| c["port"].as_i64()).unwrap_or(587); if !(1..=65535).contains(&port){return Err(ApiError::field(t,"config.port","端口允许 1–65535"));}
-            let enc=c["encryption"].as_str().unwrap_or("starttls"); if !matches!(enc,"tlsx"|"tls"|"starttls"){return Err(ApiError::field(t,"config.encryption","邮件加密必须为 STARTTLS 或 TLS"));}
-            let from=c["from"].as_str().unwrap_or(""); if !from.contains('@')||from.len()>320 { return Err(ApiError::field(t,"config.from","发件地址不合法")); }
-            let to=c["to"].as_array().ok_or_else(|| ApiError::field(t,"config.to","收件人列表必填"))?;
-            if to.is_empty() || to.len()>10 { return Err(ApiError::field(t,"config.to","收件人数量允许 1–10 个")); }
-            for x in to { let s=x.as_str().unwrap_or(""); if !s.contains('@')||s.len()>320{return Err(ApiError::field(t,"config.to","收件地址不合法"));} }
-        }
-        _=>{}
-    } Ok(())
-}
+fn validate_notification_config(kind: &str, c: &Value, t: &str) -> Result<(), ApiError> { crate::ops_ext::validate_notification_config(kind, c, t) }
 pub async fn notification_delivery_log(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, Query(q): Query<HashMap<String,String>>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"monitor.read")?; let limit=q.get("limit").and_then(|v|v.parse::<i64>().ok()).unwrap_or(200).clamp(1,1000); let nid=q.get("notification_id").filter(|s|!s.is_empty());
     let rows=if let Some(id)=nid { sqlx::query("SELECT id,notification_id,severity,title,body,status,error,created_at,sent_at,retry_count FROM notification_events WHERE notification_id=? ORDER BY created_at DESC LIMIT ?").bind(id).bind(limit).fetch_all(&state.pool).await.map_err(|_|internal(t))? } else { sqlx::query("SELECT id,notification_id,severity,title,body,status,error,created_at,sent_at,retry_count FROM notification_events ORDER BY created_at DESC LIMIT ?").bind(limit).fetch_all(&state.pool).await.map_err(|_|internal(t))? };
@@ -878,8 +866,8 @@ pub async fn outbound_list(State(state): State<AppState>, Extension(req): Extens
     if let Some(v)=get_setting(&state.pool,"updates.server").await.and_then(|v|v.as_str().map(str::to_string)){add("系统更新",&v,"HTTPS 443","自动","/api/v1/updates");}
     if let Some(v)=get_setting(&state.pool,"acme.directory").await.and_then(|v|v.as_str().map(str::to_string)){add("证书 ACME",&v,"HTTPS 443","自动","/api/v1/certificates");}
     if get_setting(&state.pool,"tmdb.api_key").await.is_some()||get_setting(&state.pool,"media.tmdb_api_key").await.is_some(){add("TMDB 元数据","api.themoviedb.org","HTTPS 443","刮削时","/api/v1/system/privacy");}
-    if let Ok(rows)=sqlx::query("SELECT name,url FROM webhooks WHERE enabled=1 UNION ALL SELECT name,json_extract(config_json,'$.url') AS url FROM notifications WHERE enabled=1 AND kind='webhook'").fetch_all(&state.pool).await{for r in rows{add("Webhook 通知",&format!("{} ({})",row_str(&r,"name"),row_opt_str(&r,"url").unwrap_or_default()),"HTTPS","事件触发","/api/v1/notifications");}}
-    if let Ok(rows)=sqlx::query("SELECT id,name,provider FROM ddns_configs WHERE enabled=1").fetch_all(&state.pool).await{for r in rows{add("DDNS 动态域名",&format!("{}: {}",row_str(&r,"name"),row_str(&r,"provider")),"HTTPS","自动","/api/v1/system/ddns");}}
+    if let Ok(rows)=sqlx::query("SELECT name, url FROM webhooks WHERE enabled=1 UNION ALL SELECT name, COALESCE(json_extract(config_json,'$.url'), json_extract(config_json,'$.webhook_url'), json_extract(config_json,'$.server_url')) AS url FROM notifications WHERE enabled=1 AND kind <> 'inapp'").fetch_all(&state.pool).await{for r in rows{add("外部通知渠道",&format!("{} ({})",row_str(&r,"name"),row_opt_str(&r,"url").unwrap_or_else(|| "第三方接口".into())),"HTTPS","事件触发","/api/v1/notifications");}}
+    if let Ok(rows)=sqlx::query("SELECT id,domain,provider FROM ddns_configs WHERE enabled=1").fetch_all(&state.pool).await{for r in rows{add("DDNS 动态域名",&format!("{}: {}",row_str(&r,"domain"),row_str(&r,"provider")),"HTTPS","自动","/api/v1/system/ddns");}}
     if let Ok(rows)=sqlx::query("SELECT name,kind,provider FROM backup_repositories WHERE enabled=1").fetch_all(&state.pool).await{for r in rows{add("备份目标",&format!("{} ({})",row_str(&r,"name"),row_str(&r,"provider")),"HTTPS/SFTP","自动","/api/v1/backup/repositories");}}
     // live outbound connections (non-loopback, non-RFC1918)
     if let Ok(out)=tokio::process::Command::new("ss").args(["-tnp","state","established"]).output().await{ let mut seen=std::collections::HashMap::new(); for l in String::from_utf8_lossy(&out.stdout).lines().skip(1){ let cols:Vec<&str>=l.split_whitespace().collect(); if cols.len()<4{continue;} let peer=cols[3]; let host=peer.rsplit_once(':').map(|x|x.0).unwrap_or(peer).trim_matches(['[',']']); if host.starts_with("127.")||host=="::1"||host.starts_with("10.")||host.starts_with("192.168.")||host.starts_with("172.16.")||host.starts_with("172.17.")||host.starts_with("172.18.")||host.starts_with("172.19.")||host.starts_with("172.2")||host.starts_with("172.30.")||host.starts_with("172.31.")||host.starts_with("fe80")||host.starts_with("fc")||host.starts_with("fd"){continue;} let proc=cols.last().unwrap_or(&""); let e=seen.entry(host.to_string()).or_insert((0usize,proc.to_string())); e.0+=1; } let mut live:Vec<Value>=seen.into_iter().map(|(h,(c,p))|json!({"purpose":"应用/系统当前出站连接","target":h,"protocol":"TCP","trigger":"实时统计","connections":c,"process":p,"setting":"仅统计"})).collect(); live.truncate(20); items.extend(live); }

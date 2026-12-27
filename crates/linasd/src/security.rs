@@ -472,6 +472,7 @@ pub async fn spawn_background(state: AppState) {
             crate::monitor::collect_and_store(&state).await;
             scheduler_tick(&state).await;
             crate::ops_ext::tick_ddns(&state).await;
+            crate::ops_ext::tick_acme(&state).await;
             crate::updates::tick(&state).await;
             crate::advanced::sync_tick(&state).await;
             crate::completion::snapshot_policy_tick(&state).await;

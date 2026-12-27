@@ -1,0 +1,80 @@
+# 92 PRD 变更、替代与差距登记
+
+> 本文件是 PRD 的结构性变更登记表，随 `00-index.md` 一起读取。用于解决“代码已变更但 PRD 未同步、旧决策未标废弃、PRD 外功能无编号”的问题。  
+> 规则：不删除历史编号；被替代的决策保留原文并标 `【已废弃/已替代】`；PRD 外实现只登记为“实验/范围外”，不计入 102 个 F/A 能力项验收；未实现项必须如实标“未实现/待验收”，不得写成已完成。
+
+## 1. 状态定义
+
+| 状态 | 含义 |
+| --- | --- |
+| 已实现 | 代码、接口、界面与基础单测/构建闭环；仍需真实硬件验收的另行注明 |
+| 部分实现 | 主路径可运行，但验收断言或边界能力未全部完成 |
+| 已替代 | 原 PRD 决策/选型已被新决策替代，原编号保留并可追溯 |
+| 延后 | 当前发布基线不交付，但保留需求编号，不宣称已实现 |
+| 未实现/阻塞 | 明确缺失，必须登记为发布前或后续能力包待办 |
+| PRD 外实验 | 代码中存在但未纳入原始 PRD 编号，不得计入 PRD 完成率 |
+
+## 2. 结构性变更记录（v1.1，2026-12-28）
+
+| 项 | 原 PRD | 当前事实 | 登记状态 |
+| --- | --- | --- | --- |
+| 系统启动链 | K-04 / T-23：UEFI 直接引导 + RAUC EFI 后端，明确不使用 systemd-boot | systemd-boot + 双 ESP + UKI；候选启动项 `linas-z-{slot}+3.efi` 优先，`root=PARTLABEL=LINAS_ROOT_A/B` | 已替代（K-09 替代 K-04） |
+| 系统更新器 | K-04 / T-24：RAUC 签名 bundle + `linas-updated` | 自研 format 2 签名清单 + HTTPS 断点续传 + 压缩/原始 SHA-256 双重校验 + 双 ESP 同步 + 健康确认/自动回滚 + `VACUUM INTO` 数据库快照 + 配置/设备身份恢复 | 已替代（K-09）；A-98 主路径已实现，真实 UEFI 虚拟机/硬件端到端验收未完成 |
+| 根分区只读与完整性 | K-04 / 25-admin-system：只读根 + dm-verity | 当前发布根分区以 `rw` 启动，未启用 dm-verity 或只读 overlay | **未实现/阻塞正式版安全加固**；不在界面或文档宣称只读根已完成（O-13） |
+| 安装器 | T-25：Calamares（Qt 6/QML 品牌定制） | 自研 `image/installer/installer.py`，直接写 GPT/双 ESP/A/B 槽/`system-data` 并生成安装清单 | 已替代（K-09 附项） |
+| 前端技术栈 | T-40：Vue 3 + TypeScript + Vite + Pinia + Vue Router | 原生 DOM/CSS/JS：`web/index.html`、`web/desktop.css`、`web/desktop.js`、`web/app.js`、`web/pages.js` 等，无 Vue 构建链 | 已替代；i18n 资源层仍未实现（O-08 部分未实现） |
+| 本地物理桌面 | 10-front-desktop、F-01..F-07 与 P0 验收要求 greetd/本地图形桌面 | 当前镜像按浏览器 Web 桌面交付，不注入 `linas-desktop.service` / cage / chromium；`packaging/linas-desktop` 与 `linas-desktop.service` 仅保留为非发布组件 | **延后**（K-10）；本地物理登录/本地应急面板/恢复模式入口中的物理部分未交付，F-01..F-07 保留编号，不计为已完成 |
+| 前端工程目录 | 50-stack §5.3：`apps/web/src`、TypeScript 生成客户端、`packages/api-types` | 实际为扁平 `web/` 原生 JS/CSS，无 TypeScript 生成链 | 已同步为实际目录（见 §3） |
+| 国际化 | O-08/G-08：中文 + 英文两套 i18n 资源 | 当前界面以中文硬编码为主，无完整 i18n 资源层 | 未实现/待补；不宣称已满足 O-08 |
+| DDNS 厂商 | D-47：`cloudflare, alidns, duckdns, custom` | 已支持 `cloudflare, alidns, dnspod, duckdns, dynv6, noip, custom`；国内公网 IP 探测增加 `4.ipw.cn`、`ip.3322.net`；失败按 1/5/15/30 分钟退避；Cloudflare 改为按 Zone ID + API Token 先查询 A 记录再 PATCH/POST | 已实现并完成同步；未内置华为云 DNS/花生壳（O-15） |
+| ACME 证书 | A-39：HTTP-01 与 DNS-01（Cloudflare/AliDNS/DuckDNS），以及上传/自签/默认证书管理 | 已实现 Let's Encrypt HTTP-01（webroot）与 DNS-01（Cloudflare/阿里云/DNSPod/DuckDNS 手动钩子，凭据加密保存，自动续期任务到期前 30 天续期）；**证书上传、自签、默认证书绑定与到期 30/7/1 天通知未实现** | 部分实现（DNS-01 已补；上传/自签/默认证书为未实现） |
+| 通知渠道 | A-93：邮件/Webhook/桌面 | 已扩展企业微信群机器人、钉钉机器人（支持加签）、飞书机器人、Bark、Server 酱；保留 Webhook 签名与 SMTP | 已实现并同步 A-93；短信渠道未实现 |
+| 应用模板 | 模板仅 5 个（Jellyfin/Nextcloud/Immich/Vaultwarden/Home Assistant） | 新增 qBittorrent、AList、Transmission、Syncthing，共 9 个内置模板；均通过 Compose 安全策略（不挂 Docker Socket、不 privileged、不挂敏感宿主路径） | 已实现并同步 |
+| 在线更新体验 | 自动检查只提示、不自动下载 | 新增 `auto_download` 配置：发现新版本后可后台预下载并校验到数据分区，不写槽、不重启；安装仍需管理员确认 | 已实现；全量压缩镜像策略保持（O-14） |
+| 操作体验 | 多处原始 JSON 弹窗 | DDNS/ACME、通知渠道、API 令牌、安全 Webhook、应用仓库、设备名/区域/时区/NTP/系统时间已改为字段化表单；通用 JSON 弹窗增加“格式化并校验”与错误提示 | 部分改善；其余高级页面仍保留 JSON 编辑器（见 §5 遗留） |
+
+## 3. 实际目录与进程（覆盖 50-stack 旧描述）
+
+| 路径/进程 | 当前实现 |
+| --- | --- |
+| 控制面 | `crates/linasd/src/*.rs`（Rust，61 个模块文件，约 3.94 万行）；`crates/linasd-priv` 特权代理（允许列表参数化执行） |
+| 前端 | `web/index.html`、`web/app.js`、`web/desktop.js`、`web/pages.js`、`web/gap_ext.js`、`web/fnoss-settings.js`、`web/media-apps.js` 等原生 JS/CSS/HTML；约 1.25 万行；无 Vue/TypeScript 构建产物 |
+| 镜像/安装/更新 | `image/build.py`（Debian 13 根、systemd-boot/UKI、双 ESP、A/B 槽、format 2 更新包与签名）、`image/installer/installer.py`、`packaging/linas-slot-sync`、`packaging/linas-rollback-finalize`、`packaging/linas-dns-update`、`packaging/systemd/*` |
+| 系统服务 | `linasd`、`linasd-priv`、`nginx`、`systemd-boot`（启动器）、`smbd`、`ganesha.nfsd`、`sshd`、`dockerd`、`libvirtd`、`prometheus`、`clamd`、`chronyd` 等；无 RAUC 进程；当前发布镜像不注入本地 kiosk 服务 |
+| 根分区 | 当前根分区为 ext4 可写挂载（PARTLABEL `LINAS_ROOT_A/B`），未启用 dm-verity；只读+dm-verity 列为安全加固未实现项 |
+
+## 4. PRD 外新增能力登记（实验/范围外，不计入 102 项能力验收）
+
+| 代码位置 | 功能 | 状态 | 处置 |
+| --- | --- | --- | --- |
+| `crates/linasd/src/k8s.rs`、`web/pages.js`（K8s/K3s 页面） | 轻量 Kubernetes/K3s 服务与 Deployment 管理 | PRD 外实验 | 不夸大为 PRD A/F 能力；若要正式保留，需在 22-admin-apps 新增编号并补权限/异常/验收；否则后续评估下线 |
+| `crates/linasd/src/client_sync.rs`、`web/pages.js` | 客户端同步文件夹与 PC 备份计划 | PRD 外实验 | 同上；PRD 产品边界未定义原生客户端，保留为实验入口并标注，不计入 P0/P1 |
+| `crates/linasd/src/ai.rs`、`web/pages.js` | 设备内 AI 助手入口 | PRD 外实验（与 O-07 保守处理“无对话入口”冲突） | 不宣称已实现 F-07 帮助；需产品确认是否转正，未确认前视为预览功能 |
+| `crates/linasd/src/seek.rs`、`web/pages.js` | Seek 个人空间项目 | PRD 外实验 | 补 PRD 编号前不计入文件协作/账户能力验收 |
+
+## 5. 未实现/待补差距（发布前必须持续跟踪，不得静默忽略）
+
+1. **UEFI 端到端验收未完成**：已有签名产物与 CI 构建，但真实 UEFI 虚拟机/硬件上的 A→B→A、启动 3 次失败自动回滚、断电/杀 linasd 回滚、数据库快照恢复仍待验收（V-02 未通过）。
+2. **dm-verity/只读根未实现**：当前根为 ext4 rw；这是 25-admin-system 与 K-04 原安全要求的真实缺口（O-13）。
+3. **本地物理桌面与本地应急/恢复控制台部分未实现**：当前按浏览器桌面交付；F-01 本地锁屏/恢复入口、F-02 图形安装器、F-06 本地应急面板的实际物理入口需按 K-10 延后并在后续能力包补齐。
+4. **ACME/A-39 部分能力未实现**：仅实现 Let's Encrypt HTTP-01/DNS-01；证书上传、自签、默认证书绑定、到期 30/7/1 天通知未实现。
+5. **DDNS 国内厂商未全覆盖**：已实现阿里云、腾讯云 DNSPod；华为云 DNS、花生壳需在后续补（可暂用 `custom` 更新 URL，但 UI 必须如实说明）；Cloudflare 需要 Zone ID 而不是域名。
+6. **通知渠道未覆盖短信**：已支持企业微信/钉钉/飞书/Bark/Server 酱；短信与更多企业 IM 机器人后续按需补。
+7. **国内网盘原生备份未集成**：备份目标仍为标准本地/USB/S3/SFTP/WebDAV/LINAS；百度网盘、阿里云盘无原生集成（PRD 以标准协议为边界，不宣称已支持）。
+8. **i18n 未完成**：O-08 要求中英文资源，实际以中文硬编码为主。
+9. **系统盘物理损坏恢复**：A/B 只防升级失败，不防系统盘硬件损坏；多盘系统冗余/恢复介质制作器仍未实现（O-09/O-13）。
+10. **操作体验遗留**：SSH/Syslog/UPS/目录/SSO/外接策略/云端远端/云任务/部分 Compose 及高级配置仍使用 JSON 编辑器或手填绝对路径；后续按页面优先级逐步组件化。
+
+## 6. 本轮验证记录（v1.1）
+
+- `cargo check -p linasd` 通过（65+ 既有警告未清理，非本轮引入错误）。
+- `python3 packaging/tests/test_linas_dns_update.py -v`：7 项通过（Cloudflare zone/record、失败响应、阿里云签名与更新、DNSPod TC3 与创建、ACME DNS-01 钩子、DuckDNS、域名候选区域）。
+- `node --check web/pages.js`、`node --check web/gap_ext.js` 通过。
+- `image/build.py` 已将 `linas-dns-update` 注入镜像并生成 `/usr/bin/linas-dns-update`；`linasd-priv` 允许列表已加入 `linas-dns-update`。
+- 迁移 `0046_dns_notifications_domestic.sql` 将纳入签发构建；旧库升级必须执行迁移后再启动新版 `linasd`。
+
+## 7. 维护规则
+
+1. 任何 PRD 外新增能力必须先在 `00-index.md` 编号反查表中登记或明确标“实验/范围外”；禁止只写代码不更新 PRD。
+2. 任何替代/废弃决策必须同步更新本文件、`90-open.md`（原 K 保留并标已替代）和 `50-stack.md` 对应条目。
+3. 任何“已完成/已实现”声明必须有代码、接口、界面、测试证据；仅构建通过不能写成端到端验收通过。

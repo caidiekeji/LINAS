@@ -1173,7 +1173,7 @@ pub async fn tick(state: &AppState) {
     }
 }
 
-fn default_auto_config() -> Value { json!({"enabled": false, "manifest_url": "", "interval_hours": 24, "channel": "stable"}) }
+fn default_auto_config() -> Value { json!({"enabled": false, "manifest_url": "", "interval_hours": 24, "channel": "stable", "auto_download": false}) }
 
 pub async fn get_auto_update(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
@@ -1184,7 +1184,7 @@ pub async fn get_auto_update(State(state): State<AppState>, Extension(req): Exte
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AutoUpdateReq { pub enabled: bool, #[serde(default)] pub manifest_url: String, #[serde(default = "auto_interval")] pub interval_hours: i64, #[serde(default = "auto_channel")] pub channel: String }
+pub struct AutoUpdateReq { pub enabled: bool, #[serde(default)] pub manifest_url: String, #[serde(default = "auto_interval")] pub interval_hours: i64, #[serde(default = "auto_channel")] pub channel: String, #[serde(default)] pub auto_download: bool }
 fn auto_interval() -> i64 { 24 }
 fn auto_channel() -> String { "stable".into() }
 
@@ -1195,7 +1195,7 @@ pub async fn put_auto_update(State(state): State<AppState>, Extension(req): Exte
     let url = body.manifest_url.trim();
     if !url.is_empty() && !update_bundle::validate_https_url(url) { return Err(ApiError::field(trace, "manifest_url", "更新清单地址必须是 https:// URL，且不能包含查询参数或片段")); }
     if body.enabled && url.is_empty() { return Err(ApiError::field(trace, "manifest_url", "启用自动更新检查必须配置 https:// 清单地址")); }
-    let value = json!({"enabled": body.enabled, "manifest_url": url, "interval_hours": body.interval_hours, "channel": body.channel});
+    let value = json!({"enabled": body.enabled, "manifest_url": url, "interval_hours": body.interval_hours, "channel": body.channel, "auto_download": body.auto_download});
     put_setting(&state.pool, "security.auto_update", &value, &ctx.user.id).await.map_err(|_| internal(trace))?;
     audit_action(&state, &headers, &ctx, "updates.auto.update", "update", Some("auto"), value.clone()).await;
     Ok(Json(json!({"saved": true, "config": value})))
@@ -1243,7 +1243,18 @@ async fn auto_update_tick(state: &AppState) {
             updated["last_checked_at"] = result["checked_at"].clone();
             let _ = put_setting(&state.pool, "security.auto_update", &updated, "system").await;
             if result["update_available"].as_bool() == Some(true) {
-                crate::incidents::record_security_event(state, "system.update.available", "info", &format!("发现新系统版本 {}", result["latest_version"].as_str().unwrap_or("")), "update", result.clone()).await;
+                let latest = result["latest_version"].as_str().unwrap_or("").to_string();
+                crate::incidents::record_security_event(state, "system.update.available", "info", &format!("发现新系统版本 {latest}"), "update", result.clone()).await;
+                // 预下载只把签名更新包拉取并校验到数据分区，不写系统槽、不重启；安装仍由管理员确认。
+                if config["auto_download"].as_bool().unwrap_or(false) && !Path::new(UPDATE_PENDING_PATH).exists() && lock_m(&ACTIVE_DOWNLOAD).is_none() && lock_m(&ACTIVE_INSTALL).is_none() {
+                    let dl_state = state.clone();
+                    tokio::spawn(async move {
+                        match begin_download(&dl_state, "system", Some(&latest), "update-tick").await {
+                            Ok(_) => tracing::info!(version = %latest, "自动预下载更新包已启动"),
+                            Err(e) => tracing::warn!(code = %e.code, "自动预下载更新包未能启动"),
+                        }
+                    });
+                }
             }
         }
         Err(e) => tracing::warn!(code = %e.code, "automatic update check failed"),
@@ -1317,9 +1328,7 @@ pub async fn download_status(State(_state): State<AppState>, Extension(req): Ext
 #[serde(deny_unknown_fields)]
 pub struct DownloadReq { #[serde(default)] pub version: Option<String> }
 
-pub async fn start_download(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<DownloadReq>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let t = &req.0; require_cap(&ctx, t, "system.manage")?;
-    if !matches!(ctx.effective_role, crate::auth::Role::Admin | crate::auth::Role::Owner) { return Err(ApiError::forbidden(t, "LINAS-AUTHZ-001", "仅管理员或所有者可下载系统更新")); }
+async fn begin_download(state: &AppState, actor: &str, version: Option<&str>, t: &str) -> ApiResult<Json<Value>> {
     if Path::new(UPDATE_PENDING_PATH).exists() { return Err(ApiError::conflict(t, "已有待确认的更新任务，请先重启进入新槽或回滚")); }
     if lock_m(&ACTIVE_INSTALL).is_some() { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-UPDATE-E09", "已有安装任务正在执行", "请等待安装完成或取消")); }
     if lock_m(&ACTIVE_DOWNLOAD).is_some() { return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-UPDATE-DOWNLOAD-ACTIVE", "已有更新包正在下载", "请等待当前下载完成或取消")); }
@@ -1331,7 +1340,7 @@ pub async fn start_download(State(state): State<AppState>, Extension(req): Exten
     if configured_channel == "stable" && manifest.channel != "stable" {
         return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-CHANNEL", "更新通道不匹配", format!("清单版本 {} 属于 {} 通道，当前配置为 stable；请改用稳定版清单位址或切换为 beta 通道", manifest.version, manifest.channel)));
     }
-    if let Some(want) = body.version.as_deref().filter(|v| !v.is_empty()) { if want != manifest.version { return Err(ApiError::field(t, "version", "请求的版本与更新清单不一致，请重新检查更新")); } }
+    if let Some(want) = version.filter(|v| !v.is_empty()) { if want != manifest.version { return Err(ApiError::field(t, "version", "请求的版本与更新清单不一致，请重新检查更新")); } }
     let current = current_version();
     if !update_bundle::version_newer(&manifest.version, &current) {
         return Err(ApiError::new(t, StatusCode::CONFLICT, "LINAS-UPDATE-LATEST", "当前已是最新版本", format!("当前版本 {current}，更新清单版本 {}", manifest.version)));
@@ -1358,20 +1367,26 @@ pub async fn start_download(State(state): State<AppState>, Extension(req): Exten
     });
     { *lock_m(&ACTIVE_DOWNLOAD) = Some(job.clone()); }
     persist_download_state(&job, "downloading", None).await;
-    audit_action(&state, &headers, &ctx, "updates.download.start", "update", Some(&job.id), json!({"version": manifest.version, "url": manifest_url, "size_bytes": total})).await;
-    let spawn_state = state.clone(); let spawn_job = job.clone();
-    let actor = ctx.user.id.clone();
-    let manifest_version = manifest.version.clone();
+    background_update_audit(state, "updates.download.start", Some(&job.id), json!({"version": manifest.version, "url": manifest_url, "size_bytes": total, "actor_id": actor, "automatic": actor == "system"})).await;
+    // 真正启动后台下载任务；此前把下载函数拆成 begin_download 时遗留了未 spawn 的问题，
+    // 会导致任务永远停在 downloading 且没有进度。
+    let spawn_state = state.clone();
+    let spawn_job = job.clone();
+    let spawn_actor = actor.to_string();
+    let spawn_version = manifest.version.clone();
+    let spawn_manifest_text = manifest_text;
+    let spawn_sig_text = sig_text;
+    let spawn_manifest = manifest;
     tokio::spawn(async move {
         let _guard = DownloadGuard { id: spawn_job.id.clone() };
         let trace = new_id();
-        let outcome = run_download_job(&spawn_state, &spawn_job, &manifest_text, &sig_text, &manifest, &trace).await;
+        let outcome = run_download_job(&spawn_state, &spawn_job, &spawn_manifest_text, &spawn_sig_text, &spawn_manifest, &trace).await;
         match outcome {
             Ok(()) => {
                 *lock_m(&spawn_job.phase) = "ready".into();
                 persist_download_state(&spawn_job, "ready", None).await;
                 let now = iso_now();
-                background_update_audit(&spawn_state, "updates.download.ready", Some(&spawn_job.id), json!({"version": spawn_job.version, "bundle_dir": spawn_job.bundle_dir, "actor_id": actor})).await;
+                background_update_audit(&spawn_state, "updates.download.ready", Some(&spawn_job.id), json!({"version": spawn_job.version, "bundle_dir": spawn_job.bundle_dir, "actor_id": spawn_actor, "automatic": spawn_actor == "system"})).await;
                 let _ = spawn_state.event_tx.send(json!({"type": "update", "ts": now, "state": "downloaded", "version": spawn_job.version}));
             }
             Err(JobError::Cancelled) => {
@@ -1382,11 +1397,18 @@ pub async fn start_download(State(state): State<AppState>, Extension(req): Exten
             Err(JobError::Failed(error)) => {
                 *lock_m(&spawn_job.phase) = "failed".into();
                 persist_download_state(&spawn_job, "failed", Some(&error)).await;
-                background_update_audit(&spawn_state, "updates.download.failed", Some(&spawn_job.id), json!({"version": spawn_job.version, "error": error})).await;
+                background_update_audit(&spawn_state, "updates.download.failed", Some(&spawn_job.id), json!({"version": spawn_job.version, "error": error, "actor_id": spawn_actor, "automatic": spawn_actor == "system"})).await;
             }
         }
     });
-    Ok((StatusCode::ACCEPTED, Json(json!({"started": true, "id": job.id, "version": manifest_version, "bundle_dir": bundle_dir, "size_bytes": total, "estimated_free_after_bytes": free.saturating_sub(need)}))))
+    Ok(Json(json!({"started": true, "id": job.id, "version": spawn_version, "bundle_dir": bundle_dir, "size_bytes": total, "estimated_free_after_bytes": free.saturating_sub(need)})))
+}
+
+pub async fn start_download(State(state): State<AppState>, Extension(req): Extension<RequestId>, _headers: HeaderMap, ctx: crate::auth::AuthContext, NasJson(body): NasJson<DownloadReq>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let t = &req.0; require_cap(&ctx, t, "system.manage")?;
+    if !matches!(ctx.effective_role, crate::auth::Role::Admin | crate::auth::Role::Owner) { return Err(ApiError::forbidden(t, "LINAS-AUTHZ-001", "仅管理员或所有者可下载系统更新")); }
+    let out = begin_download(&state, &ctx.user.id, body.version.as_deref(), t).await?;
+    Ok((StatusCode::ACCEPTED, out))
 }
 
 pub async fn cancel_download(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {

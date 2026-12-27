@@ -1,4 +1,4 @@
-> 加载时机：评审产品边界、核对尚未决策事项、区分“已定规则”与“真实开放问题”时加载 ｜ 依赖：01-conventions、50-stack、51-benchmark、91-scope ｜ 本文件编号范围：O-01..O-12 开放问题、K-01..K-08 已关闭决策
+> 加载时机：评审产品边界、核对尚未决策事项、区分“已定规则”与“真实开放问题”时加载 ｜ 依赖：01-conventions、50-stack、51-benchmark、91-scope ｜ 本文件编号范围：O-01..O-15 开放问题、K-01..K-10 已关闭决策
 
 # 90 开放问题与已关闭决策
 
@@ -20,6 +20,9 @@
 | O-10 | 免费版与商业版的授权边界 | 范围不含付费计费系统；竞品 fnOS 官网写明个人免费、商用需授权（51-benchmark B-09） | 产品内不实现许可证校验、激活码、到期锁功能；功能不设付费开关；分发与授权文本独立处理 | 产品负责人与商务负责人 | 01-conventions、51-benchmark |
 | O-11 | USB 转 SATA/NVMe 桥接设备的 SMART 透传支持清单 | A-02 读取 SMART 依赖设备透传；部分桥接芯片不透传原始属性 | 透传失败时健康显示“未知”，仅允许短测尝试；不对桥接盘承诺 SMART 告警；不维护芯片黑名单 | 硬件验证负责人 | 20-admin-storage、25-admin-system |
 | O-12 | 竞品官方材料“未提及”项的复核范围 | 51-benchmark 的 C 级证据仅表示官方来源未找到描述，不表示产品不具备 | 不把“未提及”写成竞品缺失的绝对结论；后续以新官方文档复核，复核前保持 C 级标注 | 产品负责人 | 51-benchmark |
+| O-13 | 是否在正式版前补齐 dm-verity 只读根、本地物理桌面与恢复模式物理入口 | 当前发布镜像为 ext4 可写根，未启用 dm-verity；当前以浏览器 Web 桌面交付，不注入本地 kiosk；恢复模式/本地应急物理入口未交付（92 变更登记 §5） | 不宣称已具备只读根、dm-verity 或本地物理桌面；在界面与对外文档明确当前为浏览器桌面管理与 A/B 更新；将 dm-verity 与本地 kiosk 列为正式版前必须决策的安全/体验项，未补齐前按已知差距跟踪，不静默降级 | 产品负责人与安全负责人 | 25-admin-system、10-front-desktop、50-stack、92-change-register |
+| O-14 | 是否引入增量升级（差分包/双槽 rsync） | 当前为全量压缩系统镜像（约 480 MB，解压约 3.2 GB），在线更新已支持断点续传、后台预下载与 A/B 写非活动槽，不是每次刷机 | 继续全量压缩镜像；当单次包体持续 >1–1.5 GB、发布频率明显提高或用户升级流量成为主要问题时，再在 format 2 清单中增加增量包类型并保持全量回退；当前不引入增量复杂度 | 产品负责人与发布负责人 | 25-admin-system A-98、50-stack T-24、92-change-register |
+| O-15 | 是否原生支持华为云 DNS、花生壳、国内网盘（百度/阿里云盘）与短信通知 | 当前 DDNS/ACME 原生支持 Cloudflare、阿里云 DNS、腾讯云 DNSPod、DuckDNS，DDNS 另支持 dynv6/No-IP/Custom；备份支持标准协议，未集成国内网盘；通知无短信 | 不虚标支持范围；华为云/花生壳可用 `custom` DDNS URL 作为过渡但界面不写原生支持；国内网盘继续以 S3/WebDAV/SFTP 标准协议或 rclone 手工配置为边界；短信渠道按后续需求排期 | 产品负责人 | 21-admin-identity-network、25-admin-system A-93、92-change-register |
 
 ## 已关闭决策
 
@@ -30,7 +33,9 @@
 | K-01 | 不写开发周期、工期、日期与季度节奏；用 P0..P5 能力包表达依赖顺序 | 91-scope、用户要求 |
 | K-02 | 首发仅 x86_64 UEFI 单机；不做 ARM64、多节点 HA、在线迁移、AD 域控制器、官方中心化中继云、原生移动客户端、多租户云控制台、付费计费、Office 套件、视频监控、S3 对象存储 | 01-conventions 产品边界、91-scope |
 | K-03 | 存储采用 OpenZFS 2.4 为唯一数据面；Pool 创建时固定 ashift 与拓扑，RAIDZ 不承诺在线扩容，通过替换扩容或重建 Pool 实现容量变化 | 20-admin-storage A-03..A-05、50-stack |
-| K-04 | 系统盘采用双 ESP + 双 rootfs 槽、只读根、dm-verity、UEFI 直接引导与 RAUC EFI 后端；健康检查连续 3 次失败自动回滚；不使用 systemd-boot | 25-admin-system A-98、50-stack T-23 |
+| K-04 | **【已废弃/已替代，见 K-09】** 原决策：系统盘采用双 ESP + 双 rootfs 槽、只读根、dm-verity、UEFI 直接引导与 RAUC EFI 后端；健康检查连续 3 次失败自动回滚；不使用 systemd-boot | 25-admin-system A-98、50-stack T-23、92-change-register §2 |
+| K-09 | **【替代 K-04】** 系统盘采用双 ESP + 双 rootfs 槽（ext4）+ systemd-boot + UKI；更新器为自研 format 2 签名清单 + 双 SHA-256 + 写非活动槽 + 健康确认/3 次失败自动回滚 + 数据库快照恢复；安装器为自研 `installer.py`。**dm-verity/只读根未实现，列为 O-13 未完成安全加固项** | 92-change-register §2、50-stack T-23/T-24/T-25、25-admin-system A-98 |
+| K-10 | **【延后本地物理桌面】** 当前发布形态为浏览器 Web 桌面，不注入本地 kiosk/greetd 物理桌面；F-01..F-07 编号保留，本地物理登录/恢复控制台部分待后续能力包补齐，不宣称已实现 | 92-change-register §2/§5、91-scope P0 |
 | K-05 | 第三方应用容器默认不挂载 Docker Socket、默认非特权、命名卷由应用中心托管；原始容器创建由 Owner 显式开启 | 22-admin-apps A-50..A-53、50-stack |
 | K-06 | SMB 默认开启且最低 SMB 2.1、禁用 SMB1、默认强制签名、默认关闭传输加密；NFS 默认关闭，启用后仅 NFSv4.1，NFSv3 显式确认后开启；WebDAV 只经 HTTPS + API Token | 20-admin-storage A-16 |
 | K-07 | 远程访问只提供 WireGuard、DDNS、反向代理与受控 UPnP 候选；防火墙默认拒绝公网入站，不自动放行 445/2049/3260 | 21-admin-identity-network A-36..A-40 |

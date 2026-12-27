@@ -1,0 +1,589 @@
+#!/usr/bin/python3
+"""LINAS DNS 更新助手。
+
+供 DDNS 与 ACME DNS-01 共用，避免两套厂商 API 实现漂移。凭据由 linasd 写入
+0600 临时 JSON 文件并在这里读取；本程序只通过参数接收文件路径，不把密钥放入
+进程参数，也不在标准输出或错误中打印密钥。
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+TIMEOUT = 20
+CF_BASE = "https://api.cloudflare.com/client/v4"
+ALI_BASE = "https://alidns.aliyuncs.com/"
+TENCENT_HOST = "dnspod.tencentcloudapi.com"
+TENCENT_BASE = "https://dnspod.tencentcloudapi.com/"
+
+
+class DnsError(RuntimeError):
+    pass
+
+
+def pct(value):
+    return urllib.parse.quote(str(value), safe="-_.~")
+
+
+def http_text(method, url, headers=None, body=None):
+    data = None
+    if body is not None:
+        data = body if isinstance(body, bytes) else str(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+    except Exception as exc:
+        raise DnsError(f"网络请求失败：{exc}")
+
+
+def parse_json(text, label):
+    try:
+        return json.loads(text)
+    except Exception:
+        raise DnsError(f"{label} 返回非 JSON 响应：{text[:200]}")
+
+
+def candidate_zones(fqdn):
+    labels = fqdn.strip(".").lower().split(".")
+    for i in range(0, len(labels) - 1):
+        zone = ".".join(labels[i:])
+        rr = "@" if i == 0 else ".".join(labels[:i])
+        yield zone, rr
+
+
+def relative_rr(fqdn, zone):
+    fqdn = fqdn.strip(".").lower()
+    zone = zone.strip(".").lower()
+    if fqdn == zone:
+        return "@"
+    suffix = "." + zone
+    if fqdn.endswith(suffix):
+        return fqdn[: -len(suffix)]
+    return None
+
+
+def require_secret(cfg):
+    secret = str(cfg.get("secret") or "")
+    if not secret or any(c in secret for c in "\r\n\x00"):
+        raise DnsError("缺少有效的鉴权密钥")
+    return secret
+
+
+# ---------------- Cloudflare ----------------
+
+def cf_error(data, text):
+    if isinstance(data, dict):
+        errors = data.get("errors")
+        if errors:
+            return "; ".join(str(e.get("message") or e.get("code") or e) for e in errors if isinstance(e, dict)) or str(errors)
+    return text[:240]
+
+
+def cf_call(cfg, method, path, payload=None):
+    token = require_secret(cfg)
+    zone_id = str(cfg.get("username") or "").strip()
+    if not zone_id or any(c.isspace() for c in zone_id):
+        raise DnsError("Cloudflare 需要填写 Zone ID")
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    status, text = http_text(method, CF_BASE + path, headers, body)
+    data = parse_json(text, "Cloudflare")
+    if status >= 400 or not isinstance(data, dict) or data.get("success") is False:
+        raise DnsError(f"Cloudflare API 错误（HTTP {status}）：{cf_error(data, text)}")
+    return data
+
+
+def cf_list_records(cfg, rtype, name):
+    query = urllib.parse.urlencode({"type": rtype, "name": name, "per_page": "100"})
+    data = cf_call(cfg, "GET", f"/zones/{pct(cfg['username'])}/dns_records?{query}")
+    return data.get("result") or []
+
+
+def cf_update_a(cfg, ip):
+    domain = str(cfg.get("domain") or "").strip().lower()
+    records = [r for r in cf_list_records(cfg, "A", domain) if r.get("type") == "A"]
+    payload = {"type": "A", "name": domain, "content": ip, "ttl": 120}
+    if records:
+        rec_id = records[0].get("id")
+        cf_call(cfg, "PATCH", f"/zones/{pct(cfg['username'])}/dns_records/{pct(rec_id)}", payload)
+        return f"Cloudflare 已更新 A 记录 {domain} -> {ip}"
+    cf_call(cfg, "POST", f"/zones/{pct(cfg['username'])}/dns_records", payload)
+    return f"Cloudflare 已创建 A 记录 {domain} -> {ip}"
+
+
+def cf_auth_txt(cfg, name, value):
+    data = cf_call(cfg, "POST", f"/zones/{pct(cfg['username'])}/dns_records", {
+        "type": "TXT", "name": name, "content": value, "ttl": 120,
+    })
+    rec_id = ((data.get("result") or {}).get("id"))
+    if not rec_id:
+        raise DnsError("Cloudflare 未返回 TXT 记录 ID")
+    return {"provider": "cloudflare", "record_id": rec_id}
+
+
+def cf_cleanup_txt(cfg, name, record_id, value):
+    if record_id:
+        try:
+            cf_call(cfg, "DELETE", f"/zones/{pct(cfg['username'])}/dns_records/{pct(record_id)}")
+            return
+        except DnsError:
+            pass
+    # 若 certbot 未传回 record_id，则只清理同名且内容匹配的 TXT，避免误删其他验证记录。
+    for rec in cf_list_records(cfg, "TXT", name):
+        if value and str(rec.get("content", "")).strip('"') != value:
+            continue
+        cf_call(cfg, "DELETE", f"/zones/{pct(cfg['username'])}/dns_records/{pct(rec.get('id'))}")
+
+
+# ---------------- 阿里云 DNS ----------------
+
+def ali_request(cfg, action, extra):
+    access_id = str(cfg.get("username") or "").strip()
+    secret = require_secret(cfg)
+    if not access_id:
+        raise DnsError("阿里云 DNS 需要填写 AccessKey ID")
+    params = {
+        "Action": action,
+        "Format": "JSON",
+        "Version": "2015-01-09",
+        "AccessKeyId": access_id,
+        "SignatureMethod": "HMAC-SHA1",
+        "SignatureNonce": str(uuid.uuid4()),
+        "SignatureVersion": "1.0",
+        "Timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    for key, value in extra.items():
+        if value is not None:
+            params[key] = str(value)
+    canonical = "&".join(f"{pct(k)}={pct(params[k])}" for k in sorted(params))
+    string_to_sign = "GET&%2F&" + pct(canonical)
+    digest = hmac.new((secret + "&").encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1).digest()
+    signature = pct(base64.b64encode(digest).decode("ascii"))
+    status, text = http_text("GET", f"{ALI_BASE}?{canonical}&Signature={signature}")
+    data = parse_json(text, "阿里云 DNS")
+    if status >= 400 or not isinstance(data, dict):
+        raise DnsError(f"阿里云 DNS 错误（HTTP {status}）：{text[:240]}")
+    if data.get("Code"):
+        code = str(data.get("Code"))
+        message = str(data.get("Message") or "")
+        raise DnsError(f"阿里云 DNS 错误：{code} {message}")
+    return data
+
+
+def ali_zone_not_exists(exc):
+    text = str(exc)
+    return any(code in text for code in (
+        "InvalidDomainName.NoExist", "DomainNotExist", "InvalidParameter.DomainName", "InvalidDomainName",
+        "DomainRecordNotBelongToUser", "DomainNameNotExist",
+    ))
+
+
+def ali_find_or_update(cfg, fqdn, rtype, value, ttl=120):
+    fqdn = fqdn.strip(".").lower()
+    last_error = None
+    for zone, rr in candidate_zones(fqdn):
+        try:
+            data = ali_request(cfg, "DescribeDomainRecords", {
+                "DomainName": zone,
+                "RRKeyWord": "" if rr == "@" else rr,
+                "TypeKeyWord": rtype,
+                "PageSize": 500,
+            })
+        except DnsError as exc:
+            if ali_zone_not_exists(exc):
+                last_error = str(exc)
+                continue
+            raise
+        records = ((data.get("DomainRecords") or {}).get("Record") or [])
+        match = None
+        for rec in records:
+            if str(rec.get("Type", "")).upper() != rtype.upper():
+                continue
+            rec_fqdn = f"{rec.get('RR', '')}.{zone}".replace("@.", "").lower()
+            if rec_fqdn == fqdn or str(rec.get("RR", "")).lower() == rr.lower():
+                match = rec
+                break
+        if match:
+            rec_id = match.get("RecordId")
+            ali_request(cfg, "UpdateDomainRecord", {
+                "RecordId": rec_id, "RR": match.get("RR") or rr, "Type": rtype, "Value": value, "TTL": ttl,
+            })
+            return zone, rr, str(rec_id), "updated"
+        data = ali_request(cfg, "AddDomainRecord", {
+            "DomainName": zone, "RR": rr, "Type": rtype, "Value": value, "TTL": ttl,
+        })
+        rec_id = data.get("RecordId")
+        if not rec_id:
+            raise DnsError("阿里云 DNS 创建记录后未返回 RecordId")
+        return zone, rr, str(rec_id), "created"
+    raise DnsError(f"无法在阿里云 DNS 中定位域名 {fqdn} 的托管区域" + (f"：{last_error}" if last_error else ""))
+
+
+def ali_update_a(cfg, ip):
+    domain = str(cfg.get("domain") or "").strip().lower()
+    zone, _, _, action = ali_find_or_update(cfg, domain, "A", ip)
+    return f"阿里云 DNS 已{'更新' if action == 'updated' else '创建'} A 记录 {domain} -> {ip}（区域 {zone}）"
+
+
+def ali_auth_txt(cfg, name, value):
+    zone, rr, rec_id, _ = ali_find_or_update(cfg, name, "TXT", value)
+    return {"provider": "alidns", "zone": zone, "rr": rr, "record_id": rec_id}
+
+
+def ali_cleanup_txt(cfg, name, record_id, value):
+    if record_id:
+        try:
+            ali_request(cfg, "DeleteDomainRecord", {"RecordId": record_id})
+            return
+        except DnsError:
+            pass
+    zone, rr = None, None
+    for zone_candidate, rr_candidate in candidate_zones(name):
+        try:
+            data = ali_request(cfg, "DescribeDomainRecords", {
+                "DomainName": zone_candidate, "RRKeyWord": rr_candidate, "TypeKeyWord": "TXT", "PageSize": 500,
+            })
+            zone, rr = zone_candidate, rr_candidate
+            for rec in ((data.get("DomainRecords") or {}).get("Record") or []):
+                if str(rec.get("Type", "")).upper() == "TXT" and str(rec.get("RR", "")).lower() == rr.lower():
+                    if value and str(rec.get("Value", "")).strip('"') != value:
+                        continue
+                    ali_request(cfg, "DeleteDomainRecord", {"RecordId": rec.get("RecordId")})
+            return
+        except DnsError as exc:
+            if ali_zone_not_exists(exc):
+                continue
+            raise
+    raise DnsError(f"无法定位待清理 TXT 记录 {name}")
+
+
+# ---------------- 腾讯云 DNSPod（TC3-HMAC-SHA256） ----------------
+
+def _hmac_sha256(key, msg):
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _sha256_hex(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def tencent_call(cfg, action, payload):
+    secret_id = str(cfg.get("username") or "").strip()
+    secret_key = require_secret(cfg)
+    if not secret_id:
+        raise DnsError("腾讯云 DNSPod 需要填写 SecretId")
+    ts = int(time.time())
+    date = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    content_type = "application/json; charset=utf-8"
+    canonical_headers = f"content-type:{content_type}\nhost:{TENCENT_HOST}\n"
+    signed_headers = "content-type;host"
+    canonical_request = f"POST\n/\n\n{canonical_headers}\n{signed_headers}\n{_sha256_hex(body)}"
+    scope = f"{date}/dnspod/tc3_request"
+    string_to_sign = f"TC3-HMAC-SHA256\n{ts}\n{scope}\n{_sha256_hex(canonical_request)}"
+    secret_date = _hmac_sha256(("TC3" + secret_key).encode("utf-8"), date)
+    secret_service = _hmac_sha256(secret_date, "dnspod")
+    secret_signing = _hmac_sha256(secret_service, "tc3_request")
+    signature = hmac.new(secret_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    headers = {
+        "Authorization": f"TC3-HMAC-SHA256 Credential={secret_id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        "Content-Type": content_type,
+        "Host": TENCENT_HOST,
+        "X-TC-Action": action,
+        "X-TC-Timestamp": str(ts),
+        "X-TC-Version": "2021-03-23",
+    }
+    status, text = http_text("POST", TENCENT_BASE, headers, body)
+    data = parse_json(text, "腾讯云 DNSPod")
+    response = data.get("Response") if isinstance(data, dict) else None
+    if status >= 400 or not isinstance(response, dict):
+        raise DnsError(f"腾讯云 DNSPod 错误（HTTP {status}）：{text[:240]}")
+    if response.get("Error"):
+        err = response["Error"]
+        code = str(err.get("Code") or "Error")
+        message = str(err.get("Message") or "")
+        raise DnsError(f"腾讯云 DNSPod 错误：{code} {message}")
+    return response
+
+
+def dnspod_zone_missing(exc):
+    text = str(exc)
+    return any(code in text for code in (
+        "ResourceNotFound.DomainNotExist", "ResourceNotFound.NoDataOfDomain",
+        "InvalidParameter.DomainInvalid", "InvalidParameterValue.DomainNotExists", "InvalidParameterValue.DomainNotExist",
+        "InvalidParameter.DomainNotExist",
+    ))
+
+
+def dnspod_no_record(exc):
+    return "ResourceNotFound.NoDataOfRecord" in str(exc)
+
+
+def dnspod_find_or_update(cfg, fqdn, rtype, value, ttl=120):
+    fqdn = fqdn.strip(".").lower()
+    last_error = None
+    for zone, rr in candidate_zones(fqdn):
+        sub = rr
+        records = []
+        exists_zone = False
+        try:
+            resp = tencent_call(cfg, "DescribeRecordList", {
+                "Domain": zone, "Subdomain": sub, "RecordType": rtype, "Limit": 100,
+            })
+            exists_zone = True
+            records = resp.get("RecordList") or []
+        except DnsError as exc:
+            if dnspod_no_record(exc):
+                exists_zone = True
+            elif dnspod_zone_missing(exc):
+                last_error = str(exc)
+                continue
+            else:
+                raise
+        match = None
+        for rec in records:
+            if str(rec.get("Type", "")).upper() == rtype.upper() and str(rec.get("Name", "")).lower() == rr.lower():
+                match = rec
+                break
+        if match:
+            rec_id = match.get("RecordId")
+            line_id = match.get("RecordLineId") or "0"
+            tencent_call(cfg, "ModifyRecord", {
+                "Domain": zone, "RecordId": int(rec_id), "SubDomain": rr, "RecordType": rtype,
+                "RecordLineId": str(line_id), "Value": value, "TTL": ttl,
+            })
+            return zone, rr, str(rec_id), "updated"
+        if exists_zone:
+            resp = tencent_call(cfg, "CreateRecord", {
+                "Domain": zone, "SubDomain": rr, "RecordType": rtype,
+                "RecordLine": "默认", "Value": value, "TTL": ttl,
+            })
+            rec_id = resp.get("RecordId")
+            if not rec_id:
+                raise DnsError("腾讯云 DNSPod 创建记录后未返回 RecordId")
+            return zone, rr, str(rec_id), "created"
+    raise DnsError(f"无法在腾讯云 DNSPod 中定位域名 {fqdn} 的托管区域" + (f"：{last_error}" if last_error else ""))
+
+
+def dnspod_update_a(cfg, ip):
+    domain = str(cfg.get("domain") or "").strip().lower()
+    zone, _, _, action = dnspod_find_or_update(cfg, domain, "A", ip)
+    return f"腾讯云 DNSPod 已{'更新' if action == 'updated' else '创建'} A 记录 {domain} -> {ip}（区域 {zone}）"
+
+
+def dnspod_auth_txt(cfg, name, value):
+    zone, rr, rec_id, _ = dnspod_find_or_update(cfg, name, "TXT", value)
+    return {"provider": "dnspod", "zone": zone, "rr": rr, "record_id": rec_id}
+
+
+def dnspod_cleanup_txt(cfg, name, record_id, value):
+    # cleanup 阶段通常已经不需要 zone；尝试从环境或记录的 zone 恢复。
+    zone = str(cfg.get("_zone") or "").strip()
+    if not zone:
+        for candidate, _ in candidate_zones(name):
+            try:
+                resp = tencent_call(cfg, "DescribeRecordList", {
+                    "Domain": candidate, "Subdomain": "_acme-challenge", "RecordType": "TXT", "Limit": 100,
+                })
+                zone = candidate
+                if not record_id:
+                    for rec in (resp.get("RecordList") or []):
+                        if str(rec.get("Type", "")).upper() == "TXT" and (not value or str(rec.get("Value", "")) == value):
+                            record_id = str(rec.get("RecordId"))
+                            break
+                break
+            except DnsError as exc:
+                if dnspod_zone_missing(exc) or dnspod_no_record(exc):
+                    if dnspod_no_record(exc):
+                        zone = candidate
+                        break
+                    continue
+                raise
+    if not zone or not record_id:
+        raise DnsError(f"无法定位待清理 TXT 记录 {name}")
+    tencent_call(cfg, "DeleteRecord", {"Domain": zone, "RecordId": int(record_id)})
+
+
+# ---------------- 其他 DDNS 厂商 ----------------
+
+def duck_subdomain(cfg):
+    domain = str(cfg.get("domain") or "").strip().lower().strip(".")
+    if domain.endswith(".duckdns.org"):
+        domain = domain[: -len(".duckdns.org")]
+    if not domain or "/" in domain:
+        raise DnsError("DuckDNS 需要填写子域名（如 mynas 或 mynas.duckdns.org）")
+    return domain
+
+
+def duck_request(cfg, extra):
+    token = require_secret(cfg).replace(" ", "")
+    params = {"domains": duck_subdomain(cfg), "token": token, "verbose": "true"}
+    params.update(extra)
+    url = "https://www.duckdns.org/update?" + urllib.parse.urlencode(params)
+    status, text = http_text("GET", url)
+    if status >= 400 or not text.strip().upper().startswith("OK"):
+        raise DnsError(f"DuckDNS 更新失败（HTTP {status}）：{text[:160]}")
+    return text.strip()
+
+
+def duck_update_a(cfg, ip):
+    text = duck_request(cfg, {"ip": ip})
+    return f"DuckDNS 已更新 {duck_subdomain(cfg)}.duckdns.org -> {ip}（{text.splitlines()[0]}）"
+
+
+def duck_auth_txt(cfg, _name, value):
+    duck_request(cfg, {"txt": value})
+    return {"provider": "duckdns", "domain": duck_subdomain(cfg)}
+
+
+def duck_cleanup_txt(cfg, _name, _record_id, _value):
+    duck_request(cfg, {"txt": "cleared", "clear": "true"})
+
+
+def update_a(cfg):
+    provider = str(cfg.get("provider") or "").lower()
+    ip = str(cfg.get("ip") or "").strip()
+    if not ip:
+        raise DnsError("缺少公网 IP")
+    if provider == "duckdns":
+        return duck_update_a(cfg, ip)
+    if provider == "dynv6":
+        token = require_secret(cfg).replace(" ", "")
+        domain = str(cfg.get("domain") or "").strip()
+        url = "https://dynv6.com/api/update?" + urllib.parse.urlencode({"hostname": domain, "token": token, "ipv4": ip})
+        status, text = http_text("GET", url)
+        low = text.lower()
+        if status >= 400 or "error" in low or "invalid" in low:
+            raise DnsError(f"dynv6 更新失败（HTTP {status}）：{text[:160]}")
+        return f"dynv6 已更新 {domain} -> {ip}"
+    if provider == "noip":
+        username = str(cfg.get("username") or "").strip()
+        secret = require_secret(cfg)
+        domain = str(cfg.get("domain") or "").strip()
+        url = "https://dynupdate.no-ip.com/nic/update?" + urllib.parse.urlencode({"hostname": domain, "myip": ip})
+        auth = base64.b64encode(f"{username}:{secret}".encode("utf-8")).decode("ascii")
+        status, text = http_text("GET", url, {"Authorization": f"Basic {auth}"})
+        word = text.strip().split()[0].lower() if text.strip() else ""
+        if status >= 400 or word not in ("good", "nochg"):
+            raise DnsError(f"No-IP 更新失败（HTTP {status}）：{text[:160]}")
+        return f"No-IP 已更新 {domain} -> {ip}（{word}）"
+    if provider == "cloudflare":
+        return cf_update_a(cfg, ip)
+    if provider == "alidns":
+        return ali_update_a(cfg, ip)
+    if provider == "dnspod":
+        return dnspod_update_a(cfg, ip)
+    if provider == "custom":
+        template = str(cfg.get("update_url") or "")
+        if not template.startswith(("http://", "https://")):
+            raise DnsError("Custom 更新 URL 必须以 http:// 或 https:// 开头")
+        url = (template.replace("{ip}", urllib.parse.quote(ip))
+               .replace("{domain}", urllib.parse.quote(str(cfg.get("domain") or "")))
+               .replace("{username}", urllib.parse.quote(str(cfg.get("username") or "")))
+               .replace("{password}", urllib.parse.quote(require_secret(cfg))))
+        status, text = http_text("GET", url)
+        low = text.lower()
+        if status >= 400 or any(x in low for x in ("badauth", "nohost", "!yours", '"success":false')):
+            raise DnsError(f"Custom DDNS 更新失败（HTTP {status}）：{text[:160]}")
+        return f"Custom DDNS 已更新 {cfg.get('domain', '')} -> {ip}（HTTP {status}）"
+    raise DnsError(f"不支持的 DDNS 服务商：{provider}")
+
+
+def acme_auth(cfg):
+    provider = str(cfg.get("provider") or "").lower()
+    domain = os.environ.get("CERTBOT_DOMAIN", "").strip().lower()
+    value = os.environ.get("CERTBOT_VALIDATION", "").strip()
+    if not domain or not value:
+        raise DnsError("缺少 CERTBOT_DOMAIN 或 CERTBOT_VALIDATION")
+    target = f"_acme-challenge.{domain}"
+    if provider == "cloudflare":
+        return cf_auth_txt(cfg, target, value)
+    if provider == "alidns":
+        return ali_auth_txt(cfg, target, value)
+    if provider == "dnspod":
+        return dnspod_auth_txt(cfg, target, value)
+    if provider == "duckdns":
+        return duck_auth_txt(cfg, target, value)
+    raise DnsError("ACME DNS-01 仅支持 cloudflare、alidns、dnspod、duckdns")
+
+
+def parse_auth_output():
+    raw = os.environ.get("CERTBOT_AUTH_OUTPUT", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def acme_cleanup(cfg):
+    provider = str(cfg.get("provider") or "").lower()
+    domain = os.environ.get("CERTBOT_DOMAIN", "").strip().lower()
+    value = os.environ.get("CERTBOT_VALIDATION", "").strip()
+    if not domain:
+        raise DnsError("缺少 CERTBOT_DOMAIN")
+    target = f"_acme-challenge.{domain}"
+    state = parse_auth_output()
+    record_id = str(state.get("record_id") or "")
+    zone = str(state.get("zone") or "")
+    if provider == "cloudflare":
+        cf_cleanup_txt(cfg, target, record_id, value)
+    elif provider == "alidns":
+        ali_cleanup_txt(cfg, target, record_id, value)
+    elif provider == "dnspod":
+        if zone:
+            cfg["_zone"] = zone
+        dnspod_cleanup_txt(cfg, target, record_id, value)
+    elif provider == "duckdns":
+        duck_cleanup_txt(cfg, target, record_id, value)
+    else:
+        raise DnsError(f"不支持的 ACME DNS 服务商：{provider}")
+    return "cleaned"
+
+
+def main():
+    if len(sys.argv) != 3:
+        print("用法：linas-dns-update <update-a|acme-auth|acme-cleanup> <config.json>", file=sys.stderr)
+        return 2
+    action, path = sys.argv[1], sys.argv[2]
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if not isinstance(cfg, dict):
+            raise DnsError("配置格式错误")
+    except Exception as exc:
+        print(f"读取 DNS 配置失败：{exc}", file=sys.stderr)
+        return 1
+    try:
+        if action == "update-a":
+            print(update_a(cfg))
+        elif action == "acme-auth":
+            print(json.dumps(acme_auth(cfg), ensure_ascii=False))
+        elif action == "acme-cleanup":
+            acme_cleanup(cfg)
+        else:
+            raise DnsError(f"未知操作：{action}")
+    except DnsError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"DNS 助手内部错误：{exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

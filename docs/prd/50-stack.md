@@ -32,12 +32,12 @@
 ├─────────────────────────────────────────────────────────────────────┤
 │ 平台服务（systemd 管理，独立故障域）                                 │
 │  Samba │ NFS-Ganesha │ iSCSI（targetcli/LIO）│ OpenSSH │ Docker      │
-│  libvirt/QEMU │ Nginx │ RAUC │ Prometheus │ FFmpeg/转码器 │ DLNA     │
+│  libvirt/QEMU │ Nginx │ systemd-boot │ Prometheus │ FFmpeg/转码器 │ DLNA │
 │  ClamAV │ chrony │ CUPS/扫描不包含                                    │
 ├─────────────────────────────────────────────────────────────────────┤
 │ 操作系统底座                                                        │
 │  Debian 13（trixie）用户态 + Linux 6.12 LTS 内核 + OpenZFS 2.4 模块  │
-│  A/B 只读 dm-verity 根 + UEFI ESP + `system-data` 持久分区            │
+│  A/B ext4 根 + 双 ESP + systemd-boot/UKI + `system-data`（dm-verity 待补）│
 ├─────────────────────────────────────────────────────────────────────┤
 │ 数据面：Pool（mirror / raidz1 / raidz2 / raidz3 / single）           │
 │  Dataset：用户数据、应用数据、虚拟机卷、备份暂存、系统保留            │
@@ -78,7 +78,7 @@
 | mdadm/ext4 + LVM | 3 | 5 | 5 | 5 | 5 | 4.25 | 淘汰：无校验和自愈、无快照、无 Dataset 配额，PRD 的快照/复制/加密能力需外挂大量组件 |
 | Stratis | 2 | 3 | 2 | 4 | 4 | 2.75 | 淘汰：功能与社区成熟度不足，快照与复制能力弱 |
 
-**结论**：OpenZFS 2.4 是唯一托管数据池文件系统；系统槽只读根使用 ext4 + dm-verity（非数据面），`system-data` 使用 ext4（控制库、日志、指标、审计锚点），两者不承载用户数据。ZFS 内核模块采用 DKMS 随内核版本构建；**许可注意**：OpenZFS 为 CDDL，Linux 内核为 GPLv2，二者作为独立模块分发与再分发的法律意见需在发布前由专业法务确认；Debian 自身将 ZFS 放在 contrib/non-free 相关组件中，镜像分发时须遵守其许可与固件许可要求。ZFS 池默认 `compatibility` 设为 OpenZFS 2.2 或按构建清单声明，禁止自动启用 `feature@...` 中会阻断回滚的新特性；具体 `compatibility` 版本由发布配置固定并在升级前检查。
+**结论**：OpenZFS 2.4 是唯一托管数据池文件系统；系统槽当前实现为 ext4 可写根（非数据面，dm-verity/只读根尚未实现，见 92 变更登记 O-13），`system-data` 使用 ext4（控制库、日志、指标、审计锚点），两者不承载用户数据。ZFS 内核模块采用 DKMS 随内核版本构建；**许可注意**：OpenZFS 为 CDDL，Linux 内核为 GPLv2，二者作为独立模块分发与再分发的法律意见需在发布前由专业法务确认；Debian 自身将 ZFS 放在 contrib/non-free 相关组件中，镜像分发时须遵守其许可与固件许可要求。ZFS 池默认 `compatibility` 设为 OpenZFS 2.2 或按构建清单声明，禁止自动启用 `feature@...` 中会阻断回滚的新特性；具体 `compatibility` 版本由发布配置固定并在升级前检查。
 
 ### 3.3 控制面实现语言与运行时
 
@@ -140,11 +140,11 @@
 | T-20 | 内核 | Linux 6.12 LTS（Debian 13 安全更新） | 硬件支持成熟、OpenZFS 2.4 官方支持 6.12 LTS；不自编主线 RC 内核 | 6.18/7.x 过新，设备驱动外设回归风险；不采用 |
 | T-21 | 数据面 | OpenZFS 2.4（构建时锁定，当前 2.4.5） | 校验和、快照、复制、原生加密、quota、zvol；见 3.2 | Btrfs 见 3.2 |
 | T-22 | 初始化与服务 | systemd 257（Debian 13 自带） + 自写 unit | 服务依赖、sandbox 指令（ProtectSystem/PrivateTmp/NoNewPrivileges）、计时器与 socket 激活 | 不用 SysV init/OpenRC，系统服务已按 systemd 编程 |
-| T-23 | 启动链 | UEFI 直接引导内核 EFI stub（bzImage EFI stub 或统一内核镜像 UKI）+ RAUC EFI 后端，锁定方案，不使用 systemd-boot | RAUC 官方 EFI 后端通过 efibootmgr 管理启动项与 BootNext/BootOrder，适配 A/B 槽；安装器创建两个 ESP 分区项与两个 rootfs 槽；主板兼容性在硬件清单中验证，EFI 实现差异由 V-02 实测 | GRUB 功能多但配置复杂、启动输出冗长；systemd-boot 与 RAUC EFI 后端无现成集成，需要自写 bootloader 后端，增加风险，不采用 |
-| T-24 | 更新 | RAUC（EFI 后端，签名 bundle） + 自写 `linas-updated`（调用 RAUC 并实现健康检查与 S-13 编排） | RAUC 提供签名验证、槽写入、BootNext/BootOrder 切换；`linas-updated` 负责更新前配置快照、应用/VM 停止、`boot_ok` 健康确认与自动回滚通知 | 自研全部更新器风险高；`ostree` 面向容器/不可变镜像且与 dm-verity 双槽模式需额外适配；Mender 面向设备云且商业组件不选 |
-| T-25 | 镜像与构建 | Debian 13 最小根 + debootstrap/live-build + Calamares 安装器（Qt 6 + QML 品牌定制） | 复用 Debian 安全更新与包管理；Calamares 提供分区、目标盘选择、安装进度，自定义模块调用 `linas-install` 写 A/B 槽与引导 | 自研安装器成本高；直接复用 Debian Installer 的交互与 ZFS 菜单不易满足双槽布局 |
+| T-23 | 启动链（已替代原 RAUC EFI 方案，见 K-09） | systemd-boot + UKI（统一内核镜像）+ 双 ESP；候选启动项 `linas-z-{slot}+{tries}.efi` 优先于旧槽 plain UKI，内核参数使用 `root=PARTLABEL=LINAS_ROOT_A/B` | 安装器创建两个 ESP 分区与两个 rootfs 槽；启动项由 `linas-slot-sync` 同步；systemd-boot/UKI 兼容性与回滚在 V-02 实测。原 T-23 RAUC 方案标记【已废弃】并保留于 92 变更登记 | GRUB 配置复杂、启动输出冗长；RAUC EFI 后端集成成本高且与现有实现不符，已由 K-09 替代 |
+| T-24 | 更新（已替代原 RAUC 方案，见 K-09） | 自研 format 2 签名清单 + HTTPS 断点续传下载器 + 压缩/原始镜像双重 SHA-256 + 双 ESP 同步 + 健康确认/自动回滚 + SQLite `VACUUM INTO` 快照恢复；代码位于 `crates/linasd/src/updates.rs`、`update_bundle.rs` | 更新前配置快照、应用/VM 停止、启动计数 3 次、健康确认与回滚由 linasd 编排；支持自动检查与可选后台预下载，安装仍需管理员确认；真实 UEFI 端到端验收未完成（V-02） | 原 RAUC/ostree/Mender 方案标记【已废弃】；当前全量压缩镜像（约 480 MB）可接受，增量升级触发条件见 O-14 |
+| T-25 | 镜像与构建（已替代原 Calamares 方案） | Debian 13 根 + `image/build.py` 自研镜像/更新包构建 + `image/installer/installer.py` 自研安装器 | 安装器直接写 GPT、双 ESP、A/B 根槽与 `system-data`；构建输出版本化镜像、UKI 与签名 format 2 更新包；Calamares 方案标记【已废弃】 | 自研安装器需持续做真实硬件验收；不引入 Qt 安装器依赖 |
 | T-26 | 控制面进程 | Rust 2024 edition + Tokio + Axum + Tower + hyper + rustls | 单二进制、异步、低内存；OpenAPI 3.1 契约；Unix socket 仅回环 | 见 3.3 |
-| T-27 | 特权代理 | Rust `linasd-priv` + zbus（D-Bus system bus）+ polkit | 所有 zfs/zpool/nft/ethtool/挂载/PWM/RAUC 调用封装为参数化方法，禁止 shell 拼接；调用方 subject 校验为 `linas` 用户 | 直接在 linasd 内 setuid 违背最小权限；sudo 脚本白名单不可审计且脆弱 |
+| T-27 | 特权代理 | Rust `linasd-priv` + zbus（D-Bus system bus）+ polkit | 所有 zfs/zpool/nft/ethtool/挂载/PWM/更新助手/certbot/linas-dns-update 等调用封装为参数化方法并校验允许列表，禁止 shell 拼接；调用方 subject 校验为 `linas` 用户 | 直接在 linasd 内 setuid 违背最小权限；sudo 脚本白名单不可审计且脆弱 |
 | T-28 | 本地 IPC | D-Bus（systemd 总线，`org.linas.Control1`），不引入 varlink | D-Bus 用于 linasd 与特权代理、systemd 交互；前端只走 HTTP/WebSocket | 不引入 gRPC，减少二进制/依赖 |
 | T-29 | 控制数据库 | SQLite 3（WAL，synchronous=NORMAL，foreign_keys=ON，busy_timeout=5000） | 单机配置、任务、ACL、备份元数据、告警、审计索引头；事务与在线备份成熟；读写由 linasd 串行化写事务 | PostgreSQL 运维重、资源高；etcd/嵌入 KV 不适合复杂关系查询与报表；不选 |
 | T-30 | 密钥与凭据 | Linux keyring（`systemd-creds` 加密凭据）+ SQLite 加密字段（XChaCha20-Poly1305，密钥经 machine-key 封装存于 TPM 或 `/system-data/keys` 限制 0600） | 目标：非明文落盘；Credential 字段只写；恢复密钥包独立导出；加密 Dataset 密钥封套见 A-12 | 不以环境变量与配置文件承载密钥；不引入外部 Vault 服务 |
@@ -157,7 +157,7 @@
 | T-37 | 文件协议 WebDAV | Nginx 443 入口反向代理 + 回环 `rclone serve webdav`（127.0.0.1:8098）+ linasd 鉴权子请求 | 复用 443 与 TLS；rclone 提供完整 WebDAV 方法；Nginx auth_request 校验用户名与具备 `files.use` 权限的 API Token，rclone 仅绑定回环 | Apache httpd 单独反代过重；Nginx `ngx_http_dav_module` 仅支持有限方法，不采用 |
 | T-38 | 反向代理 | Nginx（stable 分支，Debian 安全更新） | SNI 分流、TLS 终结、`auth_request` 转发到 linasd 内部鉴权接口、WebSocket、自定义头、配置 `nginx -t` 校验后热重载 | Caddy 自动 HTTPS 方便但动态权限网关需插件；Envoy 运维复杂；不选 |
 | T-39 | 指标与监控 | Prometheus（本机回环，TSDB 保留由 linasd 配置与降采样查询层补充）+ node_exporter + 自写 `linas-exporter` | Prometheus 负责原始采集与查询；node_exporter 采主机指标；`linas-exporter` 暴露 ZFS 池/Dataset、SMART、任务、服务与 UPS 自定义指标；历史保留与导出由 linasd 的 `metrics` 服务实现 TSDB 管理 | VictoriaMetrics 资源更低但引入第二查询语言与打包面；自研 TSDB 风险高；不选 |
-| T-40 | 前端框架 | Vue 3 + TypeScript + Vite + Pinia + Vue Router；CSS 变量设计令牌；ECharts 绘图；video.js + hls.js 播放 HLS；Monaco Editor 编辑 Compose YAML；Workbox PWA | 与桌面 QtWebEngine（Chromium）与主流浏览器兼容；组件自建避免重型 UI 库锁定 | React 同样可行但团队选定 Vue；不使用 Next.js/SSR（NAS 本地无 Node SSR 需求）；不选 |
+| T-40 | 前端技术栈（已替代原 Vue 方案） | 原生 HTML/CSS/JavaScript（`web/index.html`、`desktop.js`、`app.js`、`pages.js`、`gap_ext.js`、`desktop.css` 等）；按需手写组件，无 Vue/TypeScript/Vite 构建链 | 降低构建链与离线镜像依赖，直接由 Nginx 提供静态资源；已实现 Web 桌面与主要管理页；i18n 资源层待补（O-08 未完成） | 原 Vue 3 + TS + Vite + Pinia 方案标记【已废弃】；当页面规模与团队协作需要强类型/组件化时可重新评估构建链 |
 | T-41 | 桌面壳 | 浏览器 Web 桌面宿主：原生 DOM/CSS/JS（`web/index.html`、`web/desktop.css`、`web/desktop.js`），业务视图通过同源 iframe 隔离窗口 | macOS 启发空间模型：顶栏、Dock、桌面图标、小组件、浮动窗口、启动器、通知/控制中心、登录/锁屏；不依赖本地图形会话与 kiosk，浏览器端口即完整桌面 | Qt/labwc 需本地图形组件且不符合浏览器端口要求；Electron 重；不选 |
 | T-42 | 图片处理 | libvips + libheif + libraw + ExifTool（只读 EXIF 元数据） | libvips 低内存缩略图与 AVIF/HEIC 解码；libraw 解 RAW 预览；ExifTool 提取 EXIF/XMP 元数据 | ImageMagick 内存与安全面大；不选 |
 | T-43 | 视频与转码 | FFmpeg + FFprobe（系统安全更新） + Intel VAAPI/QSV、AMD VAAPI、NVIDIA NVENC/NVDEC（驱动可选） | 全格式探测、转码、HLS 分片；硬件编码按设备探测启用；CPU x264/x265 回退 | GStreamer 管线调试复杂；不选 |
@@ -192,7 +192,7 @@
 | `dockerd`/`containerd` | `root` | `/run/linas/docker.sock` 仅本机 | 容器运行时 |
 | `libvirtd` + QEMU | `root`/`libvirt-qemu` | VNC 回环端口池 5900–5999 | 虚拟机 |
 | `prometheus` + exporters | `prometheus`/`linas` | `127.0.0.1:9090`、exporter 回环端口 | 指标采集；不暴露到 LAN |
-| `rauc`/`linas-updated` | root（按需 D-Bus 激活） | 无 | 更新安装 |
+| `linasd` 更新模块（替代 `rauc`/`linas-updated`） | `linas`（经 `linasd-priv` 提权） | 无 | 格式 2 签名清单校验、断点续传下载、双 ESP 同步、写非活动槽与回滚 |
 | `linas-upsd`、`linas-fand` | root 或专用用户 | 无 | UPS 与风扇控制；仅硬件存在时运行 |
 | `clamd`/`freshclam` | `clamav` | `/run/clamav/clamd.ctl` | 防病毒 |
 | `chronyd` | `chrony` | 123/UDP（客户端可设本地） | 时间同步 |
@@ -201,7 +201,7 @@
 
 | 路径 | 内容 | 备注 |
 | --- | --- | --- |
-| `/`（槽 A 或 B） | 只读 dm-verity ext4 根，约 8–12 GiB | erofs 也可，选 ext4 以简化工具链；`ro` 挂载，overlayfs 的 tmpfs 放 `/run`、`/var/tmp`、`/tmp` |
+| `/`（槽 A 或 B） | 当前为 ext4 根（`PARTLABEL=LINAS_ROOT_A/B`，rw 启动）；只读 + dm-verity 尚未实现（O-13） | 目标安全加固为只读 dm-verity 根；当前发布不可宣称已具备该保护 |
 | `/system-data` | 持久可写 ext4：`/system-data/linas.db`、`keys/`、`update/`、`metrics/`、`logs/`、`audit-anchors/`、`config-backups/` | 不随槽切换；数据库在线备份与迁移 |
 | `/var/lib/linas` → `/system-data/var` | 挂载绑定 | 保持服务默认路径兼容 |
 | `/mnt/<pool>/<dataset>` | ZFS Dataset 挂载路径 | 用户可见共享由 Dataset 挂载；不暴露原始路径到外部分享链接 |
@@ -213,19 +213,19 @@
 
 | 目录 | 内容 |
 | --- | --- |
-| `apps/web/src/api` | OpenAPI 生成类型客户端；统一错误映射 E 编号 |
-| `apps/web/src/design` | 设计令牌（颜色、间距、圆角、排版、动效时长）与基础组件 |
-| `apps/web/src/shell` | 登录后壳层：顶栏、侧边导航、全局搜索、任务中心、通知抽屉、控制中心 |
-| `apps/web/src/modules/files` | F-20..F-27 文件管理、外链、文件请求、回收站、版本、搜索、压缩、预览 |
-| `apps/web/src/modules/media` | F-40..F-48 相册、人物、AI 检索、媒体库、播放、音乐、DLNA 管理 |
-| `apps/web/src/modules/apps` | F-60..F-68 应用中心、容器、Compose、镜像、虚拟机、下载 |
-| `apps/web/src/modules/backup` | F-90..F-93 备份总览、任务、恢复、校验演练 |
-| `apps/web/src/modules/account` | F-80..F-83 个人资料、安全、会话、配额与活动 |
-| `apps/web/src/modules/admin` | F-01..F-07 中桌面壳对应的系统设置入口；后台 A-01..A-101 的页面全部在此，按路由懒加载 |
-| `apps/web/src/platform` | PWA 安装、Service Worker、推送（站内 Web Notification）、离线页、存储配额提示 |
+| `web/*.js`、`web/*.css`、`web/index.html` | 当前实际前端：原生 JS/CSS/HTML，无 `apps/web/src` TypeScript 工程；API 错误由 `errText` 统一映射 E 编号 |
+| `web/desktop.css`、`web/style.css` 等 | CSS 变量设计令牌与基础样式；组件以原生 JS 字符串模板/函数实现 |
+| `web/desktop.js` | 浏览器桌面宿主：顶栏、Dock、桌面图标、窗口管理、启动器/全局搜索、通知/控制中心、登录/锁屏 |
+| `web/desktop.js`、`web/app.js`、`web/pages.js` | 文件/媒体/应用/备份/账户/后台页面按功能集中在原生 JS 视图模块中；后续按维护需要拆分 |
+| `web/media-apps.js`、`web/pages.js` | 相册、影视、音乐、DLNA 等媒体页面 |
+| `web/apps.js`（如有）、`web/pages.js`、`web/gap_ext.js` | 应用中心、模板、容器、Compose、虚拟机、下载页面 |
+| `web/pages.js`、`web/gap_ext.js` | 备份、恢复、校验、复制页面 |
+| `web/pages.js`、`web/desktop.js` | 个人资料、安全、会话、配额与活动页面 |
+| `web/pages.js`、`web/gap_ext.js`、`web/fnos-settings.js` | 后台 A-01..A-101 与设置页面集中于原生 JS 视图 |
+| `web/`（PWA 资源按实际文件为准） | 移动端响应式在同一 Web 桌面内实现；Service Worker/完整 PWA 能力按实际验收结果为准 |
 | `web/desktop.*` | 浏览器桌面宿主：顶栏、Dock、桌面图标、小组件、窗口管理、启动器/全局搜索、通知/控制中心、任务中心、帮助、登录与锁屏；业务应用在同源 iframe 中加载并经由 `postMessage` 同步主题、路由与定位 |
-| `packages/api-types` | 由 `linasd` 导出的 OpenAPI 3.1 生成的 TypeScript 类型；CI 校验无漂移 |
-| `packages/error-catalog` | E-01..E-60 的 code、i18n key、HTTP 状态生成文件 |
+| —（当前无 TypeScript 工程） | 无 OpenAPI 生成类型链；API 契约由 Rust 类型与前端调用约定维护，列入后续改善项 |
+| `web/app.js` 的 `errText` 与后端 `error.rs` | 错误码到用户文案的集中映射，当前无独立生成包 |
 
 ## 6. 协议与接口约定补充
 
@@ -244,7 +244,7 @@
 
 | 方案 | 拒绝理由 |
 | --- | --- |
-| 把 Web 前端做成 Electron 桌面应用 | 双份 Chromium、内存占用高、Wayland 集成弱，无法复用 QtWebEngine 的系统能力；与“桌面壳 + 单一 Web 工程”方向冲突 |
+| 把 Web 前端做成 Electron 桌面应用 | 双份 Chromium、内存占用高、Wayland 集成弱；与“浏览器桌面宿主 + 原生 Web 工程”方向冲突 |
 | 使用外部中心化账号或官方中继云 | 与隐私优先、无厂商云依赖范围冲突；远程访问限定 WireGuard、DDNS 与反向代理 |
 | 使用 Btrfs 作为唯一数据文件系统 | RAID5/6 可靠性问题与缺少原生块级复制；用户快照/复制/iSCSI 需求只能靠 ZFS 完整覆盖 |
 | 全盘托管给 TrueNAS、Jellyfin、Plex 这些上游项目做二次打包 | 无法满足 LINAS 的统一权限模型、中文优先体验、单一控制面与统一任务/告警/审计；本 PRD 要求自研控制面与跨模块状态机 |
@@ -255,7 +255,7 @@
 | 默认开启 UPnP 自动映射全部端口 | 直接把 SMB/NFS/iSCSI/数据库暴露到公网；仅允许显式白名单服务且默认关闭 |
 | 用 JWT 做浏览器会话令牌 | 无法即时撤销；A-33 的“撤销会话立即生效”与可配置 MFA 策略需要服务端不透明会话 |
 | 默认开启 shell 计划任务供 Admin 使用 | 等价于远程 root 执行；仅 Owner 可创建并强制审计，常规维护走内置任务 |
-| 自研浏览器内核或媒体编解码 | 与产品核心价值无关；浏览器内核采用 QtWebEngine（Chromium），编解码采用 FFmpeg 与硬件驱动 |
+| 自研浏览器内核或媒体编解码 | 与产品核心价值无关；浏览器采用用户本机浏览器，编解码采用 FFmpeg 与硬件驱动 |
 | 采用 Btrfs 快照或 LVM 快照替代 ZFS 快照 | 跨 Dataset 一致性、发送接收与原生加密无法等价实现 |
 
 ## 8. 技术验证前置条件（实现前必须可复现）
@@ -263,7 +263,7 @@
 | 编号 | 验证项 | 通过标准 | 失败时的处置 |
 | --- | --- | --- | --- |
 | V-01 | Debian 13 + 6.12 LTS + OpenZFS 2.4 构建与启动 | 在无网络环境下可启动；`zpool create`、快照、`zfs send -w`、zvol 全通过；重启后池自动导入 | 锁定低一小版本或 2.3.9 LTS，并在 `manifest.lock` 记录 |
-| V-02 | RAUC EFI A/B 更新与断电回滚 | 在 UEFI 虚拟机与至少 2 款目标主板完成：更新中强制断电不破坏当前槽；新槽 3 次启动失败后自动回滚；BootNext/BootOrder 符合预期 | 替换为自研 `linas-slotctl` + EFI 启动项管理，仍按 S-13 状态机验收 |
+| V-02 | systemd-boot/UKI A/B 更新与断电回滚（原 RAUC 方案已替代） | 在 UEFI 虚拟机与至少 2 款目标主板完成：A→B→A 更新；更新中强制断电不破坏当前槽；新槽 3 次启动失败后自动回滚；双 ESP 启动文件与 `PARTLABEL` 根参数正确；数据库快照恢复成功 | 当前状态：CI 产物构建与签名校验通过，**真实 UEFI 虚拟机/硬件验收尚未完成**（阻塞宣称生产就绪）；失败则继续修复启动链或回退自研 `linas-slotctl` 方案，仍按 S-13 验收 |
 | V-03 | 容器与虚拟机硬件能力探测 | Docker、libvirt、KVM、IOMMU 组枚举、GPU 透传、vfio 绑定、VNC WebSocket 代理在目标硬件验证 | 无 IOMMU 设备在 UI 标不支持，不阻塞发布；KVM 不可用则禁用 VM 功能并提示 BIOS 设置 |
 | V-04 | 文件协议一致性 | SMB、NFSv4.1、WebDAV、SFTP、iSCSI 对同一 Dataset 的读写与 ACL 结果符合桌面端预期；SMB 回收站与版本历史不丢文件 | 修复配置渲染层；不通过降低协议安全性绕过 |
 | V-05 | 备份与恢复校验 | restic 仓库在 SFTP、S3、WebDAV、本机目录、USB 五类目标完成备份、保留、恢复、抽样校验；损坏 pack 被检出且禁止 prune | 仅保留已验证的后端进入发布；未验证后端标实验 |
