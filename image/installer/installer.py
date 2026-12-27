@@ -242,7 +242,7 @@ def restore_target_root(target_root: Path, layout: dict) -> None:
     """Undo the live-only rootfs changes so a boot from disk runs the NAS, not the installer."""
     fstab_text = layout.get("target_fstab", "")
     # Root is mounted from the slot-specific UKI cmdline; fstab must not pin root_a.
-    if " /system-data ext4 " not in fstab_text or "PARTUUID=" not in fstab_text or " / ext4 " in fstab_text:
+    if " /system-data ext4 " not in fstab_text or "PARTLABEL=" not in fstab_text or " / ext4 " in fstab_text:
         raise ValueError("LAYOUT.DAT 缺少有效的目标系统 fstab")
     opt_installer = target_root / "opt/linas-installer"
     if opt_installer.is_dir() and not opt_installer.is_symlink():
@@ -294,6 +294,7 @@ def prepare_data_partition(part_dev: Path, data_uuid: str) -> None:
             "keys", "avatars", "backups", "docker", "libvirt/images", "cache",
             "downloads", "updates", "compose", "isos", "quarantine", "iscsi",
             "packages/cache", "packages/installed", "packages/repo",
+            "system", "system/nginx-tls", "system/ssh",
         ]
         os.chmod(mount_dir, 0o750)
         shutil.chown(mount_dir, user=LINAS_UID, group=LINAS_GID)
@@ -302,6 +303,9 @@ def prepare_data_partition(part_dev: Path, data_uuid: str) -> None:
             target.mkdir(parents=True, exist_ok=True)
             if rel.startswith("docker") or rel.startswith("libvirt"):
                 os.chmod(target, 0o755)
+                shutil.chown(target, user=0, group=0)
+            elif rel.startswith("system"):
+                os.chmod(target, 0o700)
                 shutil.chown(target, user=0, group=0)
             else:
                 os.chmod(target, 0o750)

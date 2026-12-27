@@ -25,12 +25,22 @@ fn boot_cmdline() -> String { std::fs::read_to_string("/proc/cmdline").unwrap_or
 
 fn slot_from_cmdline() -> (&'static str, String) {
     let cmd = boot_cmdline();
-    let mut partuuid = String::new();
-    for token in cmd.split_whitespace() { if let Some(v) = token.strip_prefix("root=PARTUUID=") { partuuid = v.to_string(); } }
-    let a = std::fs::read_link("/dev/disk/by-partlabel/LINAS_ROOT_A").ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_default();
+    let mut root_id = String::new();
+    let mut legacy_partuuid = String::new();
+    for token in cmd.split_whitespace() {
+        if let Some(v) = token.strip_prefix("root=PARTLABEL=") {
+            root_id = format!("PARTLABEL={v}");
+            if v.eq_ignore_ascii_case("LINAS_ROOT_A") { return ("A", root_id); }
+            if v.eq_ignore_ascii_case("LINAS_ROOT_B") { return ("B", root_id); }
+        } else if let Some(v) = token.strip_prefix("root=PARTUUID=") {
+            legacy_partuuid = v.to_string();
+            if root_id.is_empty() { root_id = format!("PARTUUID={v}"); }
+        }
+    }
+    // Backward compatibility for systems installed before UKIs switched to PARTLABEL.
     let b = std::fs::read_link("/dev/disk/by-partlabel/LINAS_ROOT_B").ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_default();
-    let slot = if !partuuid.is_empty() && partuuid == b { "B" } else if !partuuid.is_empty() && partuuid == a { "A" } else { "A" };
-    (slot, partuuid)
+    let slot = if !legacy_partuuid.is_empty() && legacy_partuuid == b { "B" } else { "A" };
+    (slot, root_id)
 }
 
 fn current_version() -> String { std::fs::read_to_string("/etc/linas-release").map(|s| s.trim().to_string()).unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()) }
@@ -57,18 +67,20 @@ fn normalize_slot(slot: &str) -> &'static str {
 fn slot_uki_candidates_on(root: &str, slot: &str) -> Vec<String> {
     let s = normalize_slot(slot).to_ascii_lowercase();
     let dir = format!("{root}/EFI/LINUX");
-    let mut names = vec![
-        format!("{dir}/linas-{s}.efi"),
-        format!("{dir}/linas-{s}+3.efi"),
-        format!("{dir}/linas-{s}+2-1.efi"),
-        format!("{dir}/linas-{s}+1-2.efi"),
-        format!("{dir}/linas-{s}+0-3.efi"),
-    ];
-    for left in 0..=3 { for done in 0..=3 {
-        if left == 0 && done == 0 { continue; }
-        let n = format!("{dir}/linas-{s}+{left}-{done}.efi");
-        if !names.contains(&n) { names.push(n); }
-    }}
+    let mut names = Vec::new();
+    // Update candidates use the "linas-z-<slot>" prefix so systemd-boot's
+    // descending ID sort always prefers the candidate slot over either active
+    // plain slot (linas-a.efi / linas-b.efi). Once the candidate exhausts its
+    // tries (+0-*), systemd-boot moves bad entries behind good entries and
+    // falls back to the untouched active slot regardless of slot letter.
+    for prefix in [format!("linas-{s}"), format!("linas-z-{s}")] {
+        names.push(format!("{dir}/{prefix}.efi"));
+        for left in 0..=3 { for done in 0..=3 {
+            if left == 0 && done == 0 { continue; }
+            let n = format!("{dir}/{prefix}+{left}-{done}.efi");
+            if !names.contains(&n) { names.push(n); }
+        }}
+    }
     names
 }
 
@@ -165,7 +177,7 @@ async fn install_slot_uki_on(state: &AppState, root: &str, slot: &str, source: &
     let s = normalize_slot(slot).to_ascii_lowercase();
     remove_slot_boot_files_on(state, root, slot, trace).await?;
     let _ = priv_exec(state, "mkdir", &["-p".into(), format!("{root}/EFI/LINUX")], None, trace).await;
-    let dest = format!("{root}/EFI/LINUX/linas-{s}+3.efi");
+    let dest = format!("{root}/EFI/LINUX/linas-z-{s}+3.efi");
     let cp = priv_exec(state, "cp", &[source.to_string(), dest.clone()], None, trace).await?;
     if !cp.ok { return Err(bad_cmd_error(trace, "写入目标槽位 EFI 启动文件", &cp)); }
     let actual = file_sha256(&dest).await.map_err(|error| {
@@ -210,6 +222,48 @@ async fn write_loader_conf(state: &AppState, default_entry: &str, trace: &str) -
 
 fn backup_loader_conf(active_slot: &str) -> String {
     format!("default linas-{}.efi\ntimeout 3\nconsole-mode auto\n", normalize_slot(active_slot).to_ascii_lowercase())
+}
+
+/// Device identity (SSH host keys, self-signed HTTPS certificate) lives on the
+/// persistent data partition for images built with this update. Copy legacy
+/// root-slot identity into that persistent directory once, before replacing the
+/// root filesystem, so an upgrade from an older build keeps the same keys.
+async fn preserve_system_identity(state: &AppState, trace: &str) {
+    let dirs = ["/system-data/system", "/system-data/system/nginx-tls", "/system-data/system/ssh"];
+    for dir in dirs {
+        let out = match priv_exec(state, "mkdir", &["-p".into(), dir.into()], None, trace).await {
+            Ok(out) => out,
+            Err(e) => { tracing::warn!(code = %e.code, dir, "preserve identity mkdir failed"); return; }
+        };
+        if !out.ok { tracing::warn!(dir, stderr = %out.stderr, "preserve identity mkdir failed"); return; }
+        let _ = priv_exec(state, "chmod", &["0700".into(), dir.into()], None, trace).await;
+        let _ = priv_exec(state, "chown", &["0:0".into(), dir.into()], None, trace).await;
+    }
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for name in ["linas.crt", "linas.key"] {
+        let src = format!("/etc/nginx/tls/{name}");
+        let Ok(meta) = tokio::fs::symlink_metadata(&src).await else { continue; };
+        if meta.file_type().is_symlink() { continue; }
+        candidates.push((src, format!("/system-data/system/nginx-tls/{name}")));
+    }
+    if let Ok(mut rd) = tokio::fs::read_dir("/etc/ssh").await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !(name.starts_with("ssh_host_") && (name.ends_with("_key") || name.ends_with("_key.pub"))) { continue; }
+            let Ok(meta) = tokio::fs::symlink_metadata(entry.path()).await else { continue; };
+            if meta.file_type().is_symlink() { continue; }
+            candidates.push((entry.path().to_string_lossy().to_string(), format!("/system-data/system/ssh/{name}")));
+        }
+    }
+    let mut copied = 0usize;
+    for (src, dst) in candidates {
+        match priv_exec(state, "cp", &["-p".into(), "-n".into(), src.clone(), dst.clone()], None, trace).await {
+            Ok(out) if out.ok => copied += 1,
+            Ok(out) => tracing::warn!(src, dst, stderr = %out.stderr, "preserve identity copy failed"),
+            Err(e) => tracing::warn!(src, dst, code = %e.code, "preserve identity copy failed"),
+        }
+    }
+    if copied > 0 { tracing::info!(copied, "preserved device identity on /system-data"); }
 }
 
 async fn write_json_file_quiet(path: &str, value: &Value) {
@@ -842,6 +896,7 @@ pub async fn apply(State(state): State<AppState>, Extension(req): Extension<Requ
     let backup_dir = "/system-data/update-rollback";
     tokio::fs::create_dir_all(backup_dir).await.ok();
     let _ = tokio::fs::write(format!("{backup_dir}/loader.conf"), backup_loader_conf(active_slot)).await;
+    preserve_system_identity(&state, trace).await;
     let job_id = new_id(); let cancel_flag = Arc::new(AtomicBool::new(false)); let phase = Arc::new(Mutex::new("writing".to_string()));
     {
         let mut g = lock_m(&ACTIVE_INSTALL);
@@ -1150,6 +1205,10 @@ async fn check_and_store(state: &AppState, config: &Value, trace: &str) -> ApiRe
     let url = config["manifest_url"].as_str().unwrap_or("").trim();
     if url.is_empty() { return Err(ApiError::field(trace, "manifest_url", "尚未配置更新清单地址")); }
     let (_text, _sig, manifest) = fetch_signed_manifest(state, url, trace).await?;
+    let configured_channel = config["channel"].as_str().unwrap_or("stable");
+    if configured_channel == "stable" && manifest.channel != "stable" {
+        return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-CHANNEL", "更新通道不匹配", format!("清单版本 {} 属于 {} 通道，当前配置为 stable；请改用稳定版清单位址或切换为 beta 通道", manifest.version, manifest.channel)));
+    }
     let latest = manifest.version.clone();
     let current = current_version();
     let result = json!({
@@ -1246,13 +1305,10 @@ pub async fn download_status(State(_state): State<AppState>, Extension(req): Ext
     }
     let mut doc = download_state_summary();
     if doc["state"].is_null() { doc = json!({"state": "idle", "active": false}); }
-    let phase = doc["phase"].as_str().unwrap_or("").to_string();
-    if matches!(phase.as_str(), "downloading" | "verifying" | "extracting") || doc["active"].as_bool() == Some(true) {
-        if phase != "ready" && phase != "failed" && phase != "cancelled" {
-            doc["state"] = json!("failed");
-            doc["active"] = json!(false);
-            doc["error"] = json!("下载服务已重启，下载任务中断；已下载分片会保留，重新点击下载可续传");
-        }
+    if doc["active"].as_bool() == Some(true) && matches!(doc["state"].as_str(), Some("downloading" | "verifying" | "extracting")) {
+        doc["state"] = json!("failed");
+        doc["active"] = json!(false);
+        doc["error"] = json!("下载服务已重启，下载任务中断；已下载分片会保留，重新点击下载可续传");
     }
     Ok(Json(doc))
 }
@@ -1271,6 +1327,10 @@ pub async fn start_download(State(state): State<AppState>, Extension(req): Exten
     let manifest_url = config["manifest_url"].as_str().unwrap_or("").trim().to_string();
     if manifest_url.is_empty() { return Err(ApiError::field(t, "manifest_url", "尚未配置更新清单地址")); }
     let (manifest_text, sig_text, manifest) = fetch_signed_manifest(&state, &manifest_url, t).await?;
+    let configured_channel = config["channel"].as_str().unwrap_or("stable");
+    if configured_channel == "stable" && manifest.channel != "stable" {
+        return Err(ApiError::new(t, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-CHANNEL", "更新通道不匹配", format!("清单版本 {} 属于 {} 通道，当前配置为 stable；请改用稳定版清单位址或切换为 beta 通道", manifest.version, manifest.channel)));
+    }
     if let Some(want) = body.version.as_deref().filter(|v| !v.is_empty()) { if want != manifest.version { return Err(ApiError::field(t, "version", "请求的版本与更新清单不一致，请重新检查更新")); } }
     let current = current_version();
     if !update_bundle::version_newer(&manifest.version, &current) {
@@ -1322,6 +1382,7 @@ pub async fn start_download(State(state): State<AppState>, Extension(req): Exten
             Err(JobError::Failed(error)) => {
                 *lock_m(&spawn_job.phase) = "failed".into();
                 persist_download_state(&spawn_job, "failed", Some(&error)).await;
+                background_update_audit(&spawn_state, "updates.download.failed", Some(&spawn_job.id), json!({"version": spawn_job.version, "error": error})).await;
             }
         }
     });

@@ -527,14 +527,19 @@ TARGET_MIN_BYTES = 14 * GIB + 512 * MIB  # 14.5 GiB: accepts nominal 16GB drives
 
 
 def target_fstab_text(layout: Layout) -> str:
-    # Root is mounted by the kernel from the slot-specific UKI cmdline (root=PARTUUID=...),
-    # so fstab must not pin root_a here: the same root image is written to slot A and slot B.
-    # /boot/efi mounts ESP_A only for operator convenience; the update pipeline mounts both
-    # ESP partitions by PARTLABEL explicitly so boot redundancy does not depend on fstab.
+    # Root is mounted by the kernel from the slot-specific UKI cmdline
+    # (root=PARTLABEL=LINAS_ROOT_A/B), so fstab must not pin a root slot: the same
+    # root image is written to slot A and slot B across independent builds.
+    # Data/swap/ESP are also referenced by GPT PARTLABEL rather than build-time
+    # random PARTUUID; otherwise an online update built by a later CI run would
+    # point at UUIDs that do not exist on the installed disk.
+    # /boot/efi mounts ESP_A only for operator convenience; the update pipeline
+    # mounts both ESP partitions by PARTLABEL explicitly so boot redundancy does
+    # not depend on fstab.
     return (
-        f"PARTUUID={layout.by_role['data']['unique']} /system-data ext4 rw,noatime,errors=remount-ro 0 2\n"
-        f"PARTUUID={layout.by_role['swap']['unique']} none swap sw 0 0\n"
-        f"PARTUUID={layout.by_role['esp_a']['unique']} /boot/efi vfat rw,umask=077,nofail,x-systemd.device-timeout=5s 0 2\n"
+        "PARTLABEL=LINAS_DATA /system-data ext4 rw,noatime,errors=remount-ro 0 2\n"
+        "PARTLABEL=LINAS_SWAP none swap sw 0 0\n"
+        "PARTLABEL=LINAS_ESP_A /boot/efi vfat rw,umask=077,nofail,x-systemd.device-timeout=5s 0 2\n"
     )
 
 
@@ -1126,6 +1131,11 @@ def build_data_fs(layout: Layout, data_uuid: str) -> Path:
     def add_dir(name: str, mode: int, uid: int, gid: int) -> None:
         lines.append(f"mkdir {name}\nsif {name} mode 0{mode:o}\nsif {name} uid {uid}\nsif {name} gid {gid}\n")
     add_dir("/keys", 0o40700, LINAS_UID, LINAS_GID)
+    # Device-local identity survives A/B rootfs updates because it lives on the
+    # persistent data partition instead of the replaceable root slot.
+    add_dir("/system", 0o40700, 0, 0)
+    add_dir("/system/nginx-tls", 0o40700, 0, 0)
+    add_dir("/system/ssh", 0o40700, 0, 0)
     for name in ["avatars", "backups", "cache", "downloads", "updates", "compose", "isos",
                  "quarantine", "iscsi"]:
         add_dir("/" + name, 0o40750, LINAS_UID, LINAS_GID)
@@ -1190,7 +1200,7 @@ def build_esp_tree(layout: Layout, efi_a: Path, efi_b: Path) -> Path:
     (tree / "EFI/LINUX").mkdir(parents=True)
     (tree / "loader").mkdir(parents=True)
     # systemd-boot provides a real boot menu and lets A/B slots be switched by
-    # loader.conf; each UKI embeds its own root PARTUUID.
+    # loader.conf; each UKI boots its slot by stable GPT PARTLABEL.
     boot_efi = PKG / "usr/lib/systemd/boot/efi/systemd-bootx64.efi"
     if not boot_efi.exists():
         raise RuntimeError(f"systemd-boot binary missing: {boot_efi}")
@@ -1206,7 +1216,12 @@ def build_esp_tree(layout: Layout, efi_a: Path, efi_b: Path) -> Path:
 def build_uki(layout: Layout, slot: str = "a") -> Path:
     role = "root_a" if slot == "a" else "root_b"
     efi = BUILD / f"linas-{slot}.efi"
-    cmdline = (f"root=PARTUUID={layout.by_role[role]['unique']} rootfstype=ext4 "
+    # The GPT partition name (PARTLABEL) is stable across every build and install,
+    # so this UKI can be published in an online update bundle and booted against an
+    # existing disk whose random PARTUUIDs came from an older build. Debian
+    # initramfs-tools resolves PARTLABEL=* through blkid (scripts/functions).
+    partlabel = layout.by_role[role]["name"]
+    cmdline = (f"root=PARTLABEL={partlabel} rootfstype=ext4 "
                "rootwait rw console=tty0 console=ttyS0,115200n8")
     vmlinuz = EXTRACT / f"_boot_vmlinuz-{KERNEL_VERSION}"
     initrd = EXTRACT / f"_boot_initrd.img-{KERNEL_VERSION}"

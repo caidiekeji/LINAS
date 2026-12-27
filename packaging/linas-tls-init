@@ -1,36 +1,91 @@
 #!/bin/sh
 # LINAS first-boot identity initialization. Generates device-local SSH host keys
 # and the self-signed HTTPS certificate; never ship shared private keys.
+# Identity is stored on /system-data so A/B rootfs updates do not rotate keys.
 set -eu
 
 mkdir -p /run/sshd
 chmod 0755 /run/sshd
-ssh-keygen -A >/dev/null 2>&1
 
-dir=/etc/nginx/tls
-mkdir -p "$dir"
-chmod 700 "$dir"
+TLS_DIR=/etc/nginx/tls
+mkdir -p "$TLS_DIR"
+
+if [ -d /system-data ]; then
+    PERSIST_TLS=/system-data/system/nginx-tls
+    PERSIST_SSH=/system-data/system/ssh
+    mkdir -p "$PERSIST_TLS" "$PERSIST_SSH"
+    chmod 700 "$PERSIST_TLS" "$PERSIST_SSH"
+
+    # Migrate a pre-persistence installation's TLS certificate once.
+    for old in /etc/nginx/tls/linas.key /etc/nginx/tls/linas.crt; do
+        base=$(basename "$old")
+        if [ -s "$old" ] && [ ! -L "$old" ] && [ ! -s "$PERSIST_TLS/$base" ]; then
+            cp -p "$old" "$PERSIST_TLS/$base"
+        fi
+    done
+    rm -f /etc/nginx/tls/linas.key /etc/nginx/tls/linas.crt
+    ln -sfn "$PERSIST_TLS/linas.key" /etc/nginx/tls/linas.key
+    ln -sfn "$PERSIST_TLS/linas.crt" /etc/nginx/tls/linas.crt
+    TLS_DIR=$PERSIST_TLS
+
+    # Move/symlink SSH host keys into persistent storage before sshd starts.
+    mkdir -p /etc/ssh
+    for old in /etc/ssh/ssh_host_*_key; do
+        [ -s "$old" ] || continue
+        [ -L "$old" ] && continue
+        base=$(basename "$old")
+        if [ ! -s "$PERSIST_SSH/$base" ]; then
+            cp -p "$old" "$PERSIST_SSH/$base"
+            [ -s "$old.pub" ] && cp -p "$old.pub" "$PERSIST_SSH/$base.pub"
+        fi
+    done
+    rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+    for key in "$PERSIST_SSH"/ssh_host_*_key; do
+        [ -s "$key" ] || continue
+        base=$(basename "$key")
+        ln -sfn "$key" "/etc/ssh/$base"
+        if [ -s "$key.pub" ]; then
+            ln -sfn "$key.pub" "/etc/ssh/$base.pub"
+        fi
+    done
+    ssh-keygen -A >/dev/null 2>&1 || true
+    for key in /etc/ssh/ssh_host_*_key; do
+        [ -s "$key" ] || continue
+        [ -L "$key" ] && continue
+        base=$(basename "$key")
+        cp -p "$key" "$PERSIST_SSH/$base"
+        ln -sfn "$PERSIST_SSH/$base" "$key"
+        if [ -s "$key.pub" ]; then
+            cp -p "$key.pub" "$PERSIST_SSH/$base.pub"
+            ln -sfn "$PERSIST_SSH/$base.pub" "$key.pub"
+        fi
+    done
+else
+    ssh-keygen -A >/dev/null 2>&1 || true
+fi
+
+chmod 700 "$TLS_DIR"
 
 # 不能只看文件非空：掉电/异常关机后可能出现全 0 或截断的证书/密钥，
 # 只判断 -s 会永远跳过重签，导致 nginx 启动失败；这里校验 PEM 可解析、未过期且与私钥匹配。
 cert_valid() {
-    [ -s "$dir/linas.key" ] && [ -s "$dir/linas.crt" ] || return 1
-    openssl x509 -in "$dir/linas.crt" -noout -checkend 86400 >/dev/null 2>&1 || return 1
-    crt_pub=$(openssl x509 -in "$dir/linas.crt" -noout -pubkey 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
-    key_pub=$(openssl pkey -in "$dir/linas.key" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
+    [ -s "$TLS_DIR/linas.key" ] && [ -s "$TLS_DIR/linas.crt" ] || return 1
+    openssl x509 -in "$TLS_DIR/linas.crt" -noout -checkend 86400 >/dev/null 2>&1 || return 1
+    crt_pub=$(openssl x509 -in "$TLS_DIR/linas.crt" -noout -pubkey 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
+    key_pub=$(openssl pkey -in "$TLS_DIR/linas.key" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
     [ -n "$crt_pub" ] && [ "$crt_pub" = "$key_pub" ]
 }
 if cert_valid; then
     exit 0
 fi
-rm -f "$dir/linas.key" "$dir/linas.crt"
+rm -f "$TLS_DIR/linas.key" "$TLS_DIR/linas.crt"
 
 umask 077
 openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -days 825 \
     -subj "/CN=linas.local/O=LINAS" \
     -addext "subjectAltName=DNS:linas.local,DNS:linas,IP:127.0.0.1,IP:::1" \
-    -keyout "$dir/linas.key" \
-    -out "$dir/linas.crt"
-chmod 600 "$dir/linas.key"
-chmod 644 "$dir/linas.crt"
+    -keyout "$TLS_DIR/linas.key" \
+    -out "$TLS_DIR/linas.crt"
+chmod 600 "$TLS_DIR/linas.key"
+chmod 644 "$TLS_DIR/linas.crt"

@@ -219,11 +219,13 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
             TITLE="LINAS ${TAG} 安装镜像与在线更新包"
-            FLAGS="--verify-tag"
+            CREATE_FLAGS="--verify-tag"
+            EDIT_FLAGS=""
           else
             TAG="latest"
             TITLE="LINAS 最新构建安装镜像与在线更新包（latest）"
-            FLAGS="--prerelease"
+            CREATE_FLAGS="--prerelease"
+            EDIT_FLAGS="--prerelease"
           fi
           NOTES="$(mktemp)"
           {
@@ -243,9 +245,9 @@ jobs:
             echo '\`\`\`'
           } > "$NOTES"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${FLAGS}
+            gh release edit "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${EDIT_FLAGS}
           else
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${FLAGS}
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${CREATE_FLAGS}
           fi
           shopt -s nullglob
           UPDATE_ASSETS=("${BUNDLE}"/*)
