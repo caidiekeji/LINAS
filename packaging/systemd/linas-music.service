@@ -7,8 +7,10 @@ Requires=dbus.service
 
 [Service]
 Type=simple
-User=linas
-Group=linas
+User=linas-music
+Group=linas-music
+# 仅通过附加组只读主库（0640 group=linas），不与其它媒体服务共享可写身份。
+SupplementaryGroups=linas
 Environment=LINAS_APP_KIND=music
 Environment=LINAS_APP_ADDR=127.0.0.1:8457
 Environment=LINAS_APP_DATA_DIR=/system-data/apps/music
@@ -16,8 +18,11 @@ Environment=LINAS_HOST_DB_PATH=/system-data/linas.db
 Environment=LINAS_COOKIE_SECURE=true
 Environment=LINAS_TRUST_PROXY=true
 Environment=LINAS_HOSTNAME=linas
-Environment=HOME=/system-data
+Environment=HOME=/system-data/apps/music
+Environment=XDG_CACHE_HOME=/system-data/apps/music/.cache
 Environment=RUST_LOG=info
+ExecStartPre=+/usr/bin/install -d -m 0755 -o root -g root /system-data/apps
+ExecStartPre=+/usr/bin/install -d -m 0750 -o linas-music -g linas-music /system-data/apps/music
 ExecStart=/usr/lib/linas/linas-appsd
 Restart=on-failure
 RestartSec=3
@@ -25,6 +30,22 @@ KillSignal=SIGTERM
 TimeoutStopSec=15
 NoNewPrivileges=true
 RestrictSUIDSGID=true
+Slice=linas-media.slice
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/system-data/apps/music
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# 扫描与转码故障/失控不得拖垮存储与鉴权管理面。
+MemoryHigh=1G
+MemoryMax=2G
+CPUWeight=50
+IOWeight=50
+TasksMax=512
+OOMScoreAdjust=300
 
 [Install]
 WantedBy=multi-user.target

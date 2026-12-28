@@ -400,7 +400,7 @@ pub async fn wake_disk(State(state): State<AppState>, Extension(req): Extension<
     let before = disk_power_mode(&state, &disk, trace).await;
     let dev = format!("/dev/{disk}");
     // 读取一个 4K 扇区触发块层按需唤醒，不修改磁盘内容；O_DIRECT 避免污染页缓存。
-    let out = priv_exec(&state, "dd", &["if".into(), dev.clone(), "of".into(), "/dev/null".into(), "bs=4096".into(), "count=1".into(), "iflag=direct".into()], None, trace).await?;
+    let out = priv_exec(&state, "dd", &[format!("if={dev}"), "of=/dev/null".into(), "bs=4096".into(), "count=1".into(), "iflag=direct".into()], None, trace).await?;
     if !out.ok { return Err(bad_cmd_error(trace, "唤醒磁盘", &out)); }
     let after = disk_power_mode(&state, &disk, trace).await;
     audit_action(&state, &headers, &ctx, "storage.disk.wake", "disk", Some(&disk), json!({"before": before, "after": after})).await;

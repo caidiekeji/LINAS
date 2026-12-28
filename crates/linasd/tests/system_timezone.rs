@@ -209,6 +209,7 @@ async fn timezone_apply_time_query_and_dependency_failure() {
             root: priv_root_path.clone(),
             zoneinfo_dir: PathBuf::from("/usr/share/zoneinfo"),
             allowed_uid: unsafe { libc::getuid() },
+            media_uids: vec![],
             chronyc_path: PathBuf::from("/usr/bin/chronyc"),
             systemctl_path: PathBuf::from("/usr/bin/systemctl"),
             date_path: PathBuf::from("/usr/bin/date"),

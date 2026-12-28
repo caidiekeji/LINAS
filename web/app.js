@@ -278,7 +278,31 @@ window.uiPrompt = (opts = {}) => {
     if (input) { input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } }; requestAnimationFrame(() => input.focus()); }
   });
 };
-// 字段化键值行编辑器（自定义 HTTP 头 / 自定义远程配置），不使用 JSON 文本域。
+window.linasRunShellTask = async (id, runAs = 'owner') => {
+  const runRequest = async pwd => api(`/system/tasks/${encodeURIComponent(id)}/shell-run`, {method: 'POST', body: pwd != null ? {current_password: pwd} : {}});
+  let pwd;
+  if (runAs === 'root') {
+    pwd = await uiPrompt({title: '运行 Root Shell 任务', label: '请输入当前账户密码以确认以 Root 身份执行', type: 'password', preserveWhitespace: true});
+    if (pwd === null) return null;
+  }
+  try {
+    const r = await runRequest(pwd);
+    toast('任务已启动，运行 ID：' + r.run_id, 'ok');
+    return r;
+  } catch (e) {
+    if (e?.data?.code === 'LINAS-REAUTH-FAILED') {
+      const retryPwd = await uiPrompt({title: '密码验证失败', label: '请重新输入当前账户密码', type: 'password', preserveWhitespace: true});
+      if (retryPwd === null) return null;
+      try {
+        const r2 = await runRequest(retryPwd);
+        toast('任务已启动，运行 ID：' + r2.run_id, 'ok');
+        return r2;
+      } catch (e2) { toast(e2?.message || '任务启动失败', 'err'); return null; }
+    }
+    toast(e?.message || '任务启动失败', 'err');
+    return null;
+  }
+};
 window.uiKvHtml = (obj = {}) => Object.entries(obj || {}).map(([k, v]) => `<div class="toolbar ui-kv-row" style="margin:4px 0"><input class="ui-kv-k" placeholder="名称" value="${esc(k)}"><input class="ui-kv-v" placeholder="值" value="${esc(v == null ? '' : String(v))}"><button class="btn sm danger" type="button" onclick="this.closest('.ui-kv-row').remove()">移除</button></div>`).join('');
 window.uiKvAdd = id => { const box = $('#' + id); if (!box) return; const row = document.createElement('div'); row.className = 'toolbar ui-kv-row'; row.style.margin = '4px 0'; row.innerHTML = `<input class="ui-kv-k" placeholder="名称"><input class="ui-kv-v" placeholder="值"><button class="btn sm danger" type="button" onclick="this.closest('.ui-kv-row').remove()">移除</button>`; box.appendChild(row); row.querySelector('.ui-kv-k')?.focus(); };
 window.uiKvRead = id => { const out = {}; document.querySelectorAll('#' + id + ' .ui-kv-row').forEach(row => { const k = row.querySelector('.ui-kv-k')?.value.trim() || ''; const v = row.querySelector('.ui-kv-v')?.value ?? ''; if (k) out[k] = v; }); return out; };

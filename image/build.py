@@ -56,6 +56,12 @@ CLAMAV_UID = 975
 CLAMAV_GID = 975
 MINIDLNA_UID = 974
 MINIDLNA_GID = 974
+CINEMA_UID = 973
+CINEMA_GID = 973
+PHOTOS_UID = 972
+PHOTOS_GID = 972
+MUSIC_UID = 971
+MUSIC_GID = 971
 LIBVIRT_QEMU_UID = 980
 LIBVIRT_GID = 976
 SSHD_UID = 979
@@ -469,6 +475,8 @@ def append_users() -> None:
     group = ensure_line(group, "_chrony", f"_chrony:x:{CHRONY_GID}:")
     group = ensure_line(group, "clamav", f"clamav:x:{CLAMAV_GID}:")
     group = ensure_line(group, "minidlna", f"minidlna:x:{MINIDLNA_GID}:")
+    for name, gid in [("linas-cinema", CINEMA_GID), ("linas-photos", PHOTOS_GID), ("linas-music", MUSIC_GID)]:
+        group = ensure_line(group, name, f"{name}:x:{gid}:")
     # minidlna must read media directories owned by the linas service group.
     group = group.replace(f"linas:x:{LINAS_GID}:", f"linas:x:{LINAS_GID}:minidlna") if "linas:x:" in group and "minidlna" not in group.split("linas:x:")[1].split("\n")[0] else group
     passwd = ensure_line(passwd, "linas",
@@ -489,11 +497,27 @@ def append_users() -> None:
         f"clamav:x:{CLAMAV_UID}:{CLAMAV_GID}:ClamAV daemon:/var/lib/clamav:/usr/sbin/nologin")
     passwd = ensure_line(passwd, "minidlna",
         f"minidlna:x:{MINIDLNA_UID}:{MINIDLNA_GID}:MiniDLNA server:/var/lib/minidlna:/usr/sbin/nologin")
-    for user in ["linas", "_chrony", "avahi", "statd", "_rpc", "libvirt-qemu", "sshd", "clamav", "minidlna"]:
+    media_accounts = [
+        ("linas-cinema", CINEMA_UID, CINEMA_GID, "/system-data/apps/cinema"),
+        ("linas-photos", PHOTOS_UID, PHOTOS_GID, "/system-data/apps/photos"),
+        ("linas-music", MUSIC_UID, MUSIC_GID, "/system-data/apps/music"),
+    ]
+    for name, uid, gid, home in media_accounts:
+        # 冲突时立即失败，绝不写入重复 UID 使文件归属静默越界。
+        for ln in passwd.splitlines():
+            parts = ln.split(":")
+            if len(parts) > 2 and parts[0] != name and parts[2].isdigit() and int(parts[2]) == uid:
+                raise RuntimeError(f"固定媒体 UID {uid} 已被 {parts[0]} 占用")
+        passwd = ensure_line(passwd, name, f"{name}:x:{uid}:{gid}:LINAS media service:{home}:/usr/sbin/nologin")
+    for user in ["linas", "_chrony", "avahi", "statd", "_rpc", "libvirt-qemu", "sshd", "clamav", "minidlna"] + [m[0] for m in media_accounts]:
         shadow = ensure_line(shadow, user, f"{user}:*:20000:0:99999:7:::")
         gshadow = ensure_line(gshadow, user, f"{user}:!::")
-    for gname in ["sambashare", "docker", "libvirt", "libvirt-qemu", "avahi", "statd", "_rpc", "linas", "_chrony", "clamav", "minidlna"]:
+    for gname in ["sambashare", "docker", "libvirt", "libvirt-qemu", "avahi", "statd", "_rpc", "linas", "_chrony", "clamav", "minidlna", "linas-cinema", "linas-photos", "linas-music"]:
         gshadow = ensure_line(gshadow, gname, f"{gname}:!::")
+    uids = [ln.split(":")[2] for ln in passwd.splitlines() if ln and not ln.startswith("#") and len(ln.split(":")) >= 3]
+    gids = [ln.split(":")[2] for ln in group.splitlines() if ln and not ln.startswith("#") and len(ln.split(":")) >= 3]
+    if len(uids) != len(set(uids)) or len(gids) != len(set(gids)):
+        raise RuntimeError("镜像 /etc/passwd 或 /etc/group 存在重复 UID/GID")
     for name, content in [("passwd", passwd), ("group", group), ("shadow", shadow), ("gshadow", gshadow)]:
         (BUILD / f"overlay_etc_{name}").write_text(content)
 
@@ -604,8 +628,11 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict, versi
         ("linas-firstboot.service", ROOT / "packaging/systemd/linas-firstboot.service"),
         ("linas-slot-sync.service", ROOT / "packaging/systemd/linas-slot-sync.service"),
         ("linas-restore-db.service", ROOT / "packaging/systemd/linas-restore-db.service"),
+        ("linas-tasks.slice", ROOT / "packaging/systemd/linas-tasks.slice"),
+        ("linas-media.slice", ROOT / "packaging/systemd/linas-media.slice"),
     ]:
         copy_file(src, overlay / "usr/lib/systemd/system" / unit, 0o644)
+    copy_file(ROOT / "packaging/nftables.conf", overlay / "etc/nftables.conf", 0o644)
     copy_file(ROOT / "packaging/dbus/org.linas.Priv1.conf",
               overlay / "etc/dbus-1/system.d/org.linas.Priv1.conf", 0o644)
 
@@ -696,6 +723,7 @@ WantedBy=multi-user.target
     (overlay / "etc/nginx/nginx.conf").chmod(0o644)
     copy_file(ROOT / "packaging/nginx/linas.conf", overlay / "etc/nginx/conf.d/linas.conf", 0o644)
     copy_file(ROOT / "packaging/nginx/linas-apps.conf", overlay / "etc/nginx/conf.d/linas-apps.conf", 0o644)
+    copy_file(ROOT / "packaging/nginx/security-headers.inc", overlay / "etc/nginx/linas/security-headers.inc", 0o644)
     (overlay / "etc/nginx/linas").mkdir(parents=True, exist_ok=True)
     (overlay / "etc/nginx/linas/http-listen.inc").write_text("listen 7666 default_server;\nlisten [::]:7666 default_server;\n")
     (overlay / "etc/nginx/linas/https-listen.inc").write_text("listen 8666 ssl default_server;\nlisten [::]:8666 ssl default_server;\n")
@@ -771,7 +799,7 @@ WantedBy=multi-user.target
     update_pub = ROOT / "image/keys/update.pub"
     if not update_pub.exists():
         raise RuntimeError(f"update signing public key missing: {update_pub}")
-    copy_file(update_pub, overlay / "etc/linas/update.pub", 0o644)
+    copy_file(update_pub, overlay / "usr/lib/linas/update.pub", 0o644)
     (overlay / "etc/minidlna.conf").write_text(
         "# Managed by LINAS. Runtime configuration is written by linasd.\n"
         "friendly_name=LINAS NAS\nport=8200\n")
@@ -916,6 +944,7 @@ WantedBy=multi-user.target
         "/etc/nginx/linas/http-listen.inc": (0, 0, 0o644),
         "/etc/nginx/linas/https-listen.inc": (0, 0, 0o644),
         "/etc/nginx/linas/https-redirect.inc": (0, 0, 0o644),
+        "/etc/nginx/linas/security-headers.inc": (0, 0, 0o644),
         "/usr/share/backgrounds/linas": (0, 0, 0o755),
         "/etc/nginx/tls": (0, 0, 0o700),
         "/etc/systemd/system/nginx.service.d": (0, 0, 0o755),
@@ -957,19 +986,20 @@ WantedBy=multi-user.target
         "/var/lib/chrony": (CHRONY_UID, CHRONY_GID, 0o750),
         "/var/log/chrony": (CHRONY_UID, CHRONY_GID, 0o750),
         "/system-data": (0, 0, 0o755),
-        "/system-data/apps": (LINAS_UID, LINAS_GID, 0o750),
-        "/system-data/apps/cinema": (LINAS_UID, LINAS_GID, 0o750),
-        "/system-data/apps/photos": (LINAS_UID, LINAS_GID, 0o750),
-        "/system-data/apps/music": (LINAS_UID, LINAS_GID, 0o750),
+        "/system-data/apps": (0, 0, 0o755),
+        "/system-data/apps/cinema": (CINEMA_UID, CINEMA_GID, 0o750),
+        "/system-data/apps/photos": (PHOTOS_UID, PHOTOS_GID, 0o750),
+        "/system-data/apps/music": (MUSIC_UID, MUSIC_GID, 0o750),
         "/etc/clamav": (0, 0, 0o755),
         "/etc/clamav/clamd.conf": (0, 0, 0o644),
         "/etc/clamav/freshclam.conf": (0, 0, 0o644),
         "/etc/systemd/network": (0, 0, 0o755),
         "/etc/systemd/network/10-linas-dhcp.network": (0, 0, 0o644),
         "/etc/linas": (0, 0, 0o755),
-        "/etc/linas/update.pub": (0, 0, 0o644),
+        "/usr/lib/linas/update.pub": (0, 0, 0o644),
         "/etc/linas-release": (0, 0, 0o644),
         "/etc/linas/ports.json": (0, 0, 0o600),
+        "/etc/nftables.conf": (0, 0, 0o644),
         "/etc/target": (0, 0, 0o700),
         "/var/lib/clamav": (CLAMAV_UID, CLAMAV_GID, 0o750),
         "/var/log/clamav": (CLAMAV_UID, CLAMAV_GID, 0o750),
@@ -1362,7 +1392,7 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
         "/etc/samba/smb.conf", "/etc/samba/linas/linas.conf",
         "/etc/exports", "/etc/ssh/sshd_config",
         "/etc/dbus-1/system.d/org.linas.Priv1.conf",
-        "/etc/linas/update.pub", "/etc/tmpfiles.d/linas.conf",
+        "/usr/lib/linas/update.pub", "/etc/nftables.conf", "/etc/tmpfiles.d/linas.conf",
         "/etc/systemd/system/multi-user.target.wants/linas-iscsi-load.service",
     ]
     features = profile.get("features", {})

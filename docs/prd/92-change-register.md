@@ -81,6 +81,23 @@
 - 无头 Chromium 冒烟（API 使用 Mock）：20 个新表单弹窗全部可打开并提交，校验了 29 个写请求的请求体字段；`uiPrompt` 提交/取消与 `uiConfirm` 确认/取消均正确 resolve；83 个已注册页面全部渲染无模板异常。
 - 未执行：真实后端联调与硬件/Libvirt 外设验收（当前云主机未运行完整 LINAS 服务与真实存储/UPS/虚拟机环境）。
 
+## 6.2 本轮补充验证（特权边界、媒体隔离、防火墙与资源安全基线）
+
+- 详细设计与未决边界见 `docs/architecture-service-boundaries.md` 与根目录 `SECURITY.md`。
+- **已实测通过**：
+  - `cargo test -p linasd-priv --locked`：7 项全部通过（含 `DlnaConfig` D-Bus 签名一致性、DLNA 路径/数量/类型校验与媒体 UID 作用域隔离、防父目录符号链接写公钥）。
+  - `cargo clippy -p linasd-priv --all-targets --locked -- -D warnings`：exit 0。注意 `linasd` 主 crate 基线仍有约 1,478 条 clippy 风格告警与 86 条 rustc 告警，本轮未做全仓格式化或全量 clippy `-D warnings`（避免上万行无关格式化改动掩盖安全修复）；CI 仅在 `linasd-priv` 开启 `-D warnings`。
+  - `linasd` 集成测试（2 核 4 GiB 无 Swap VM，低内存单线程链接参数）：`task_security` 1 通过（Admin 对 shell 增改复制运行删查日志 403、危险 env 422、列表脱敏、Owner root 运行密码再认证与错误密码拒绝）、`media_apps` 3 通过、`nas_api` 1 通过（含既有 `render_firewall` 断言）、`firewall_nft` 1 通过（4 种配置组合经真实 Debian 12 nftables 1.0.6 在隔离 network namespace 中 `nft -c` 语法检查与连续两次 `nft -f` 加载）；`system_ntp`/`system_timezone` 与 `--bin linasd` 均编译通过（`EXIT=0`）。
+  - 本轮真实 nft 验证抓到并修复了一个真实缺陷：`table inet` 下 DNAT 裸写 `dnat to <ip>` 被 nftables 拒绝（`ip or ip6 must be specified`），已改为 `dnat ip to` 并对 `internal_ip` 做 IPv4 解析后输出；`destroy table` 在 nftables 1.0.6 不支持，已改为单事务 `add table`+`delete table` 兼容写法。
+  - `image/tests` Python 测试 12 项通过（新增 3 项：ZFS ARC 上限计算边界、媒体 UID 固定分配与冲突报错、媒体 unit 沙箱/D-Bus 策略/update.pub 路径）；`packaging/tests` DNS 测试 7 项通过；`web/*.js` 全部 `node --check` 通过；`scripts/check_code_quality.py` 本地输出 `QUALITY_GUARDRAILS_OK`。
+  - systemd 4 个 service 与 2 个 slice 经 `systemd-analyze verify` 解析无指令错误；Nginx 配置（含共享安全响应头 include）经本地 `nginx -t` 验证通过（本地 nginx 1.18 测试副本临时将 `http2 on` 转写为旧 listen 语法，仓库目标配置仍为 Debian 13 指令）；无头 Chromium 实测 `linasRunShellTask` 密码掩码、403 重输与取消不发请求（`UI_SHELL_FLOW_OK`）。
+  - 静态默认配置 `packaging/nftables.conf` 在命名空间内通过 `nft -c -f` 与两次连续 `nft -f` 实际加载（`STATIC_NFT_IDEMPOTENT_APPLY_OK`）。
+- **明确未执行/未完成（不得当作已验收）**：
+  - 未构建新 ISO/镜像、未做 UEFI/QEMU 真机或虚拟机端到端验收（按用户要求先完成代码层闭环）。
+  - `scripts/zfs_resilience_drill.sh` 仅做 `bash -n` 与权限跳过测试：当前非 root 无 ZFS 模块环境实测返回 `77` 跳过，未执行真实池快照回滚/崩溃注入演练。
+  - MiniDLNA 仍为共享单实例配置（`minidlna@<app>` 多实例未实现）；跨进程 GPU 转码租约主控 API 仲裁未实现（已修复伪租约与吞错）；未一次性拆 6 个领域守护进程；严格 CSP（`script-src 'unsafe-inline'`/`onclick` 收敛）未上线。
+  - `cargo fmt --all` 未全仓执行；`cargo audit` 未接入 CI。
+
 ## 7. 维护规则
 
 1. 任何 PRD 外新增能力必须先在 `00-index.md` 编号反查表中登记或明确标“实验/范围外”；禁止只写代码不更新 PRD。

@@ -245,7 +245,25 @@ pub async fn priv_raw(state: &AppState, method: &'static str, body: impl Seriali
     }
 }
 
-fn priv_error(trace: &str, target: &str, error: PrivError) -> ApiError {
+pub(crate) async fn priv_call_void(state: &AppState, method: &'static str, body: impl Serialize + zbus::zvariant::DynamicType + Send) -> Result<(), PrivError> {
+    let address = state.config.priv_bus_address.clone();
+    let call = async move {
+        let builder = match address {
+            Some(address) => zbus::connection::Builder::address(address.as_str()).map_err(|e| PrivError::Unavailable(e.to_string()))?,
+            None => zbus::connection::Builder::system().map_err(|e| PrivError::Unavailable(e.to_string()))?,
+        };
+        let connection = builder.build().await.map_err(|e| PrivError::Unavailable(e.to_string()))?;
+        connection.call_method(Some("org.linas.Priv1"), "/org/linas/Priv1", Some("org.linas.Priv1"), method, &body)
+            .await.map_err(|e| PrivError::Dbus(e.to_string()))?;
+        Ok(())
+    };
+    match tokio::time::timeout(Duration::from_secs(310), call).await {
+        Ok(result) => result,
+        Err(_) => Err(PrivError::Timeout),
+    }
+}
+
+pub(crate) fn priv_error(trace: &str, target: &str, error: PrivError) -> ApiError {
     tracing::error!(%target, ?error, "privileged helper call failed");
     let message = match error {
         PrivError::Unavailable(_) => "特权代理 linasd-priv 不可用".to_string(),

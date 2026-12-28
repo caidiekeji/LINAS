@@ -12,7 +12,7 @@ use crate::{
     request_id::RequestId,
 };
 
-const PUBKEY_PATH: &str = "/etc/linas/update.pub";
+const PUBKEY_PATH: &str = "/usr/lib/linas/update.pub";
 const INSTALLER_PROGRAM: &str = "linas-package-install";
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
@@ -48,7 +48,7 @@ fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
 }
 
 fn load_signed_index(repo: &Path) -> Result<Value, String> {
-    if !Path::new(PUBKEY_PATH).is_file() { return Err("缺少 /etc/linas/update.pub，拒绝加载未验签组件索引".into()); }
+    if !Path::new(PUBKEY_PATH).is_file() { return Err("缺少 /usr/lib/linas/update.pub，拒绝加载未验签组件索引".into()); }
     let index_path = repo.join("index.json");
     let sig_path = repo.join("index.json.sig");
     if !index_path.is_file() || !sig_path.is_file() {

@@ -108,7 +108,7 @@ pub async fn priv_raw(state: &AppState, method: &'static str, body: impl Seriali
     }
 }
 
-async fn priv_call_void(state: &AppState, method: &'static str, body: impl Serialize + zbus::zvariant::DynamicType + Send) -> Result<(), PrivCallError> {
+pub(crate) async fn priv_call_void(state: &AppState, method: &'static str, body: impl Serialize + zbus::zvariant::DynamicType + Send) -> Result<(), PrivCallError> {
     let address = state.config.priv_bus_address.clone();
     let call = async move {
         let builder = match address {
@@ -225,7 +225,7 @@ pub async fn priv_write_file(state: &AppState, path: &str, content: &str, mode: 
     priv_call_void(state, "WriteFile", body).await.map_err(|error| priv_error(trace_id, path, error))
 }
 
-fn priv_error(trace_id: &str, target: &str, error: PrivCallError) -> ApiError {
+pub(crate) fn priv_error(trace_id: &str, target: &str, error: PrivCallError) -> ApiError {
     tracing::error!(%target, ?error, "privileged helper call failed");
     let message = match error {
         PrivCallError::Unavailable(_) => "特权代理 linasd-priv 不可用".to_string(),

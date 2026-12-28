@@ -328,7 +328,13 @@ pub(crate) fn cron_matches(expr: &str, now: DateTime<Utc>) -> bool {
 pub async fn list_tasks(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let rows = sqlx::query("SELECT id, name, schedule, action, payload_json, enabled, last_run_at, last_status, created_at FROM scheduled_tasks ORDER BY created_at ASC").fetch_all(&state.pool).await.map_err(|_| internal(trace))?;
-    let items: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r, "id"), "name": row_str(&r, "name"), "schedule": row_str(&r, "schedule"), "action": row_str(&r, "action"), "payload": serde_json::from_str::<Value>(&row_str(&r, "payload_json")).unwrap_or(json!({})), "enabled": r.try_get::<i64, _>("enabled").unwrap_or(1) != 0, "last_run_at": row_opt_str(&r, "last_run_at"), "last_status": row_opt_str(&r, "last_status"), "created_at": row_str(&r, "created_at")})).collect();
+    let is_owner = ctx.effective_role == crate::auth::Role::Owner;
+    let items: Vec<Value> = rows.into_iter().map(|r| {
+        let action = row_str(&r, "action");
+        let mut payload: Value = serde_json::from_str(&row_str(&r, "payload_json")).unwrap_or(json!({}));
+        if action == "shell" && !is_owner { payload = json!({"run_as": payload["run_as"].clone(), "redacted": true}); }
+        json!({"id": row_str(&r, "id"), "name": row_str(&r, "name"), "schedule": row_str(&r, "schedule"), "action": action, "payload": payload, "enabled": r.try_get::<i64, _>("enabled").unwrap_or(1) != 0, "last_run_at": row_opt_str(&r, "last_run_at"), "last_status": row_opt_str(&r, "last_status"), "created_at": row_str(&r, "created_at")})
+    }).collect();
     Ok(Json(json!({"items": items})))
 }
 
@@ -356,6 +362,11 @@ pub async fn create_task(State(state): State<AppState>, Extension(req): Extensio
 
 pub async fn delete_task(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
+    let action: Option<String> = sqlx::query_scalar("SELECT action FROM scheduled_tasks WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+    let Some(action) = action else { return Err(nf(trace, "定时任务")); };
+    if action == "shell" && ctx.effective_role != crate::auth::Role::Owner {
+        return Err(ApiError::forbidden(trace, "LINAS-AUTHZ-001", "仅所有者可删除 shell 任务"));
+    }
     let res = sqlx::query("DELETE FROM scheduled_tasks WHERE id = ?").bind(&id).execute(&state.pool).await.map_err(|_| internal(trace))?;
     if res.rows_affected() == 0 { return Err(nf(trace, "定时任务")); }
     audit_action(&state, &headers, &ctx, "tasks.delete", "scheduled_task", Some(&id), json!({})).await;
@@ -365,6 +376,9 @@ pub async fn delete_task(State(state): State<AppState>, Extension(req): Extensio
 pub async fn run_manual_task(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "system.manage")?;
     let row = sqlx::query("SELECT action, payload_json FROM scheduled_tasks WHERE id = ?").bind(&id).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?.ok_or_else(|| nf(trace, "定时任务"))?;
+    if row_str(&row, "action") == "shell" {
+        return Err(ApiError::field(trace, "action", "shell 任务必须经 /shell-run 端点运行，不支持通用 /run 接口"));
+    }
     let result = execute_task(&state, &row_str(&row, "action"), &serde_json::from_str::<Value>(&row_str(&row, "payload_json")).unwrap_or_else(|_| json!({}))).await;
     let now = iso_now();
     let _ = sqlx::query("UPDATE scheduled_tasks SET last_run_at = ?, last_status = ?, updated_at = ? WHERE id = ?").bind(&now).bind(if result.is_ok() { "success" } else { "failed" }).bind(&now).bind(&id).execute(&state.pool).await;
@@ -416,7 +430,7 @@ async fn execute_task(state: &AppState, action: &str, payload: &Value) -> ApiRes
 pub async fn scheduler_tick(state: &AppState) {
     let now = Utc::now();
     let minute_key = now.format("%Y-%m-%dT%H:%M").to_string();
-    let rows = sqlx::query("SELECT id, schedule, action, payload_json, last_run_at FROM scheduled_tasks WHERE enabled = 1").fetch_all(&state.pool).await.unwrap_or_default();
+    let rows = sqlx::query("SELECT id, schedule, action, payload_json, last_run_at FROM scheduled_tasks WHERE enabled = 1 AND action != 'shell'").fetch_all(&state.pool).await.unwrap_or_default();
     for r in rows {
         let id = row_str(&r, "id"); let schedule = row_str(&r, "schedule");
         if row_opt_str(&r, "last_run_at").is_some_and(|t| t.starts_with(&minute_key)) { continue; }

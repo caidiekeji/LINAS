@@ -500,10 +500,21 @@ pub async fn acquire_transcode_lease(pool: &sqlx::SqlitePool, media_id: &str) ->
         if let Some(kind) = hw {
             let id = new_id(); let now = iso_now();
             let detail = match &kind { HwKind::Nvenc => "NVENC", HwKind::Vaapi { .. } => "VAAPI" };
-            let _ = sqlx::query("INSERT INTO gpu_assignments (id, pci_address, assigned_type, assigned_id, mode, status, detail, started_at, created_at, updated_at) VALUES (?, ?, 'transcode', ?, 'session', 'active', ?, ?, ?, ?)")
+            let inserted = sqlx::query("INSERT INTO gpu_assignments (id, pci_address, assigned_type, assigned_id, mode, status, detail, started_at, created_at, updated_at) VALUES (?, ?, 'transcode', ?, 'session', 'active', ?, ?, ?, ?)")
                 .bind(&id).bind(&pci).bind(media_id).bind(detail).bind(&now).bind(&now).bind(&now).execute(pool).await;
-            events_insert_pool(pool, "assign", &pci, "transcode", media_id, &format!("转码会话共享租约（{detail}）")).await;
-            return Ok(TranscodeLease { lease_id: Some(id), pci, hw: Some(kind), cpu_slot: false });
+            match inserted {
+                Ok(_) => {
+                    events_insert_pool(pool, "assign", &pci, "transcode", media_id, &format!("转码会话共享租约（{detail}）")).await;
+                    return Ok(TranscodeLease { lease_id: Some(id), pci, hw: Some(kind), cpu_slot: false });
+                }
+                Err(error) => {
+                    // 媒体服务以只读连接打开宿主库时，绝不返回一条实际未落库的“伪独占租约”；按策略回退 CPU 或显式报错。
+                    tracing::warn!(%error, %pci, "GPU 转码租约写入失败，未建立硬件租约");
+                    if !fallback {
+                        return Err((StatusCode::SERVICE_UNAVAILABLE, "LINAS-MEDIA-003", "转码租约登记失败", "硬件转码租约未能写入共享状态，且策略禁止 CPU 回退".into()));
+                    }
+                }
+            }
         }
     }
     if !fallback {
@@ -543,7 +554,9 @@ pub async fn release_transcode_lease(pool: &sqlx::SqlitePool, lease: &TranscodeL
     if lease.cpu_slot { let _ = CPU_ACTIVE.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1))); }
     if let Some(id) = &lease.lease_id {
         let pci: Option<String> = sqlx::query_scalar("SELECT pci_address FROM gpu_assignments WHERE id = ?").bind(id).fetch_optional(pool).await.ok().flatten();
-        let _ = sqlx::query("DELETE FROM gpu_assignments WHERE id = ?").bind(id).execute(pool).await;
+        if let Err(error) = sqlx::query("DELETE FROM gpu_assignments WHERE id = ?").bind(id).execute(pool).await {
+            tracing::warn!(%error, %id, "释放 GPU 转码租约删除记录失败");
+        }
         events_insert_pool(pool, "release", pci.as_deref().unwrap_or(""), "transcode", "", "转码会话结束，释放共享租约").await;
     }
 }

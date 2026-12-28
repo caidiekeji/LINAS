@@ -1,0 +1,7 @@
+[Unit]
+Description=LINAS Media Applications Resource Slice
+
+[Slice]
+CPUWeight=50
+IOWeight=50
+TasksMax=1024

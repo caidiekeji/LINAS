@@ -32,6 +32,22 @@ BLKGETSIZE64 = 0x80081272
 BLKRRPART = 0x125F
 LINAS_UID = 985
 LINAS_GID = 985
+CINEMA_UID = 973
+PHOTOS_UID = 972
+MUSIC_UID = 971
+
+
+def compute_zfs_arc_max(total_ram_bytes: int) -> int:
+    """为存储管理、Docker、KVM 与媒体转码预留内存后的 ZFS ARC 上限（字节）。
+
+    <8 GiB 内存给 ARC 四分之一（下限 512 MiB）；>=8 GiB 给三分之一（上限 32 GiB）。
+    显式上限避免 OpenZFS 默认吃掉一半以上物理内存，引发管理面与容器 OOM。
+    """
+    if total_ram_bytes <= 0:
+        raise ValueError("内存总量必须大于 0")
+    if total_ram_bytes < 8 * GIB:
+        return max(512 * MIB, total_ram_bytes // 4)
+    return min(32 * GIB, total_ram_bytes // 3)
 
 LOCK = threading.Lock()
 AUTO_REBOOT_DELAY = 8.0
@@ -310,6 +326,15 @@ def prepare_data_partition(part_dev: Path, data_uuid: str) -> None:
             else:
                 os.chmod(target, 0o750)
                 shutil.chown(target, user=LINAS_UID, group=LINAS_GID)
+        apps_dir = mount_dir / "apps"
+        apps_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(apps_dir, 0o755)
+        os.chown(apps_dir, 0, 0)
+        for sub, uid in [("cinema", CINEMA_UID), ("photos", PHOTOS_UID), ("music", MUSIC_UID)]:
+            sub_dir = apps_dir / sub
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(sub_dir, 0o750)
+            os.chown(sub_dir, uid, uid)
         repo_src = INSTALL_DIR / "repo"
         if repo_src.is_dir():
             dest = mount_dir / "packages" / "repo"
@@ -507,6 +532,16 @@ def install_disk(device_arg: str) -> None:
         run(["mount", str(root_a), str(TARGET_MOUNT)])
         try:
             restore_target_root(TARGET_MOUNT, layout)
+            total_ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+            arc_max = compute_zfs_arc_max(total_ram)
+            modprobe_dir = TARGET_MOUNT / "etc/modprobe.d"
+            modprobe_dir.mkdir(parents=True, exist_ok=True)
+            arc_conf = modprobe_dir / "zfs-arc.conf"
+            arc_conf.write_text(f"# LINAS 自动生成：预留物理内存给管理面、容器与虚拟机\noptions zfs zfs_arc_max={arc_max}\n")
+            os.chmod(arc_conf, 0o644)
+            sys_param = Path("/sys/module/zfs/parameters/zfs_arc_max")
+            if sys_param.exists():
+                sys_param.write_text(f"{arc_max}\n")
             os.sync()
         finally:
             run(["umount", str(TARGET_MOUNT)], allow_fail=True)

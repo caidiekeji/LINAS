@@ -184,6 +184,11 @@ pub async fn notification_delivery_log(State(state): State<AppState>, Extension(
 #[serde(deny_unknown_fields)]
 pub struct ShellTaskReq { pub name:String, pub command:String, pub schedule:String, #[serde(default="default_run_as")] pub run_as:String, #[serde(default="default_timeout")] pub timeout_seconds:i64, #[serde(default)] pub env:HashMap<String,String>, #[serde(default="default_keep")] pub keep_runs:i64, #[serde(default="default_true")] pub enabled:bool }
 fn default_run_as()->String{"owner".into()} fn default_timeout()->i64{300} fn default_keep()->i64{20}
+fn unsafe_shell_env_key(k: &str) -> bool {
+    let up = k.to_ascii_uppercase();
+    matches!(up.as_str(), "PATH" | "IFS" | "CDPATH" | "ENV" | "BASH_ENV" | "SHELLOPTS" | "BASHOPTS" | "RUBYOPT" | "RUBYLIB" | "NODE_OPTIONS" | "GCONV_PATH" | "NLSPATH" | "LOCPATH" | "GLIBC_TUNABLES" | "TMPDIR")
+        || up.starts_with("LD_") || up.starts_with("PYTHON") || up.starts_with("PERL5")
+}
 fn valid_shell_task(b:&ShellTaskReq,t:&str)->Result<(),ApiError>{
     if b.name.trim().is_empty()||b.name.chars().count()>64{return Err(ApiError::field(t,"name","名称长度必须 1–64"));}
     let cmd=b.command.trim(); if cmd.is_empty()||cmd.len()>4096{return Err(ApiError::field(t,"command","命令长度必须 1–4096"));}
@@ -191,7 +196,7 @@ fn valid_shell_task(b:&ShellTaskReq,t:&str)->Result<(),ApiError>{
     if !matches!(b.run_as.as_str(),"owner"|"root"){return Err(ApiError::field(t,"run_as","run_as 允许 owner 或 root"));}
     if !(1..=86400).contains(&b.timeout_seconds){return Err(ApiError::field(t,"timeout_seconds","超时允许 1–86400 秒"));}
     if !(1..=100).contains(&b.keep_runs){return Err(ApiError::field(t,"keep_runs","保留输出份数允许 1–100"));}
-    if b.env.len()>5{return Err(ApiError::field(t,"env","环境变量最多 5 组"));} let mut total=0; for (k,v) in &b.env { if k.is_empty()||!k.chars().all(|c|c.is_ascii_alphanumeric()||c=='_')||k.starts_with(|c:char|c.is_ascii_digit()){return Err(ApiError::field(t,"env","环境变量名不合法"));} total+=k.len()+v.len(); if v.contains('\0'){return Err(ApiError::field(t,"env","环境变量值含非法字符"));} } if total>1024{return Err(ApiError::field(t,"env","环境变量总长度超过 1024"));}
+    if b.env.len()>5{return Err(ApiError::field(t,"env","环境变量最多 5 组"));} let mut total=0; for (k,v) in &b.env { if k.is_empty()||!k.chars().all(|c|c.is_ascii_alphanumeric()||c=='_')||k.starts_with(|c:char|c.is_ascii_digit()){return Err(ApiError::field(t,"env","环境变量名不合法"));} if unsafe_shell_env_key(k){return Err(ApiError::field(t,"env",format!("环境变量 {k} 属于加载器或解释器危险变量，禁止注入")));} total+=k.len()+v.len(); if v.chars().any(char::is_control){return Err(ApiError::field(t,"env","环境变量值包含控制字符"));} } if total>1024{return Err(ApiError::field(t,"env","环境变量总长度超过 1024"));}
     Ok(())
 }
 fn cron_num(s:&str)->Option<u32>{ s.parse::<u32>().ok() }
@@ -228,7 +233,7 @@ pub async fn edit_task(State(state): State<AppState>, Extension(req): Extension<
     let r=sqlx::query("SELECT name,schedule,action,payload_json,enabled FROM scheduled_tasks WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"定时任务"))?;
     let action=row_str(&r,"action"); let shell=action=="shell"; let is_owner=ctx.effective_role==crate::auth::Role::Owner;
     if !shell && (b.command.is_some()||b.run_as.is_some()||b.timeout_seconds.is_some()||b.env.is_some()||b.keep_runs.is_some()){return Err(ApiError::field(t,"action","内置任务只允许修改名称、计划与启用状态"));}
-    if shell && !is_owner && b.command.is_some(){return Err(ApiError::forbidden(t,"LINAS-AUTHZ-001","仅所有者可修改 shell 命令"));}
+    if shell && !is_owner{return Err(ApiError::forbidden(t,"LINAS-AUTHZ-001","仅所有者可编辑 shell 任务"));}
     let name=b.name.unwrap_or_else(||row_str(&r,"name")); if !valid_name(&name,64)||name.trim().is_empty(){return Err(ApiError::field(t,"name","任务名称不合法"));}
     let schedule=b.schedule.unwrap_or_else(||row_str(&r,"schedule")); if !valid_cron(&schedule){return Err(ApiError::field(t,"schedule","Cron 表达式必须为 5 段"));}
     let enabled=b.enabled.unwrap_or_else(||r.try_get::<i64,_>("enabled").unwrap_or(1)!=0);
@@ -240,24 +245,24 @@ pub async fn edit_task(State(state): State<AppState>, Extension(req): Extension<
 }
 pub async fn copy_task(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<(StatusCode,Json<Value>)> {
     let t=&req.0; require_cap(&ctx,t,"system.manage")?; let r=sqlx::query("SELECT name,schedule,action,payload_json FROM scheduled_tasks WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"定时任务"))?;
-    let base=row_str(&r,"name"); let mut name=format!("{base} 副本"); let mut n=0; while sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM scheduled_tasks WHERE name=?").bind(&name).fetch_one(&state.pool).await.unwrap_or(0)>0 { n+=1; name=format!("{base} 副本 {n}"); if name.chars().count()>64{name=format!("{} 副本{}",base.chars().take(50).collect::<String>(),n);} }
+    let base=row_str(&r,"name"); let action=row_str(&r,"action"); if action=="shell" && ctx.effective_role!=crate::auth::Role::Owner{return Err(ApiError::forbidden(t,"LINAS-AUTHZ-001","仅所有者可复制 shell 任务"));} let mut name=format!("{base} 副本"); let mut n=0; while sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM scheduled_tasks WHERE name=?").bind(&name).fetch_one(&state.pool).await.unwrap_or(0)>0 { n+=1; name=format!("{base} 副本 {n}"); if name.chars().count()>64{name=format!("{} 副本{}",base.chars().take(50).collect::<String>(),n);} }
     let nid=new_id(); let now=iso_now(); sqlx::query("INSERT INTO scheduled_tasks (id,name,schedule,action,payload_json,enabled,created_at,updated_at) VALUES (?,?,?,?,?,0,?,?)").bind(&nid).bind(&name).bind(row_str(&r,"schedule")).bind(row_str(&r,"action")).bind(row_str(&r,"payload_json")).bind(&now).bind(&now).execute(&state.pool).await.map_err(|_|internal(t))?;
     audit_action(&state,&headers,&ctx,"tasks.copy","scheduled_task",Some(&nid),json!({"source":id})).await; Ok((StatusCode::CREATED,Json(json!({"id":nid,"name":name,"enabled":false}))))
 }
 pub async fn cancel_task_run(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath((id,run_id)): AxPath<(String,String)>) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"system.manage")?; let r=sqlx::query("SELECT state FROM scheduled_task_runs WHERE id=? AND task_id=?").bind(&run_id).bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"任务运行"))?;
+    let t=&req.0; require_cap(&ctx,t,"system.manage")?; let is_shell:bool=sqlx::query_scalar::<_,String>("SELECT action FROM scheduled_tasks WHERE id=?").bind(&id).fetch_optional(&state.pool).await.ok().flatten().as_deref()==Some("shell"); if is_shell && ctx.effective_role!=crate::auth::Role::Owner{return Err(ApiError::forbidden(t,"LINAS-AUTHZ-001","仅所有者可取消 shell 任务运行"));} let r=sqlx::query("SELECT state FROM scheduled_task_runs WHERE id=? AND task_id=?").bind(&run_id).bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"任务运行"))?;
     if row_str(&r,"state")!="running"{return Err(ApiError::new(t,StatusCode::CONFLICT,"LINAS-TASK-STATE","运行已结束","只能取消正在运行的实例"));}
     let unit=format!("linas-task-{run_id}"); let out=priv_exec(&state,"systemctl",&["kill".into(),"--kill-whom=all".into(),"-s".into(),"SIGKILL".into(),unit.clone()],None,t).await; let _=out; let out=priv_exec(&state,"systemctl",&["stop".into(),unit],None,t).await?; if !out.ok { let _=out; }
     let now=iso_now(); sqlx::query("UPDATE scheduled_task_runs SET state='cancelled',cancelled_at=?,finished_at=? WHERE id=?").bind(&now).bind(&now).bind(&run_id).execute(&state.pool).await.map_err(|_|internal(t))?;
     audit_action(&state,&headers,&ctx,"tasks.run.cancel","scheduled_task_run",Some(&run_id),json!({"task_id":id})).await; Ok(Json(json!({"id":run_id,"state":"cancelled"})))
 }
 pub async fn list_task_runs(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"monitor.read")?; let rows=sqlx::query("SELECT id,state,substr(output,1,4096) AS output,started_at,finished_at,cancelled_at FROM scheduled_task_runs WHERE task_id=? ORDER BY started_at DESC LIMIT 20").bind(&id).fetch_all(&state.pool).await.map_err(|_|internal(t))?;
+    let t=&req.0; require_cap(&ctx,t,"monitor.read")?; let task_action:String=sqlx::query_scalar("SELECT action FROM scheduled_tasks WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"定时任务"))?; if task_action=="shell" && ctx.effective_role!=crate::auth::Role::Owner{return Err(ApiError::forbidden(t,"LINAS-AUTHZ-001","仅所有者可查看 shell 任务运行输出"));} let rows=sqlx::query("SELECT id,state,substr(output,1,4096) AS output,started_at,finished_at,cancelled_at FROM scheduled_task_runs WHERE task_id=? ORDER BY started_at DESC LIMIT 20").bind(&id).fetch_all(&state.pool).await.map_err(|_|internal(t))?;
     Ok(Json(json!({"items":rows.iter().map(|r|json!({"id":row_str(r,"id"),"state":row_str(r,"state"),"output":row_str(r,"output"),"started_at":row_str(r,"started_at"),"finished_at":row_opt_str(r,"finished_at"),"cancelled_at":row_opt_str(r,"cancelled_at")})).collect::<Vec<_>>()})))
 }
 pub async fn cleanup_task_outputs(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(b): NasJson<ConfirmReq>) -> ApiResult<Json<Value>> {
     let t=&req.0; require_cap(&ctx,t,"system.manage")?; if b.confirm!="CLEANUP"{return Err(ApiError::field(t,"confirm","请输入 CLEANUP 确认"));}
-    let r=sqlx::query("SELECT payload_json FROM scheduled_tasks WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"定时任务"))?; let payload:Value=serde_json::from_str(&row_str(&r,"payload_json")).unwrap_or_else(|_|json!({})); let keep=payload["keep_runs"].as_i64().unwrap_or(20).clamp(1,100);
+    let r=sqlx::query("SELECT action, payload_json FROM scheduled_tasks WHERE id=?").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"定时任务"))?; if row_str(&r,"action")=="shell" && ctx.effective_role!=crate::auth::Role::Owner{return Err(ApiError::forbidden(t,"LINAS-AUTHZ-001","仅所有者可清理 shell 任务输出"));} let payload:Value=serde_json::from_str(&row_str(&r,"payload_json")).unwrap_or_else(|_|json!({})); let keep=payload["keep_runs"].as_i64().unwrap_or(20).clamp(1,100);
     let res=sqlx::query("DELETE FROM scheduled_task_runs WHERE task_id=? AND id NOT IN (SELECT id FROM scheduled_task_runs WHERE task_id=? ORDER BY started_at DESC LIMIT ?)").bind(&id).bind(&id).bind(keep).execute(&state.pool).await.map_err(|_|internal(t))?;
     audit_action(&state,&headers,&ctx,"tasks.outputs.cleanup","scheduled_task",Some(&id),json!({"removed":res.rows_affected(),"keep":keep})).await; Ok(Json(json!({"removed":res.rows_affected(),"kept":keep})))
 }
@@ -268,12 +273,15 @@ pub struct ConfirmReq { pub confirm:String }
 pub async fn run_shell_task_now(state:&AppState, task_id:&str, trigger:&str, t:&str)->ApiResult<String>{
     let r=sqlx::query("SELECT payload_json FROM scheduled_tasks WHERE id=? AND action='shell'").bind(task_id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"shell 任务"))?;
     let p:Value=serde_json::from_str(&row_str(&r,"payload_json")).unwrap_or_else(|_|json!({})); let command=p["command"].as_str().unwrap_or("").to_string(); let run_as=p["run_as"].as_str().unwrap_or("owner"); let timeout=p["timeout_seconds"].as_i64().unwrap_or(300).clamp(1,86400); let env:HashMap<String,String>=serde_json::from_value(p["env"].clone()).unwrap_or_default();
+    // 兼容历史库记录：即使旧任务绕过 API 写入危险 env，执行前仍拒绝并阻断 PATH 覆盖。
+    if env.keys().any(|k| unsafe_shell_env_key(k)) { return Err(ApiError::field(t,"env","任务包含禁止的加载器/环境变量")); }
     let running:i64=sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_task_runs WHERE task_id=? AND state='running'").bind(task_id).fetch_one(&state.pool).await.unwrap_or(0); if running>0{return Err(ApiError::new(t,StatusCode::CONFLICT,"LINAS-TASK-BUSY","任务上一实例仍在运行","本次触发已跳过"));}
     let run_id=new_id(); let now=iso_now(); let log_dir="/run/linas/task-runs"; let _=priv_exec(state,"mkdir",&["-p".into(),log_dir.into(),"-m".into(),"0750".into()],None,t).await; let log_path=format!("{log_dir}/{run_id}.log");
     sqlx::query("INSERT INTO scheduled_task_runs (id,task_id,state,output,started_at) VALUES (?,?,'running','',?)").bind(&run_id).bind(task_id).bind(&now).execute(&state.pool).await.map_err(|_|internal(t))?;
-    let unit=format!("linas-task-{run_id}"); let mut args=vec!["--unit".into(),unit.clone(),"--collect".into(),"--service-type=exec".into(),format!("--property=RuntimeMaxSec={timeout}"),format!("--property=StandardOutput=append:{log_path}"),format!("--property=StandardError=append:{log_path}"),format!("--property=TimeoutStopSec=10")];
+    let unit=format!("linas-task-{run_id}"); let mut args=vec!["--unit".into(),unit.clone(),"--collect".into(),"--service-type=exec".into(),"--slice=linas-tasks.slice".into(),format!("--property=RuntimeMaxSec={timeout}"),format!("--property=StandardOutput=append:{log_path}"),format!("--property=StandardError=append:{log_path}"),format!("--property=TimeoutStopSec=10")];
     if run_as=="root" { args.push("--uid=0".into()); args.push("--gid=0".into()); } else { args.push("--uid=linas".into()); args.push("--gid=linas".into()); args.push("--setenv=HOME=/system-data".into()); }
-    args.push("--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()); for (k,v) in env { args.push(format!("--setenv={k}={v}")); }
+    for (k,v) in &env { args.push(format!("--setenv={k}={v}")); }
+    args.push("--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
     args.push("/bin/sh".into()); args.push("-c".into()); args.push(command);
     let out=priv_exec(state,"systemd-run",&args,None,t).await; match out { Ok(o) if o.ok=>{}, Ok(o)=>{let msg=format!("systemd-run 失败：{}",o.stderr.trim()); let _=sqlx::query("UPDATE scheduled_task_runs SET state='failed',output=?,finished_at=? WHERE id=?").bind(msg.chars().take(65536).collect::<String>()).bind(iso_now()).bind(&run_id).execute(&state.pool).await; return Err(ApiError::new(t,StatusCode::BAD_GATEWAY,"LINAS-TASK-SPAWN","任务启动失败",o.stderr));}, Err(e)=>{let _=sqlx::query("UPDATE scheduled_task_runs SET state='failed',output=?,finished_at=? WHERE id=?").bind(e.detail.chars().take(65536).collect::<String>()).bind(iso_now()).bind(&run_id).execute(&state.pool).await; return Err(e);} }
     let st=state.clone(); let rid2=run_id.clone(); let unit2=unit.clone(); let task_owned=task_id.to_string(); let trig_owned=trigger.to_string(); tokio::spawn(async move { poll_task_run(st,rid2,unit2,task_owned,log_path,trig_owned).await; });
@@ -290,8 +298,23 @@ async fn poll_task_run(state:AppState,run_id:String,unit:String,task_id:String,l
         if done.as_ref().map(|r|r.rows_affected()>0).unwrap_or(false) { let now=iso_now(); let _=sqlx::query("UPDATE scheduled_tasks SET last_run_at=?,last_status=?,updated_at=? WHERE id=?").bind(&now).bind(if code==0{"success"}else{"failed"}).bind(&now).bind(&task_id).execute(&state.pool).await; let _=crate::audit::record(&state.pool,&state.audit_lock,crate::audit::AuditEntry{actor_type:"system",actor_id:Some("scheduler"),source_ip:Some("127.0.0.1"),user_agent:Some("task-runner"),action:"tasks.run.finish",resource_type:"scheduled_task_run",resource_id:Some(&run_id),outcome:if code==0{"success"}else{"failure"},reason:None,metadata:json!({"exit_code":code,"result":res,"trigger":trigger,"task_id":task_id})}).await; if res=="timeout"{ let _=crate::monitor::evaluate_threshold(&state,"task-timeout","scheduled_task",&task_id,&format!("计划任务运行超时（{task_id}）"),true,json!({"run_id":run_id}),"warning").await; } let _=tokio::fs::remove_file(&log_path).await; break; }
     }
 }
-pub async fn run_shell_task_endpoint(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
-    let t=&req.0; require_cap(&ctx,t,"system.manage")?; let rid=run_shell_task_now(&state,&id,"manual",t).await?; audit_action(&state,&headers,&ctx,"tasks.run","scheduled_task",Some(&id),json!({"run_id":rid,"action":"shell"})).await; Ok(Json(json!({"run_id":rid,"started":true})))
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellRunReq { #[serde(default)] pub current_password: Option<String> }
+
+pub async fn run_shell_task_endpoint(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, body: Option<axum::Json<ShellRunReq>>) -> ApiResult<Json<Value>> {
+    let t=&req.0; require_cap(&ctx,t,"system.manage")?;
+    if ctx.effective_role!=crate::auth::Role::Owner{return Err(ApiError::forbidden(t,"LINAS-AUTHZ-001","仅所有者可手动运行 shell 任务"));}
+    let payload_raw:String=sqlx::query_scalar("SELECT payload_json FROM scheduled_tasks WHERE id=? AND action='shell'").bind(&id).fetch_optional(&state.pool).await.map_err(|_|internal(t))?.ok_or_else(||nf(t,"shell 任务"))?;
+    let p:Value=serde_json::from_str(&payload_raw).unwrap_or_else(|_|json!({}));
+    if p["run_as"].as_str()==Some("root") {
+        let pwd=body.and_then(|b|b.0.current_password).unwrap_or_default();
+        let hash=ctx.user.password_hash.as_deref().unwrap_or("");
+        if hash.is_empty() || pwd.is_empty() || !crate::crypto::verify_password(&pwd,hash) {
+            return Err(ApiError::new(t,StatusCode::FORBIDDEN,"LINAS-REAUTH-FAILED","当前密码验证失败","运行 Root shell 任务必须输入当前账户密码确认"));
+        }
+    }
+    let rid=run_shell_task_now(&state,&id,"manual",t).await?; audit_action(&state,&headers,&ctx,"tasks.run","scheduled_task",Some(&id),json!({"run_id":rid,"action":"shell"})).await; Ok(Json(json!({"run_id":rid,"started":true})))
 }
 /// Background tick for shell tasks and keeping run outputs trimmed.
 pub async fn shell_tasks_tick(state:&AppState){

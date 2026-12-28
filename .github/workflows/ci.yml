@@ -21,8 +21,26 @@ jobs:
       - name: Check frontend syntax
         run: |
           for f in web/*.js; do node --check "$f"; done
+      - name: Code quality & architecture guardrails
+        run: python3 scripts/check_code_quality.py
+      - name: Run Python installer and DNS tests
+        run: |
+          python3 -m unittest discover -s image/tests
+          python3 -m unittest discover -s packaging/tests
+      - name: Validate default nftables ruleset syntax
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables
+          sudo nft -c -f packaging/nftables.conf
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Test and clippy privileged helper with -D warnings
+        run: |
+          cargo test -p linasd-priv --locked
+          cargo clippy -p linasd-priv --all-targets --locked -- -D warnings
       - name: Check workspace
         run: cargo check --workspace --all-targets --locked
       - name: Build release binaries

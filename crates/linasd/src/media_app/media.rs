@@ -24,7 +24,7 @@ use crate::{
     request_id::RequestId,
 };
 
-use super::{AppKind, AppState, priv_exec, priv_write_file};
+use super::{AppKind, AppState, priv_call_void, priv_error, priv_raw};
 use super::auth::{AuthContext, AppRole, require_cap};
 
 fn internal(trace: &str) -> ApiError { ApiError::internal(trace) }
@@ -1042,7 +1042,7 @@ pub async fn get_dlna(State(state): State<AppState>, Extension(req): Extension<R
     let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
     let val: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
     let cfg: Value = val.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_else(|| json!({"enabled": false, "library_ids": [], "user_groups": [], "port": 8200}));
-    let active = priv_exec(&state, "systemctl", &["is-active".into(), "minidlna".into()], None, trace).await.map(|o| o.stdout.trim().to_string()).unwrap_or_else(|_| "unknown".into());
+    let active = priv_raw(&state, "GetDlnaStatus", ()).await.unwrap_or_else(|_| "unknown".into());
     Ok(Json(json!({"config": cfg, "service_state": active})))
 }
 
@@ -1062,27 +1062,20 @@ pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<
             let owner_exists = user_count > 0 && sqlx::query_scalar::<_, i64>("SELECT COUNT(1) FROM users WHERE role = 'owner' AND status = 'active'").fetch_one(&state.pool).await.unwrap_or(0) > 0;
             if !valid && !(gid == "owner" && owner_exists) { return Err(ApiError::field(trace, "user_groups", format!("用户组不存在: {gid}"))); }
         }
-        let mut lines = String::from("# Managed by LINAS app media service\nfriendly_name=LINAS NAS\nexpand_wide=yes\ninotify=yes\nnotify_interval=60\n");
-        lines.push_str(&format!("port={}\n", body.port));
         let dlna_kind = match state.config.kind { AppKind::Cinema => "V", AppKind::Photos => "P", AppKind::Music => "A" };
-        let mut seen = 0usize;
+        let mut entries: Vec<(String, String)> = Vec::new();
         for lib in &body.library_ids {
             let row = sqlx::query("SELECT mount_path, subpath FROM media_libraries WHERE id = ?").bind(lib).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
             let row = row.ok_or_else(|| ApiError::field(trace, "library_ids", format!("媒体库不存在: {lib}")))?;
             let mount = row_str(&row, "mount_path"); let sub = row_str(&row, "subpath");
             let full = if sub.is_empty() { mount } else { format!("{}/{}", mount.trim_end_matches('/'), sub) };
             if !Path::new(&full).is_dir() { continue; }
-            lines.push_str(&format!("media_dir={dlna_kind},{full}\n"));
-            seen += 1;
+            entries.push((dlna_kind.to_string(), full));
         }
-        if seen == 0 { return Err(ApiError::field(trace, "library_ids", "没有可用的媒体库目录")); }
-        priv_write_file(&state, "/etc/minidlna.conf", &lines, 0o644, trace).await?;
-        let _ = priv_exec(&state, "rm", &["-f".into(), "/var/cache/minidlna/files.db".into()], None, trace).await;
-        let start = priv_exec(&state, "systemctl", &["enable".into(), "--now".into(), "minidlna.service".into()], None, trace).await?;
-        if !start.ok { return Err(bad_cmd_error(trace, "启动 DLNA 服务", &start)); }
-        let _ = priv_exec(&state, "systemctl", &["restart".into(), "minidlna.service".into()], None, trace).await;
+        if entries.is_empty() { return Err(ApiError::field(trace, "library_ids", "没有可用的媒体库目录")); }
+        priv_call_void(&state, "ApplyDlna", (true, body.port, entries, true, "LINAS NAS".to_string())).await.map_err(|e| priv_error(trace, "ApplyDlna", e))?;
     } else {
-        let _ = priv_exec(&state, "systemctl", &["disable".into(), "--now".into(), "minidlna.service".into()], None, trace).await;
+        priv_call_void(&state, "ApplyDlna", (false, body.port, Vec::<(String, String)>::new(), true, "LINAS NAS".to_string())).await.map_err(|e| priv_error(trace, "ApplyDlna", e))?;
     }
     let now = iso_now(); let cfg = json!({"enabled": body.enabled, "library_ids": body.library_ids, "user_groups": body.user_groups, "port": body.port});
     sqlx::query("INSERT INTO app_settings (key, value, updated_by, updated_at) VALUES ('media.dlna', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at")

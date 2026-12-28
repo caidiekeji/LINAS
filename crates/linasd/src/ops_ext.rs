@@ -759,8 +759,8 @@ pub async fn baseline(State(state): State<AppState>, Extension(req): Extension<R
     checks.push(json!({"id": "tls_cert", "title": "HTTPS 证书存在", "status": tls_cert.is_some(), "detail": "/etc/nginx/tls/linas.crt"}));
     let active_tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)").bind(iso_now()).fetch_one(&state.pool).await.unwrap_or(0);
     checks.push(json!({"id": "api_tokens", "title": "无未撤销的有效 API Token", "status": active_tokens == 0, "detail": format!("{} 个未撤销且未过期的 API Token", active_tokens)}));
-    let update_pub = tokio::fs::metadata("/etc/linas/update.pub").await.is_ok();
-    checks.push(json!({"id": "update_signing", "title": "更新签名公钥已配置", "status": update_pub, "detail": "/etc/linas/update.pub"}));
+    let update_pub = tokio::fs::metadata("/usr/lib/linas/update.pub").await.is_ok();
+    checks.push(json!({"id": "update_signing", "title": "更新签名公钥已配置", "status": update_pub, "detail": "/usr/lib/linas/update.pub"}));
     let auto_updates: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'auto_update_enabled'").fetch_optional(&state.pool).await.ok().flatten();
     checks.push(json!({"id": "auto_update", "title": "已启用安全自动更新（建议项）", "status": auto_updates.as_deref() == Some("true"), "detail": "自动更新建议开启并仅在签名校验通过后应用", "recommendation": true}));
     let smb_conf = tokio::fs::read_to_string("/etc/samba/linas/linas.conf").await.unwrap_or_default();

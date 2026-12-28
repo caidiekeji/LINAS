@@ -15,7 +15,7 @@ use sqlx::Row;
 use crate::{
     AppState,
     error::{ApiError, ApiResult},
-    nas_common::{NasJson, audit_action, bad_cmd_error, clean_relative, get_setting, iso_now, new_id, priv_exec, priv_write_file, require_cap, row_opt_str, row_str, valid_name},
+    nas_common::{NasJson, audit_action, bad_cmd_error, clean_relative, get_setting, iso_now, new_id, priv_exec, priv_call_void, priv_error, priv_raw, require_cap, row_opt_str, row_str, valid_name},
     request_id::RequestId,
 };
 
@@ -457,7 +457,7 @@ pub async fn get_dlna(State(state): State<AppState>, Extension(req): Extension<R
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let val: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
     let cfg: Value = val.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_else(|| json!({"enabled": false, "library_ids": [], "user_groups": [], "port": 8200, "allowed_clients": []}));
-    let active = priv_exec(&state, "systemctl", &["is-active".into(), "minidlna".into()], None, trace).await.map(|o| o.stdout.trim().to_string()).unwrap_or_else(|_| "unknown".into());
+    let active = priv_raw(&state, "GetDlnaStatus", ()).await.unwrap_or_else(|_| "unknown".into());
     let hostname = state.config.hostname.replace(['\n','\r'], "");
     let ids: Vec<String> = cfg["library_ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let mut libraries: Vec<Value> = Vec::new();
@@ -485,8 +485,7 @@ pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<
             if !crate::network::valid_client_cidr(cidr) { return Err(ApiError::field(trace, "allowed_clients", format!("非法客户端 IP/CIDR（不可使用 0 前缀）: {cidr}"))); }
             if !seen_clients.insert(cidr.to_string()) { return Err(ApiError::field(trace, "allowed_clients", format!("客户端白名单重复: {cidr}"))); }
         }
-        let mut lines = format!("# Managed by LINAS\nfriendly_name=LINAS Media ({})\nexpand_wide=yes\ninotify=yes\nnotify_interval=60\n", state.config.hostname.replace(['\n','\r'], ""));
-        lines.push_str(&format!("port={}\n", body.port));
+        let mut entries: Vec<(String, String)> = Vec::new();
         let mut seen = 0usize;
         for lib in &body.library_ids {
             let row = sqlx::query("SELECT l.subpath, l.enabled, l.kind, d.mount_path FROM media_libraries l JOIN storage_datasets d ON d.id = l.dataset_id WHERE l.id = ?").bind(lib).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
@@ -503,17 +502,14 @@ pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<
                 "audio" | "music" => vec!["A"],
                 _ => vec!["V", "P", "A"],
             };
-            for kind in dlna_kinds { lines.push_str(&format!("media_dir={kind},{full}\n")); }
+            for kind in dlna_kinds { entries.push((kind.to_string(), full.clone())); }
             seen += 1;
         }
         if seen == 0 { return Err(ApiError::field(trace, "library_ids", "没有可用的媒体库目录")); }
-        priv_write_file(&state, "/etc/minidlna.conf", &lines, 0o644, trace).await?;
-        let _ = priv_exec(&state, "rm", &["-f".into(), "/var/cache/minidlna/files.db".into()], None, trace).await;
-        let start = priv_exec(&state, "systemctl", &["enable".into(), "--now".into(), "minidlna.service".into()], None, trace).await?;
-        if !start.ok { return Err(bad_cmd_error(trace, "启动 DLNA 服务", &start)); }
-        let _ = priv_exec(&state, "systemctl", &["restart".into(), "minidlna.service".into()], None, trace).await;
-    } else {
-        let _ = priv_exec(&state, "systemctl", &["disable".into(), "--now".into(), "minidlna.service".into()], None, trace).await;
+        let friendly = format!("LINAS Media ({})", state.config.hostname.replace(['\n','\r'], ""));
+        priv_call_void(&state, "ApplyDlna", (true, body.port, entries, true, friendly)).await.map_err(|e| priv_error(trace, "ApplyDlna", e))?;    } else {
+        let friendly = format!("LINAS Media ({})", state.config.hostname.replace(['\n','\r'], ""));
+        priv_call_void(&state, "ApplyDlna", (false, body.port, Vec::<(String, String)>::new(), true, friendly)).await.map_err(|e| priv_error(trace, "ApplyDlna", e))?;
     }
     let now = iso_now(); let cfg = json!({"enabled": body.enabled, "library_ids": body.library_ids, "user_groups": body.user_groups, "port": body.port, "allowed_clients": body.allowed_clients.iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect::<Vec<_>>()});
     let previous: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);

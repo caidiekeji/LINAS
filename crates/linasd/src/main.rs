@@ -11,7 +11,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = Config::from_env();
     let addr = config.addr;
     let (app, state) = linasd::init_app(config).await?;
-    linasd::security::spawn_background(state).await;
+    linasd::security::spawn_background(state.clone()).await;
+    // 首启即幂等应用与数据库实时配置一致的默认拒绝防火墙（静态 /etc/nftables.conf 已在网络前加载兜底）。
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if let Err(e) = linasd::network::apply_firewall(&state, "startup-firewall").await {
+            tracing::error!(error = %e.detail, code = %e.code, "启动时应用默认防火墙规则失败");
+        }
+    });
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(%addr, "linasd listening");
 

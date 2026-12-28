@@ -587,12 +587,12 @@ async fn restic_exec_cancellable(env: &[(String, String)], args: &[String], stdi
         if cancelled {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            let _ = out_task.abort(); let _ = err_task.abort();
+            out_task.abort(); err_task.abort();
             return Err("__CANCELED__".into());
         }
         if started.elapsed() > Duration::from_secs(timeout_secs) {
             let _ = child.kill().await; let _ = child.wait().await;
-            let _ = out_task.abort(); let _ = err_task.abort();
+            out_task.abort(); err_task.abort();
             return Err("restic 执行超时".into());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;

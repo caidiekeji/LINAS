@@ -277,11 +277,15 @@ async fn verify_id_token(id_token: &str, jwks: &Value, provider_issuer: &str, cl
     let dir = state_tmp_dir(trace)?;
     let tag = random_token(9);
     let pem_path = dir.join(format!("{tag}.pem")); let msg_path = dir.join(format!("{tag}.msg")); let sig_path = dir.join(format!("{tag}.sig"));
-    let _ = tokio::fs::write(&pem_path, rsa_spki_pem(&n, &e)).await;
-    let _ = tokio::fs::write(&msg_path, format!("{}.{}", parts[0], parts[1]).as_bytes()).await;
-    let _ = tokio::fs::write(&sig_path, &sig).await;
+    tokio::fs::write(&pem_path, rsa_spki_pem(&n, &e)).await.map_err(|e| { tracing::error!(error = %e, "写入 OIDC 验签公钥失败"); internal(trace) })?;
+    tokio::fs::write(&msg_path, format!("{}.{}", parts[0], parts[1]).as_bytes()).await.map_err(|e| { tracing::error!(error = %e, "写入 OIDC 验签消息失败"); internal(trace) })?;
+    tokio::fs::write(&sig_path, &sig).await.map_err(|e| { tracing::error!(error = %e, "写入 OIDC 验签签名失败"); internal(trace) })?;
     let out = Command::new("openssl").args(["dgst", "-sha256", "-verify", pem_path.to_string_lossy().as_ref(), "-signature", sig_path.to_string_lossy().as_ref(), msg_path.to_string_lossy().as_ref()]).output().await;
-    let _ = tokio::fs::remove_file(&pem_path); let _ = tokio::fs::remove_file(&msg_path); let _ = tokio::fs::remove_file(&sig_path);
+    for p in [&pem_path, &msg_path, &sig_path] {
+        if let Err(e) = tokio::fs::remove_file(p).await && e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(error = %e, "清理 OIDC 验签临时文件失败");
+        }
+    }
     let verified = matches!(&out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Verified OK"));
     if !verified { return Err(bad_gateway(trace, "id_token 签名校验失败".into())); }
     let claims: Value = serde_json::from_slice(&b64url_decode(parts[1]).ok_or_else(|| bad_gateway(trace, "id_token payload 编码无效".into()))?).map_err(|_| bad_gateway(trace, "id_token payload 无效".into()))?;

@@ -481,7 +481,10 @@ async fn run_compress(state: AppState, id: String, _dataset_id: String, root: Pa
     let now = iso_now();
     let cancelled = job_cancelled(&state, &id).await || flag.load(Ordering::Relaxed);
     let _ = tokio::fs::remove_file(&partial).await;
-    let _ = tokio::fs::remove_file(partial.parent().unwrap_or(&root).join(format!("{}.tmp", partial.file_name().unwrap_or_default().to_string_lossy())));
+    let tmp_cleanup = partial.parent().unwrap_or(&root).join(format!("{}.tmp", partial.file_name().unwrap_or_default().to_string_lossy()));
+    if let Err(e) = tokio::fs::remove_file(&tmp_cleanup).await && e.kind() != std::io::ErrorKind::NotFound {
+        tracing::warn!(path = %tmp_cleanup.display(), error = %e, "清理压缩临时文件失败");
+    }
     match result {
         Ok(()) if cancelled => { let _ = sqlx::query("UPDATE archive_jobs SET state = 'cancelled', completed_at = ?, updated_at = ? WHERE id = ?").bind(&now).bind(&now).bind(&id).execute(&state.pool).await; }
         Ok(()) => { let _ = sqlx::query("UPDATE archive_jobs SET state = 'completed', progress_pct = 100, processed_bytes = total_bytes, speed_bps = 0, output_path = ?, completed_at = ?, updated_at = ? WHERE id = ?").bind(&dest_rel).bind(&now).bind(&now).bind(&id).execute(&state.pool).await; }

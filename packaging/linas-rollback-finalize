@@ -24,7 +24,7 @@ DB=/system-data/linas.db
 rm -f "${DB}-wal" "${DB}-shm"
 cp -f "$SNAP" "${DB}.restore.tmp"
 chown 985:985 "${DB}.restore.tmp" 2>/dev/null || true
-chmod 0600 "${DB}.restore.tmp"
+chmod 0640 "${DB}.restore.tmp"
 mv -f "${DB}.restore.tmp" "$DB"
 sync
 rm -f "$PENDING"

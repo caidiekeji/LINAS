@@ -508,7 +508,7 @@
   // ================= 计划任务 =================
   define('tasks', '计划任务', '定时任务的创建、编辑、运行与输出清理；Shell 任务入口见“能力与治理 → 计划任务（Shell）”。', [
     { label:'任务列表', render: async el => {
-      const r = await S('/system/tasks',{items:[]}); const rows = R(r).map(t=>[E(t.name),E(t.action||'-'),`<span class="code">${E(t.schedule||t.cron||'-')}</span>`,t.enabled?tag('启用','ok'):tag('停用','warn'),t.last_run_at?fmtDate(t.last_run_at):'从未',`<div class="row-actions">${B('立即运行','pgAct(\'POST\',\'/system/tasks/'+encodeURIComponent(t.id)+'/run\',{},\'立即在后台运行该任务？\',\'任务已启动\')')}${B('删除','pgAct(\'DELETE\',\'/system/tasks/'+encodeURIComponent(t.id)+'\',null,\'删除该计划任务？\',\'已删除\')','sm danger')}</div>`]);
+      const r = await S('/system/tasks',{items:[]}); const rows = R(r).map(t=>{ const runBtn = t.action==='shell' ? B('立即运行','linasRunShellTask('+js(String(t.id))+','+js((t.payload&&t.payload.run_as)||'owner')+')') : B('立即运行','pgAct(\'POST\',\'/system/tasks/'+encodeURIComponent(t.id)+'/run\',{},\'立即在后台运行该任务？\',\'任务已启动\')'); return [E(t.name),E(t.action||'-'),`<span class="code">${E(t.schedule||t.cron||'-')}</span>`,t.enabled?tag('启用','ok'):tag('停用','warn'),t.last_run_at?fmtDate(t.last_run_at):'从未',`<div class="row-actions">${runBtn}${B('删除','pgAct(\'DELETE\',\'/system/tasks/'+encodeURIComponent(t.id)+'\',null,\'删除该计划任务？\',\'已删除\')','sm danger')}</div>`]; });
       el.innerHTML = `<div class="card"><div class="toolbar"><h3>计划任务</h3>${B('新建任务','pgCreateTask()','primary')}${B('打开 Shell 任务页','openView(\'gaps\',\'shell-tasks\')')}</div>${table(['名称','动作','Cron','状态','最近运行','操作'],rows,'暂无计划任务')}</div>`;
     }}
   ]);

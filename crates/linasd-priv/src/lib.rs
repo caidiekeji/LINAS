@@ -1,10 +1,12 @@
 use std::{
+    ffi::{CStr, CString},
     fs,
     io::Write,
     net::IpAddr,
-    os::unix::fs::{PermissionsExt, symlink},
-    path::{Path, PathBuf},
-    sync::Arc,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::unix::fs::{FileTypeExt, PermissionsExt, symlink},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::Duration,
 };
 
@@ -23,6 +25,7 @@ pub struct PrivConfig {
     pub root: PathBuf,
     pub zoneinfo_dir: PathBuf,
     pub allowed_uid: u32,
+    pub media_uids: Vec<u32>,
     pub chrony_conf_dir: PathBuf,
     pub chronyc_path: PathBuf,
     pub systemctl_path: PathBuf,
@@ -51,10 +54,23 @@ impl PrivConfig {
         let systemctl_path = env_path("LINAS_PRIV_SYSTEMCTL", "/usr/bin/systemctl");
         let date_path = env_path("LINAS_PRIV_DATE", "/usr/bin/date");
         let hwclock_path = env_path("LINAS_PRIV_HWCLOCK", "/usr/sbin/hwclock");
+        let media_uids = match std::env::var("LINAS_PRIV_MEDIA_UIDS") {
+            Ok(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse::<u32>().map_err(|_| PrivError::InvalidArgument("LINAS_PRIV_MEDIA_UIDS 包含无效 UID".into())))
+                .collect::<Result<Vec<_>, _>>()?,
+            Err(_) => ["linas-cinema", "linas-photos", "linas-music"]
+                .iter()
+                .filter_map(|name| lookup_uid(&root.join("etc/passwd"), name).ok())
+                .collect(),
+        };
         Ok(Self {
             root,
             zoneinfo_dir,
             allowed_uid,
+            media_uids,
             chrony_conf_dir,
             chronyc_path,
             systemctl_path,
@@ -134,14 +150,263 @@ const ALLOWED_PROGRAMS: &[&str] = &[
 const WRITE_PREFIXES: &[&str] = &[
     "/etc/linas/", "/etc/nut/", "/etc/netatalk/", "/etc/systemd/network/", "/etc/nginx/", "/etc/samba/linas/",
     "/etc/exports.d/", "/etc/wireguard/", "/etc/ssh/sshd_config.d/", "/etc/ssh/authorized_keys.d/", "/etc/nftables.conf",
-    "/etc/systemd/system/", "/run/linas/", "/etc/sudoers.d/", "/usr/local/share/linas/",
-    "/etc/sysctl.d/", "/var/lib/linas-samba/", "/etc/minidlna.conf", "/etc/target/", "/etc/mdadm/",
+    "/etc/systemd/system/", "/run/linas/",
+    "/etc/sysctl.d/", "/var/lib/linas-samba/", "/etc/minidlna.conf", "/etc/mdadm/",
     "/etc/letsencrypt/", "/var/www/linas-acme/", "/etc/wpa_supplicant/",
     "/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/etc/systemd/resolved.conf.d/", "/etc/nfs.conf.d/",
     "/sys/class/enclosure/",
     "/sys/bus/pci/devices/",
     "/sys/bus/pci/drivers/vfio-pci/",
 ];
+
+// 更新验签信任锚与特权库目录禁止由通用写文件接口触碰。
+fn is_protected_write_target(path: &str) -> bool {
+    path == "/etc/linas/update.pub"
+        || path.starts_with("/usr/lib/linas/")
+        || path.starts_with("/etc/sudoers")
+}
+
+fn validate_dd_args(args: &[String]) -> Result<(), PrivError> {
+    validate_dd_args_with_root(args, Path::new("/system-data/updates"))
+}
+
+fn validate_dd_args_with_root(args: &[String], update_root: &Path) -> Result<(), PrivError> {
+    if args.is_empty() || args.len() > 24 {
+        return Err(PrivError::InvalidArgument("dd 参数数量不合法".into()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for arg in args {
+        let (key, value) = arg.split_once('=').ok_or_else(|| PrivError::InvalidArgument(format!("dd 参数必须使用 key=value 格式: {arg}")))?;
+        if !seen.insert(key) || value.is_empty() {
+            return Err(PrivError::InvalidArgument(format!("dd 参数重复或值为空: {key}")));
+        }
+        match key {
+            "if" | "of" => {
+                if value.contains('\0') || value.contains("..") || !value.starts_with('/') {
+                    return Err(PrivError::InvalidArgument("dd 输入输出路径不合法".into()));
+                }
+            }
+            "bs" | "count" | "skip" | "seek" => {
+                let digits = value.strip_suffix(['K', 'M', 'G']).unwrap_or(value);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(PrivError::InvalidArgument(format!("dd {key} 必须是正整数")));
+                }
+                let n: u64 = digits.parse().map_err(|_| PrivError::InvalidArgument(format!("dd {key} 超出范围")))?;
+                if (key == "bs" || key == "count") && n == 0 {
+                    return Err(PrivError::InvalidArgument(format!("dd {key} 必须大于 0")));
+                }
+                if key == "bs" && n > 1_073_741_824 {
+                    return Err(PrivError::InvalidArgument(format!("dd {key} 超出允许范围")));
+                }
+            }
+            "status" => {
+                if !matches!(value, "none" | "progress" | "noxfer") {
+                    return Err(PrivError::InvalidArgument("dd status 参数不合法".into()));
+                }
+            }
+            "conv" | "iflag" | "oflag" => {
+                for flag in value.split(',') {
+                    if !matches!(flag, "fsync" | "sync" | "notrunc" | "direct" | "count_bytes" | "fullblock" | "sparse" | "nocache") {
+                        return Err(PrivError::InvalidArgument(format!("dd 标志不允许: {flag}")));
+                    }
+                }
+            }
+            _ => return Err(PrivError::InvalidArgument(format!("不允许的 dd 参数: {key}"))),
+        }
+    }
+    let get = |k: &str| args.iter().find_map(|a| a.strip_prefix(&format!("{k}=")));
+    let input = get("if").ok_or_else(|| PrivError::InvalidArgument("dd 缺少 if= 输入".into()))?;
+    let input_ok = if input == "/dev/zero" {
+        true
+    } else if let Ok(meta) = fs::metadata(input) {
+        if meta.file_type().is_block_device() {
+            true
+        } else if meta.is_file() && !fs::symlink_metadata(input).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+            let canonical = fs::canonicalize(input).map_err(|_| PrivError::InvalidArgument("dd 输入路径无法解析".into()))?;
+            let root_canon = fs::canonicalize(update_root).unwrap_or_else(|_| update_root.to_path_buf());
+            canonical.starts_with(&root_canon)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !input_ok {
+        return Err(PrivError::InvalidArgument("dd if= 仅允许 /dev/zero、块设备或系统更新目录内的普通镜像文件".into()));
+    }
+    if let Some(output) = get("of") {
+        let output_ok = output == "/dev/null"
+            || fs::metadata(output).map(|m| m.file_type().is_block_device()).unwrap_or(false);
+        if !output_ok {
+            return Err(PrivError::InvalidArgument("dd of= 仅允许块设备或 /dev/null，禁止覆盖普通文件".into()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_openssl_args(args: &[String]) -> Result<(), PrivError> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    if !matches!(sub, "x509" | "pkey" | "pkeyutl" | "dgst") {
+        return Err(PrivError::InvalidArgument("openssl 子命令不在允许范围".into()));
+    }
+    if sub == "pkeyutl" && (!args.iter().any(|a| a == "-verify") || args.iter().any(|a| a == "-sign")) {
+        return Err(PrivError::InvalidArgument("openssl pkeyutl 仅允许 -verify 验签".into()));
+    }
+    if sub == "dgst" && !args.iter().any(|a| a == "-verify") {
+        return Err(PrivError::InvalidArgument("openssl dgst 仅允许 -verify 校验".into()));
+    }
+    for arg in args {
+        if matches!(arg.as_str(), "-out" | "-keyout" | "-CAout" | "-config" | "-engine")
+            || arg.starts_with("-provider") || arg.starts_with("-engine")
+        {
+            return Err(PrivError::InvalidArgument(format!("openssl 禁止参数: {arg}")));
+        }
+    }
+    Ok(())
+}
+
+fn valid_url_arg(value: &str, allow_smtp: bool) -> bool {
+    if value.len() > 2048 || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let rest = if let Some(r) = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://")) {
+        r
+    } else if allow_smtp {
+        value.strip_prefix("smtps://").or_else(|| value.strip_prefix("smtp://")).unwrap_or("")
+    } else {
+        ""
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    !authority.is_empty() && !authority.starts_with('.') && !authority.starts_with('-')
+}
+
+fn valid_curl_local_file(path: &str, filename_prefixes: &[&str]) -> bool {
+    if !path.starts_with("/run/linas/") || path.contains("..") || path.contains('\0') {
+        return false;
+    }
+    let name = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if !filename_prefixes.iter().any(|p| name.starts_with(p)) {
+        return false;
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    meta.is_file() && !meta.file_type().is_symlink()
+}
+
+fn validate_curl_args(args: &[String], stdin: Option<&str>) -> Result<(), PrivError> {
+    // 先把短选项归一化为长选项，统一走单套规则，避免 -o / --output 双路径漂移。
+    let mut norm = Vec::with_capacity(args.len());
+    for arg in args {
+        let mapped = match arg.as_str() {
+            "-w" => Some("--write-out"), "-o" => Some("--output"), "-X" => Some("--request"),
+            "-H" => Some("--header"), "-d" => Some("--data"), "-T" => Some("--upload-file"),
+            "-K" => Some("--config"), "-s" | "-S" | "-f" | "-4" => Some("--short-flag"),
+            _ => None,
+        };
+        if let Some(m) = mapped {
+            norm.push(m.to_string());
+        } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2
+            && arg[1..].chars().all(|c| matches!(c, 's' | 'S' | 'f' | '4'))
+        {
+            norm.push("--short-flag".to_string());
+        } else {
+            norm.push(arg.clone());
+        }
+    }
+
+    let mut i = 0;
+    let mut saw_url = false;
+    let smtp_mode = norm.iter().any(|a| a == "--mail-from");
+    while i < norm.len() {
+        let arg = norm[i].as_str();
+        if arg == "--short-flag" || matches!(arg, "--fail" | "--fail-with-body" | "--ssl-reqd") {
+            i += 1;
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            if !valid_url_arg(arg, smtp_mode) {
+                return Err(PrivError::InvalidArgument("curl URL 仅允许合法的 http/https（SMTP 仅 smtp/smtps）地址".into()));
+            }
+            saw_url = true;
+            i += 1;
+            continue;
+        }
+        if !arg.starts_with("--") {
+            return Err(PrivError::InvalidArgument(format!("禁止的 curl 短参数: {arg}")));
+        }
+        i += 1;
+        let value = norm.get(i).map(String::as_str).ok_or_else(|| PrivError::InvalidArgument(format!("curl 参数缺少值: {arg}")))?;
+        match arg {
+            "--url" => {
+                if !valid_url_arg(value, smtp_mode) {
+                    return Err(PrivError::InvalidArgument("curl --url 地址不合法".into()));
+                }
+                saw_url = true;
+            }
+            "--max-time" | "--connect-timeout" => {
+                let n: u64 = value.parse().map_err(|_| PrivError::InvalidArgument("curl 超时必须是整数秒".into()))?;
+                if !(1..=300).contains(&n) { return Err(PrivError::InvalidArgument("curl 超时必须在 1–300 秒".into())); }
+            }
+            "--write-out" => {
+                if value.len() > 256 || value.contains('\0') || value.contains('\r') { return Err(PrivError::InvalidArgument("curl -w 内容不合法".into())); }
+            }
+            "--output" => {
+                if value != "/dev/null" { return Err(PrivError::InvalidArgument("curl --output 仅允许 /dev/null".into())); }
+            }
+            "--request" => {
+                if !matches!(value, "GET" | "POST" | "PUT" | "HEAD" | "OPTIONS" | "DELETE" | "PROPFIND") { return Err(PrivError::InvalidArgument("curl HTTP 方法不合法".into())); }
+            }
+            "--header" => {
+                if value.len() > 1024 || value.contains(['\r', '\n', '\0']) || !value.contains(':') { return Err(PrivError::InvalidArgument("curl 请求头包含非法字符".into())); }
+            }
+            "--data" | "--data-raw" => {
+                if value.starts_with('@') { return Err(PrivError::InvalidArgument("curl --data 禁止从本地文件读取".into())); }
+            }
+            "--data-binary" => {
+                if value.starts_with('@') && value != "@-" && !valid_curl_local_file(&value[1..], &["notify-", "mail-"]) {
+                    return Err(PrivError::InvalidArgument("curl --data-binary 文件路径不在允许范围".into()));
+                }
+            }
+            "--upload-file" => {
+                if !valid_curl_local_file(value, &["mail-"]) { return Err(PrivError::InvalidArgument("curl --upload-file 文件路径不在允许范围".into())); }
+            }
+            "--config" => {
+                let text = stdin.unwrap_or("");
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                if value != "-" || lines.len() != 1 || !lines[0].starts_with("user = \"") || !lines[0].ends_with('"') || text.contains('\0') {
+                    return Err(PrivError::InvalidArgument("curl --config 仅允许标准输入中的单行 user 凭据".into()));
+                }
+            }
+            "--user" => {
+                if value.len() > 512 || value.contains(['\r', '\n', '\0']) { return Err(PrivError::InvalidArgument("curl --user 不合法".into())); }
+            }
+            "--mail-from" | "--mail-rcpt" => {
+                if value.contains(['\r', '\n', '\0', ' ']) || !value.contains('@') { return Err(PrivError::InvalidArgument("curl 邮件地址不合法".into())); }
+            }
+            "--resolve" => {
+                let parts: Vec<&str> = value.split(':').collect();
+                if parts.len() < 3 || parts[0].is_empty() || parts[1].parse::<u16>().is_err() || value.chars().any(|c| c.is_whitespace()) {
+                    return Err(PrivError::InvalidArgument("curl --resolve 参数不合法".into()));
+                }
+            }
+            _ => return Err(PrivError::InvalidArgument(format!("禁止的 curl 选项: {arg}"))),
+        }
+        i += 1;
+    }
+    if !saw_url { return Err(PrivError::InvalidArgument("curl 缺少目标 URL".into())); }
+    Ok(())
+}
+
+fn validate_program_args(program: &str, args: &[String], stdin: Option<&str>) -> Result<(), PrivError> {
+    match program {
+        "dd" => validate_dd_args(args),
+        "curl" => validate_curl_args(args, stdin),
+        "openssl" => validate_openssl_args(args),
+        _ => Ok(()),
+    }
+}
 
 impl PrivService {
     async fn execute_pipeline(&self, spec_json: &str) -> Result<String, PrivError> {
@@ -162,6 +427,7 @@ impl PrivService {
                 else { st.program == "pv" };
             if !allowed { return Err(PrivError::InvalidArgument(format!("管道阶段 {} 不允许程序 {}", i, st.program))); }
             if st.args.len() > 64 || st.args.iter().any(|a| a.len() > 4096 || a.contains('\0')) { return Err(PrivError::InvalidArgument("管道参数不合法".into())); }
+            if st.program == "dd" { validate_dd_args(&st.args)?; }
         }
         if spec[n - 1].program == "pv" || spec[0].program == "pv" { return Err(PrivError::InvalidArgument("pv 只能位于管道中间".into())); }
         let resolve = |program: &str| -> Result<PathBuf, PrivError> {
@@ -204,7 +470,7 @@ impl PrivService {
             (codes, err_texts)
         };
         let (codes, err_texts) = tokio::time::timeout(Duration::from_secs(6 * 3600), wait_all).await.map_err(|_| PrivError::Dependency("管道执行超时".into()))?;
-        if capture_last { if let Some(mut out) = children[n - 1].stdout.take() { let mut buf = Vec::new(); let _ = out.read_to_end(&mut buf).await; last_stdout = String::from_utf8_lossy(&buf).trim().to_string(); } }
+        if capture_last && let Some(mut out) = children[n - 1].stdout.take() { let mut buf = Vec::new(); let _ = out.read_to_end(&mut buf).await; last_stdout = String::from_utf8_lossy(&buf).trim().to_string(); }
         let ok = codes.iter().all(|c| *c == 0);
         // SSH 的退出码能反映远端结果；pv 可能被上游提前关闭，但上游失败时整体失败。
         let stderr = err_texts.into_iter().enumerate().filter(|(_, s)| !s.trim().is_empty()).map(|(i, s)| format!("[{}] {}", spec[i].program, s.trim())).collect::<Vec<_>>().join("\n");
@@ -223,6 +489,7 @@ impl PrivService {
         if args.len() > 64 || args.iter().any(|arg| arg.len() > 4096 || arg.contains('\0')) {
             return Err(PrivError::InvalidArgument("命令参数不合法".into()));
         }
+        validate_program_args(program, args, stdin)?;
         let candidates = [
             format!("/usr/sbin/{program}"), format!("/usr/bin/{program}"),
             format!("/sbin/{program}"), format!("/bin/{program}"),
@@ -288,9 +555,10 @@ impl PrivService {
                     return Err(PrivError::InvalidArgument("hdparm 仅允许安全擦除命令".into()));
                 }
             }
-            "nvme" => {
-                if args.first().map(String::as_str) != Some("format") { return Err(PrivError::InvalidArgument("nvme 仅允许 format 命令".into())); }
+            "nvme" if args.first().map(String::as_str) != Some("format") => {
+                return Err(PrivError::InvalidArgument("nvme 仅允许 format 命令".into()));
             }
+            "nvme" => {}
             _ => {}
         }
         let exe = ["/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"].iter().map(|p| PathBuf::from(format!("{p}{program}"))).find(|p| p.exists())
@@ -321,7 +589,7 @@ impl PrivService {
             }
             return fs::write(path, content.trim().as_bytes()).map_err(|e| PrivError::Io(format!("写入 {path} 失败: {e}")));
         }
-        if !path.starts_with('/') || path.contains("..") || path.contains('\0')
+        if !path.starts_with('/') || path.contains("..") || path.contains('\0') || is_protected_write_target(path)
             || !WRITE_PREFIXES.iter().any(|prefix| path == prefix.trim_end_matches('/') || path.starts_with(prefix))
         {
             return Err(PrivError::InvalidArgument("写入路径不在允许范围".into()));
@@ -332,12 +600,78 @@ impl PrivService {
         if !matches!(mode, 0o600 | 0o640 | 0o644 | 0o660 | 0o755) {
             return Err(PrivError::InvalidArgument("文件权限模式不合法".into()));
         }
-        let target = self.config.root.join(path.trim_start_matches('/'));
-        if let Ok(meta) = fs::symlink_metadata(&target) && meta.file_type().is_symlink() {
-            return Err(PrivError::InvalidArgument("拒绝写入符号链接".into()));
-        }
-        write_atomic_mode(&target, content.as_bytes(), mode)
+        write_atomic_beneath(&self.config.root, Path::new(path), content.as_bytes(), mode)
             .map_err(|e| PrivError::Io(format!("写入 {path} 失败: {e}")))
+    }
+
+    fn root_target(&self, abs: &str) -> PathBuf {
+        self.config.root.join(abs.trim_start_matches('/'))
+    }
+
+    async fn apply_dlna(
+        &self,
+        enabled: bool,
+        port: u16,
+        entries: &[(String, String)],
+        inotify: bool,
+        friendly_name: &str,
+    ) -> Result<(), PrivError> {
+        if port == 0 || friendly_name.trim().is_empty() || friendly_name.chars().count() > 64 || friendly_name.chars().any(char::is_control) {
+            return Err(PrivError::InvalidArgument("DLNA 名称或端口不合法".into()));
+        }
+        let inotify_text = if inotify { "yes" } else { "no" };
+        let mut content = format!(
+            "# Managed by linasd-priv. Do not edit.\nfriendly_name={friendly_name}\nexpand_wide=yes\ninotify={inotify_text}\nnotify_interval=60\nport={port}\n"
+        );
+        if enabled {
+            if entries.is_empty() || entries.len() > 192 {
+                return Err(PrivError::InvalidArgument("DLNA 媒体目录条目数量必须为 1–192 个".into()));
+            }
+            for (kind, dir) in entries {
+                if !matches!(kind.as_str(), "V" | "P" | "A") {
+                    return Err(PrivError::InvalidArgument("DLNA 媒体类型必须是 V、P 或 A".into()));
+                }
+                let clean = dir.trim_end_matches('/');
+                let valid = clean.len() >= 2 && clean.len() <= 512
+                    && clean.starts_with('/')
+                    && !clean.chars().any(char::is_control)
+                    && Path::new(clean).components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+                if !valid {
+                    return Err(PrivError::InvalidArgument(format!("DLNA 目录路径不合法: {dir}")));
+                }
+                content.push_str(&format!("media_dir={kind},{clean}\n"));
+            }
+        }
+        write_atomic_beneath(&self.config.root, Path::new("/etc/minidlna.conf"), content.as_bytes(), 0o644)
+            .map_err(|e| PrivError::Io(format!("写入 minidlna.conf 失败: {e}")))?;
+        let cache = self.root_target("/var/cache/minidlna/files.db");
+        match fs::remove_file(&cache) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(PrivError::Io(format!("清理 minidlna 索引缓存失败: {e}"))),
+        }
+        let s = &self.config.systemctl_path;
+        if enabled {
+            let (ok, _, stderr) = Self::run(s, &["enable".into(), "minidlna.service".into()], 30).await?;
+            if !ok { return Err(PrivError::Dependency(format!("启用 minidlna 失败: {stderr}"))); }
+            let (ok, _, stderr) = Self::run(s, &["restart".into(), "minidlna.service".into()], 60).await?;
+            if !ok { return Err(PrivError::Dependency(format!("重启 minidlna 失败: {stderr}"))); }
+        } else {
+            let (ok, _, stderr) = Self::run(s, &["disable".into(), "--now".into(), "minidlna.service".into()], 60).await?;
+            if !ok { return Err(PrivError::Dependency(format!("停用 minidlna 失败: {stderr}"))); }
+        }
+        Ok(())
+    }
+
+    async fn get_dlna_status(&self) -> String {
+        match Self::run(&self.config.systemctl_path, &["is-active".into(), "minidlna.service".into()], 10).await {
+            Ok((ok, stdout, _)) => match stdout.trim() {
+                "active" => "active".into(),
+                "inactive" | "failed" | "activating" => stdout.trim().to_string(),
+                _ => if ok { "active".into() } else { "inactive".into() },
+            },
+            Err(_) => "unknown".into(),
+        }
     }
 }
 
@@ -532,7 +866,7 @@ impl PrivService {
                 None,
                 None,
                 None,
-                Some(truncate(&format!("{stdout} {stderr}").trim().to_string(), 300)),
+                Some(truncate(format!("{stdout} {stderr}").trim(), 300)),
             ),
             Err(e) => (false, None, None, None, Some(e.to_string())),
         };
@@ -611,6 +945,15 @@ impl PrivService {
 }
 
 #[derive(Clone)]
+#[derive(Debug, serde::Deserialize, zbus::zvariant::Type)]
+pub struct DlnaConfig {
+    pub enabled: bool,
+    pub port: u16,
+    pub entries: Vec<(String, String)>,
+    pub inotify: bool,
+    pub friendly_name: String,
+}
+
 pub struct PrivInterface {
     service: Arc<PrivService>,
 }
@@ -624,11 +967,7 @@ impl PrivInterface {
 struct AuthorizedCaller;
 
 impl AuthorizedCaller {
-    async fn check(
-        service: &PrivService,
-        connection: &Connection,
-        header: &Header<'_>,
-    ) -> fdo::Result<()> {
+    async fn caller_uid(connection: &Connection, header: &Header<'_>) -> fdo::Result<u32> {
         let sender = header
             .sender()
             .ok_or_else(|| fdo::Error::AccessDenied("缺少调用方身份".into()))?;
@@ -636,16 +975,40 @@ impl AuthorizedCaller {
         let dbus = zbus::fdo::DBusProxy::new(connection)
             .await
             .map_err(|e| fdo::Error::Failed(format!("D-Bus 代理初始化失败: {e}")))?;
-        let uid = dbus
-            .get_connection_unix_user(bus_name)
+        dbus.get_connection_unix_user(bus_name)
             .await
-            .map_err(|e| fdo::Error::AccessDenied(format!("无法校验调用方 UID: {e}")))?;
+            .map_err(|e| fdo::Error::AccessDenied(format!("无法校验调用方 UID: {e}")))
+    }
+
+    async fn check(
+        service: &PrivService,
+        connection: &Connection,
+        header: &Header<'_>,
+    ) -> fdo::Result<()> {
+        let uid = Self::caller_uid(connection, header).await?;
         if uid != service.config.allowed_uid {
             tracing::warn!(caller_uid = uid, allowed_uid = service.config.allowed_uid, "拒绝未授权 D-Bus 调用");
             return Err(fdo::Error::AccessDenied("调用方 UID 未被允许".into()));
         }
         Ok(())
     }
+
+    async fn check_media(
+        service: &PrivService,
+        connection: &Connection,
+        header: &Header<'_>,
+    ) -> fdo::Result<()> {
+        let uid = Self::caller_uid(connection, header).await?;
+        if !media_uid_allowed(&service.config, uid) {
+            tracing::warn!(caller_uid = uid, "拒绝非媒体服务 UID 调用受限 DLNA 接口");
+            return Err(fdo::Error::AccessDenied("调用方不是受信任媒体服务".into()));
+        }
+        Ok(())
+    }
+}
+
+fn media_uid_allowed(config: &PrivConfig, uid: u32) -> bool {
+    uid == config.allowed_uid || config.media_uids.contains(&uid)
 }
 
 #[interface(name = "org.linas.Priv1")]
@@ -780,6 +1143,29 @@ impl PrivInterface {
             .map_err(|e| fdo::Error::Failed(format!("写入任务失败: {e}")))?
             .map_err(Into::into)
     }
+
+    async fn get_dlna_status(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<String> {
+        AuthorizedCaller::check_media(&self.service, connection, &header).await?;
+        Ok(self.service.get_dlna_status().await)
+    }
+
+    async fn apply_dlna(
+        &self,
+        cfg: DlnaConfig,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<()> {
+        AuthorizedCaller::check_media(&self.service, connection, &header).await?;
+        let service = self.service.clone();
+        let guard = service.ops.lock().await;
+        let result = service.apply_dlna(cfg.enabled, cfg.port, &cfg.entries, cfg.inotify, &cfg.friendly_name).await;
+        drop(guard);
+        result.map_err(Into::into)
+    }
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -838,6 +1224,102 @@ fn valid_ntp_hostname(value: &str) -> bool {
         return false;
     }
     labels.last().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+fn cvt_fd(fd: i32) -> std::io::Result<OwnedFd> {
+    if fd < 0 { Err(std::io::Error::last_os_error()) } else {
+        // SAFETY: fd 由上方 open/openat 成功返回且尚未交给其他所有者。
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn open_dir_at(parent: RawFd, name: &CStr) -> std::io::Result<OwnedFd> {
+    // SAFETY: name 以 NUL 结尾，flags 不依赖外部可变状态。
+    cvt_fd(unsafe { libc::openat(parent, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW) })
+}
+
+fn c_string(text: &str) -> std::io::Result<CString> {
+    CString::new(text).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+/// 在 root 目录内逐级以 O_NOFOLLOW 打开目录并在同一目录 fd 中原子替换目标，防止父目录或目标符号链接逃逸。
+fn write_atomic_beneath(root: &Path, abs_target: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let rel = abs_target.strip_prefix("/").map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(s) => parts.push(s.to_os_string()),
+            _ => return Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+        }
+    }
+    let file_name = parts.pop().ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let name_c = c_string(&file_name.to_string_lossy())?;
+    let root_c = c_string(&root.as_os_str().to_string_lossy())?;
+    // SAFETY: root_c 是有效 NUL 结尾路径。
+    let root_fd = cvt_fd(unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW) })?;
+    let mut dir = root_fd;
+    for part in &parts {
+        let comp = c_string(&part.to_string_lossy())?;
+        let next = match open_dir_at(dir.as_raw_fd(), &comp) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                // SAFETY: dir 为已打开的目录 fd，comp 为单级目录名。
+                let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), comp.as_ptr(), 0o755) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                    return Err(std::io::Error::last_os_error());
+                }
+                open_dir_at(dir.as_raw_fd(), &comp)?
+            }
+            Err(e) => return Err(e),
+        };
+        dir = next;
+    }
+
+    // SAFETY: fstatat 目标缓冲有效，仅读取元数据。
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 {
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK || kind != libc::S_IFREG {
+            return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+        }
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) { return Err(err); }
+    }
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_c = c_string(&format!(".linas.tmp.{}.{}", std::process::id(), seq))?;
+    // SAFETY: 在已锁定的目标父目录内创建唯一临时文件。
+    let tmp_fd = cvt_fd(unsafe {
+        libc::openat(dir.as_raw_fd(), tmp_c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW, mode)
+    })?;
+    let mut file = fs::File::from(tmp_fd);
+    let write_result = (|| -> std::io::Result<()> {
+        file.write_all(content)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_result {
+        // SAFETY: tmp_c 位于 dir 目录内。
+        unsafe { libc::unlinkat(dir.as_raw_fd(), tmp_c.as_ptr(), 0) };
+        return Err(e);
+    }
+    // SAFETY: renameat 原子替换目录项本身，不解引用目标符号链接。
+    let rc = unsafe { libc::renameat(dir.as_raw_fd(), tmp_c.as_ptr(), dir.as_raw_fd(), name_c.as_ptr()) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: 仅清理刚创建的临时文件。
+        unsafe { libc::unlinkat(dir.as_raw_fd(), tmp_c.as_ptr(), 0) };
+        return Err(err);
+    }
+    // SAFETY: dir 是已打开的目录 fd。
+    unsafe { libc::fsync(dir.as_raw_fd()) };
+    Ok(())
 }
 
 fn write_atomic_mode(target: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
@@ -952,6 +1434,7 @@ mod tests {
             root,
             zoneinfo_dir: PathBuf::from("/usr/share/zoneinfo"),
             allowed_uid: unsafe { libc::getuid() },
+            media_uids: vec![4242, 4243],
             chronyc_path: PathBuf::from("/usr/bin/chronyc"),
             systemctl_path: PathBuf::from("/usr/bin/systemctl"),
             date_path: PathBuf::from("/usr/bin/date"),
@@ -1004,5 +1487,102 @@ mod tests {
         assert_eq!(ref_time.as_deref(), Some("Mon Dec 21 08:00:00 2026"));
         let sources = "MS Name/IP address         Stratum Poll Reach LastRx Last sample\n===============================================================================\n^* 192.0.2.1  2 6 377 10 +1ms\n^? 192.0.2.2  0 6 0 - +0ns\n";
         assert_eq!(parse_sources(sources), (2, 1));
+    }
+
+    #[test]
+    fn write_file_blocks_parent_symlink_and_protected_pubkey() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("etc/linas")).unwrap();
+        symlink(outside.path(), dir.path().join("etc/linas/linkdir")).unwrap();
+        let service = PrivService::new(config(dir.path().to_path_buf()));
+
+        assert!(service.write_privileged_file("/etc/linas/linkdir/escape.conf", "x", 0o644).is_err());
+        assert!(!outside.path().join("escape.conf").exists());
+
+        let target_link = dir.path().join("etc/linas/target.conf");
+        symlink(outside.path().join("victim"), &target_link).unwrap();
+        assert!(service.write_privileged_file("/etc/linas/target.conf", "x", 0o644).is_err());
+        assert!(!outside.path().join("victim").exists());
+
+        assert!(service.write_privileged_file("/etc/linas/update.pub", "evil", 0o644).is_err());
+        assert!(service.write_privileged_file("/etc/sudoers.d/linas", "x ALL=(ALL) NOPASSWD:ALL", 0o600).is_err());
+        assert!(service.write_privileged_file("/etc/linas/normal.conf", "ok=1\n", 0o600).is_ok());
+        assert_eq!(fs::read_to_string(dir.path().join("etc/linas/normal.conf")).unwrap(), "ok=1\n");
+    }
+
+    #[test]
+    fn dd_args_block_regular_file_overwrite_and_shadow_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let update_root = dir.path().join("updates");
+        fs::create_dir_all(&update_root).unwrap();
+        let image = update_root.join("rootfs.img");
+        fs::write(&image, b"image").unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert!(validate_dd_args_with_root(&args(&["if=/dev/zero", &format!("of={}", victim.display())]), &update_root).is_err());
+        assert!(validate_dd_args_with_root(&args(&["if=/etc/shadow", "of=/dev/null"]), &update_root).is_err());
+        assert!(validate_dd_args_with_root(&args(&["if", "/dev/zero", "of=/dev/null"]), &update_root).is_err());
+        assert!(validate_dd_args_with_root(&args(&["if=/dev/zero", "of=/dev/null", "iflag=direct", "bs=4096", "count=1"]), &update_root).is_ok());
+        assert!(validate_dd_args_with_root(&args(&[&format!("if={}", image.display()), "of=/dev/null", "bs=64M"]), &update_root).is_ok());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    #[test]
+    fn curl_and_openssl_validators_block_file_and_code_primitives() {
+        let s = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(validate_curl_args(&s(&["-sS", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST", "-H", "Content-Type: application/json", "-d", "{\"a\":1}", "https://example.com/hook"]), None).is_ok());
+        for bad in [
+            vec!["-s", "-o", "/etc/cron.d/evil", "https://example.com"],
+            vec!["-K", "/etc/passwd", "https://example.com"],
+            vec!["--trace", "/tmp/trace", "https://example.com"],
+            vec!["-T", "/etc/shadow", "smtp://smtp.example.com"],
+            vec!["--data-binary", "@/etc/shadow", "https://example.com"],
+            vec!["-H", "X-Test: a\r\nX-Evil: 1", "https://example.com"],
+            vec!["file:///etc/shadow"],
+            vec!["--data-urlencode", "x@/etc/shadow", "https://example.com"],
+        ] {
+            assert!(validate_curl_args(&s(&bad), None).is_err(), "curl must reject {bad:?}");
+        }
+        assert!(validate_curl_args(&s(&["-sS", "-K", "-", "https://registry.example.com/v2/"]), Some("user = \"u:p\"\n")).is_ok());
+        assert!(validate_curl_args(&s(&["-sS", "-K", "-", "https://registry.example.com/v2/"]), Some("output = \"/tmp/x\"\n")).is_err());
+
+        assert!(validate_openssl_args(&s(&["x509", "-in", "/etc/nginx/tls/linas.crt", "-noout", "-enddate"])).is_ok());
+        assert!(validate_openssl_args(&s(&["pkeyutl", "-verify", "-pubin", "-inkey", "/pub", "-rawin", "-in", "/m", "-sigfile", "/s"])).is_ok());
+        assert!(validate_openssl_args(&s(&["dgst", "-sha256", "-sign", "/root/key.pem"])).is_err());
+        assert!(validate_openssl_args(&s(&["x509", "-in", "/c", "-out", "/usr/lib/linas/update.pub"])).is_err());
+        assert!(validate_openssl_args(&s(&["pkeyutl", "-provider", "/tmp/evil.so", "-verify"])).is_err());
+    }
+
+    #[test]
+    fn dlna_config_dbus_signature_matches_tuple_body() {
+        use zbus::zvariant::Type;
+        assert_eq!(DlnaConfig::SIGNATURE, <(bool, u16, Vec<(String, String)>, bool, String)>::SIGNATURE);
+    }
+
+    #[tokio::test]
+    async fn dlna_apply_validates_and_media_uid_scope_is_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("etc")).unwrap();
+        fs::create_dir_all(dir.path().join("bin")).unwrap();
+        let script = dir.path().join("bin/fake-systemctl");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = config(dir.path().to_path_buf());
+        cfg.systemctl_path = script;
+        assert!(media_uid_allowed(&cfg, cfg.allowed_uid));
+        assert!(media_uid_allowed(&cfg, 4242));
+        assert!(!media_uid_allowed(&cfg, 999999));
+        let service = PrivService::new(cfg);
+        service.apply_dlna(true, 8200, &[("V".into(), "/srv/movies".into())], true, "LINAS NAS").await.unwrap();
+        let conf = fs::read_to_string(dir.path().join("etc/minidlna.conf")).unwrap();
+        assert!(conf.contains("media_dir=V,/srv/movies\n"));
+        assert!(!conf.contains(".."));
+
+        assert!(service.apply_dlna(true, 8200, &[("V".into(), "/srv/../../etc/passwd".into())], true, "Bad").await.is_err());
+        assert_eq!(fs::read_to_string(dir.path().join("etc/minidlna.conf")).unwrap(), conf);
+        service.apply_dlna(false, 8200, &[], true, "LINAS NAS").await.unwrap();
     }
 }

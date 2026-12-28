@@ -84,7 +84,7 @@ pub async fn overview(State(state): State<AppState>, Extension(req): Extension<R
         "hostname": hostname, "interfaces": interfaces,
         "dns": resolv.lines().filter_map(|l| l.strip_prefix("nameserver ").map(str::trim)).collect::<Vec<_>>(),
         "ip_forward": read_trim("/proc/sys/net/ipv4/ip_forward") == "1",
-        "firewall_enabled": tokio::fs::metadata("/etc/nftables.conf").await.is_ok(),
+        "firewall_enabled": priv_exec(&state, "nft", &["list".into(), "chain".into(), "inet".into(), "linas".into(), "input".into()], None, trace).await.map(|o| o.ok && o.stdout.contains("policy drop")).unwrap_or(false),
     })))
 }
 
@@ -299,7 +299,8 @@ async fn render_firewall_inner(state: &AppState, trace: &str) -> ApiResult<Strin
     let (http_port, https_port) = management_ports();
     let app_ports = MEDIA_APP_PORTS.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
     // 用户规则必须排在默认服务放行规则之前；否则封禁/拒绝管理端口的规则不会命中。
-    let mut conf = String::from("#!/usr/sbin/nft -f\n# Managed by LINAS. Do not edit.\nflush ruleset\n\ntable inet linas {\n    chain input {\n        type filter hook input priority 0; policy drop;\n        iif lo accept\n");
+    // 单事务 add+delete 后重建 inet linas，兼容 nftables 1.0/1.1，绝不 flush ruleset。
+    let mut conf = String::from("#!/usr/sbin/nft -f\n# Managed by LINAS. Do not edit.\nadd table inet linas\ndelete table inet linas\n\ntable inet linas {\n    chain input {\n        type filter hook input priority 0; policy drop;\n        iif lo accept\n");
     let mut prerouting = String::new();
     let mut postrouting = String::new();
     for row in rules {
@@ -315,7 +316,7 @@ async fn render_firewall_inner(state: &AppState, trace: &str) -> ApiResult<Strin
         conf.push_str(&format!("        {fam_prefix}{} {action}\n", parts.join(" ")));
     }
     let mgmt_ports = format!("tcp dport {{ 22, {http_port}, {https_port}, {app_ports} }}");
-    conf.push_str("        ct state established,related accept\n        ip protocol icmp accept\n        ip6 nexthdr icmpv6 accept\n");
+    conf.push_str("        ct state established,related accept\n        ct state invalid drop\n        ip protocol icmp accept\n        meta l4proto ipv6-icmp accept\n");
     // F-48：DLNA 的外部客户端按白名单 CIDR 过滤（SSDP 发现 UDP 1900 + 媒体 HTTP 端口）。
     let dlna = get_setting(&state.pool, "media.dlna").await.unwrap_or(Value::Null);
     if dlna["enabled"].as_bool() == Some(true) {
@@ -345,22 +346,80 @@ async fn render_firewall_inner(state: &AppState, trace: &str) -> ApiResult<Strin
         if !v6.is_empty() { conf.push_str(&format!("        ip6 saddr {{ {} }} {mgmt_ports} accept\n", v6.join(", "))); }
         if v4.is_empty() && v6.is_empty() { conf.push_str("        # 管理来源白名单为空：管理端口默认拒绝所有来源\n"); }
     }
+    conf.push_str(&data_service_firewall_rules(state).await);
     conf.push_str("        udp dport 68 accept\n");
-    conf.push_str("    }\n    chain forward {\n        type filter hook forward priority 0; policy drop;\n        ct state established,related accept\n        iif lo accept\n        oif lo accept\n");
+    // 转发链 policy accept 不跨基础链覆盖 Docker/libvirt 的 drop 规则，同时避免 DNAT 后内部端口被误判拦截。
+    conf.push_str("    }\n    chain forward {\n        type filter hook forward priority 0; policy accept;\n    }\n");
     if !forwards.is_empty() {
         for row in &forwards {
+            // inet 族 NAT 必须带地址族限定（dnat ip to），且 IP 必须解析为合法 IPv4 才写入配置，防止历史脏数据破坏整表语法。
+            let Ok(ip4) = row_str(row, "internal_ip").parse::<std::net::Ipv4Addr>() else { continue };
             let proto = row_str(row, "protocol"); let p = proto_option(&proto).unwrap_or("tcp");
             let ext = row.try_get::<i64, _>("external_port").unwrap_or(0);
-            prerouting.push_str(&format!("        iifname != \"lo\" {p} dport {ext} dnat to {}:{}\n", row_str(row, "internal_ip"), row.try_get::<i64, _>("internal_port").unwrap_or(0)));
-            conf.push_str(&format!("        {p} dport {ext} accept\n"));
-            postrouting.push_str(&format!("        ip daddr {} {p} dport {} masquerade\n", row_str(row, "internal_ip"), row.try_get::<i64, _>("internal_port").unwrap_or(0)));
+            let int_port = row.try_get::<i64, _>("internal_port").unwrap_or(0);
+            prerouting.push_str(&format!("        iifname != \"lo\" {p} dport {ext} dnat ip to {ip4}:{int_port}\n"));
+            postrouting.push_str(&format!("        ip daddr {ip4} {p} dport {int_port} masquerade\n"));
         }
-        conf.push_str(&format!("    }}\n    chain prerouting {{\n        type nat hook prerouting priority dstnat; policy accept;\n{prerouting}    }}\n    chain postrouting {{\n        type nat hook postrouting priority srcnat; policy accept;\n{postrouting}    }}\n"));
-    } else {
-        conf.push_str("    }\n");
+        conf.push_str(&format!("    chain prerouting {{\n        type nat hook prerouting priority dstnat; policy accept;\n{prerouting}    }}\n    chain postrouting {{\n        type nat hook postrouting priority srcnat; policy accept;\n{postrouting}    }}\n"));
     }
     conf.push_str("}\n");
     Ok(conf)
+}
+
+const PRIVATE_V4_CIDRS: &[&str] = &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"];
+const PRIVATE_V6_CIDRS: &[&str] = &["fc00::/7", "fe80::/10"];
+
+fn push_scoped_tcp(conf: &mut String, v4: &[String], v6: &[String], port: u16, comment: &str) {
+    conf.push_str(&format!("        # {comment}\n"));
+    if !v4.is_empty() { conf.push_str(&format!("        ip saddr {{ {} }} tcp dport {port} accept\n", v4.join(", "))); }
+    if !v6.is_empty() { conf.push_str(&format!("        ip6 saddr {{ {} }} tcp dport {port} accept\n", v6.join(", "))); }
+}
+
+async fn data_service_firewall_rules(state: &AppState) -> String {
+    let load = |key: &'static str| {
+        let pool = state.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT value_json FROM protocol_settings WHERE key = ?")
+                .bind(key).fetch_optional(&pool).await.ok().flatten()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null)
+        }
+    };
+    let smb = load("smb").await;
+    let smb_enabled = smb["enabled"].as_bool().unwrap_or(true);
+    let smb_disc = smb["network_discovery"].as_bool().unwrap_or(true);
+    let nfs = load("nfs").await;
+    let nfs_enabled = nfs["enabled"].as_bool().unwrap_or(false);
+    let nfs_v3 = nfs["nfsv3"].as_bool().unwrap_or(false);
+    let iscsi_enabled = get_setting(&state.pool, "iscsi.service_enabled").await.and_then(|v| v.as_bool()).unwrap_or(true);
+
+    let pv4: Vec<String> = PRIVATE_V4_CIDRS.iter().map(|s| s.to_string()).collect();
+    let pv6: Vec<String> = PRIVATE_V6_CIDRS.iter().map(|s| s.to_string()).collect();
+    let mut conf = String::new();
+    if smb_enabled {
+        push_scoped_tcp(&mut conf, &pv4, &pv6, 445, "SMB 文件共享（私网）");
+        if smb_disc {
+            if !pv4.is_empty() { conf.push_str(&format!("        ip saddr {{ {} }} udp dport 5353 accept\n", pv4.join(", "))); }
+            if !pv6.is_empty() { conf.push_str(&format!("        ip6 saddr {{ {} }} udp dport 5353 accept\n", pv6.join(", "))); }
+        }
+    }
+    if nfs_enabled {
+        let custom: Vec<String> = nfs["allowed_cidrs"].as_array().into_iter().flatten()
+            .filter_map(|v| v.as_str()).map(str::trim).filter(|c| valid_client_cidr(c)).map(str::to_string).collect();
+        let nv4: Vec<String> = if custom.is_empty() { pv4.clone() } else { custom.iter().filter(|c| !c.contains(':')).cloned().collect() };
+        let nv6: Vec<String> = if custom.is_empty() { pv6.clone() } else { custom.iter().filter(|c| c.contains(':')).cloned().collect() };
+        push_scoped_tcp(&mut conf, &nv4, &nv6, 2049, "NFS 文件共享（限定来源）");
+        if !nv4.is_empty() { conf.push_str(&format!("        ip saddr {{ {} }} udp dport 2049 accept\n", nv4.join(", "))); }
+        if !nv6.is_empty() { conf.push_str(&format!("        ip6 saddr {{ {} }} udp dport 2049 accept\n", nv6.join(", "))); }
+        if nfs_v3 {
+            push_scoped_tcp(&mut conf, &nv4, &nv6, 111, "NFSv3 rpcbind（限定来源）");
+            if !nv4.is_empty() { conf.push_str(&format!("        ip saddr {{ {} }} udp dport 111 accept\n", nv4.join(", "))); }
+            if !nv6.is_empty() { conf.push_str(&format!("        ip6 saddr {{ {} }} udp dport 111 accept\n", nv6.join(", "))); }
+        }
+    }
+    if iscsi_enabled {
+        push_scoped_tcp(&mut conf, &pv4, &pv6, 3260, "iSCSI 块存储（私网）");
+    }
+    conf
 }
 
 pub async fn render_firewall(state: &AppState, trace: &str) -> ApiResult<String> { render_firewall_inner(state, trace).await }
@@ -371,13 +430,16 @@ fn proto_option(proto: &str) -> Option<&'static str> {
 
 pub async fn apply_firewall(state: &AppState, trace: &str) -> ApiResult<()> {
     let conf = render_firewall(state, trace).await?;
-    priv_write_file(state, "/etc/nftables.conf", &conf, 0o755, trace).await?;
+    // 先写候选配置并完成语法与内核原子加载，成功后才覆盖持久 /etc/nftables.conf，避免写坏持久文件后设备重启失联。
+    let staging = "/run/linas/firewall-next.nft";
+    priv_write_file(state, staging, &conf, 0o644, trace).await?;
     priv_write_file(state, "/etc/sysctl.d/90-linas-forward.conf", "net.ipv4.ip_forward=1\n", 0o644, trace).await?;
     let _ = priv_exec(state, "systemctl", &["enable".into(), "--now".into(), "nftables.service".into()], None, trace).await;
-    let check = priv_exec(state, "nft", &["-c".into(), "-f".into(), "/etc/nftables.conf".into()], None, trace).await?;
+    let check = priv_exec(state, "nft", &["-c".into(), "-f".into(), staging.into()], None, trace).await?;
     if !check.ok { return Err(bad_cmd_error(trace, "校验防火墙规则", &check)); }
-    let out = priv_exec(state, "nft", &["-f".into(), "/etc/nftables.conf".into()], None, trace).await?;
+    let out = priv_exec(state, "nft", &["-f".into(), staging.into()], None, trace).await?;
     if !out.ok { return Err(bad_cmd_error(trace, "应用防火墙规则", &out)); }
+    priv_write_file(state, "/etc/nftables.conf", &conf, 0o644, trace).await?;
     Ok(())
 }
 
@@ -511,8 +573,28 @@ pub async fn test_firewall(State(state): State<AppState>, Extension(req): Extens
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let conf = render_firewall(&state, trace).await?;
     let out = priv_exec(&state, "nft", &["-c".into(), "-f".into(), "-".into()], Some(&conf), trace).await?;
-    let checks: Vec<&str> = ["default_drop", "management_whitelist", "established_related", "port_forward"].iter().copied().filter(|k| match *k { "default_drop" => conf.contains("policy drop"), "management_whitelist" => conf.contains("management") || conf.contains("allow_all") || conf.contains("saddr"), "established_related" => conf.contains("established,related accept"), "port_forward" => !conf.contains("port_forwards") && (conf.contains("dnat to") || true), _ => true }).collect();
-    Ok(Json(json!({"ok": out.ok, "stderr": out.stderr.chars().take(1000).collect::<String>(), "checks": checks, "rules": conf.lines().filter(|l| l.trim_start().starts_with("tcp") || l.trim_start().starts_with("udp") || l.trim_start().starts_with("ip saddr")).count()})))
+    let access = management_access_config(&state).await;
+    let (http_port, https_port) = management_ports();
+    let mgmt_needle = format!("22, {http_port}, {https_port},");
+    let mgmt_lines: Vec<&str> = conf.lines().filter(|l| l.contains("tcp dport") && l.contains(&mgmt_needle)).collect();
+    let default_drop = conf.contains("type filter hook input priority 0; policy drop;") && !conf.contains("flush ruleset");
+    let management_whitelist = !mgmt_lines.is_empty() && (access["mode"].as_str() == Some("allow_all") || mgmt_lines.iter().all(|l| l.contains("saddr")));
+    let established_related = conf.contains("ct state established,related accept");
+    let forward_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM port_forwards WHERE enabled = 1").fetch_one(&state.pool).await.unwrap_or(0);
+    let port_forward = conf.matches(" dnat ip to ").count() as i64 == forward_count && (forward_count == 0 || conf.contains("chain postrouting"));
+    let checks_all_ok = default_drop && management_whitelist && established_related && port_forward;
+    Ok(Json(json!({
+        "ok": out.ok && checks_all_ok,
+        "syntax_ok": out.ok,
+        "stderr": out.stderr.chars().take(1000).collect::<String>(),
+        "checks": [
+            {"name": "default_drop", "ok": default_drop},
+            {"name": "management_whitelist", "ok": management_whitelist},
+            {"name": "established_related", "ok": established_related},
+            {"name": "port_forward", "ok": port_forward}
+        ],
+        "rules": conf.lines().filter(|l| l.trim_start().starts_with("tcp") || l.trim_start().starts_with("udp") || l.trim_start().starts_with("ip saddr")).count()
+    })))
 }
 
 // ---------- Port forwards ----------

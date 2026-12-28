@@ -433,9 +433,10 @@ async fn http_get_https(url: &str, max_bytes: usize, timeout: Duration, trace: &
 }
 
 async fn verify_manifest_signature(state: &AppState, manifest_text: &str, sig_text: &str, trace: &str) -> ApiResult<()> {
-    let pubkey = "/etc/linas/update.pub";
+    // 信任锚放在只读系统库目录 /usr/lib/linas（不属 linasd 可写前缀，且由 A/B 根槽签名更新替换）。
+    let pubkey = "/usr/lib/linas/update.pub";
     if !Path::new(pubkey).is_file() {
-        return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-NO-KEY", "未配置更新签名公钥", "缺少 /etc/linas/update.pub，拒绝更新清单"));
+        return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-NO-KEY", "未配置更新签名公钥", "缺少 /usr/lib/linas/update.pub，拒绝更新清单"));
     }
     let sig_text = sig_text.trim();
     if sig_text.is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-UPDATE-UNSIGNED", "更新清单未签名", "缺少 manifest.sig")); }
@@ -542,7 +543,7 @@ pub async fn status(State(state): State<AppState>, Extension(req): Extension<Req
     let pending: Option<Value> = std::fs::read_to_string(UPDATE_PENDING_PATH).ok().and_then(|s| serde_json::from_str(&s).ok());
     let rows = sqlx::query("SELECT id, version, from_version, target_slot, status, payload_sha256, message, created_at, updated_at FROM update_history ORDER BY created_at DESC LIMIT 20").fetch_all(&state.pool).await.unwrap_or_default();
     let history: Vec<Value> = rows.into_iter().map(|r| json!({"id": row_str(&r,"id"), "version": row_str(&r,"version"), "from_version": r.try_get::<Option<String>,_>("from_version").ok().flatten(), "target_slot": row_str(&r,"target_slot"), "status": row_str(&r,"status"), "payload_sha256": row_str(&r,"payload_sha256"), "message": r.try_get::<Option<String>,_>("message").ok().flatten(), "created_at": row_str(&r,"created_at"), "updated_at": row_str(&r,"updated_at")})).collect();
-    let pubkey = Path::new("/etc/linas/update.pub").exists();
+    let pubkey = Path::new("/usr/lib/linas/update.pub").exists();
     let a_present = tokio::fs::metadata("/dev/disk/by-partlabel/LINAS_ROOT_A").await.is_ok();
     let b_present = tokio::fs::metadata("/dev/disk/by-partlabel/LINAS_ROOT_B").await.is_ok();
     let other_slot = if active_slot == "A" { "B" } else { "A" };
@@ -561,7 +562,7 @@ pub async fn status(State(state): State<AppState>, Extension(req): Extension<Req
         "root_device": root_partuuid,
         "rollback_available": rollback_available, "rollback_slot": other_slot,
         "boot_files": {"A": a_boot_files, "B": b_boot_files},
-        "update_channel": {"configured": pubkey, "signed": pubkey, "signature_algorithm": "ed25519-or-rsa-sha256-via-openssl", "public_key_path": "/etc/linas/update.pub", "bundle_dir": UPDATE_ROOT_DIR},
+        "update_channel": {"configured": pubkey, "signed": pubkey, "signature_algorithm": "ed25519-or-rsa-sha256-via-openssl", "public_key_path": "/usr/lib/linas/update.pub", "bundle_dir": UPDATE_ROOT_DIR},
         "last_check": last_check,
         "download": download_state_summary(),
         "active_install": active_install,
