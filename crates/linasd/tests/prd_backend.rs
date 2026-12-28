@@ -128,7 +128,7 @@ async fn immutable_audit_and_onboarding_and_snapshot_hold() {
     let (s, b) = req(&t.app, Method::POST, "/api/v1/storage/snapshots/snap-1/hold", Some(&cookie), &[], Some(json!({"days":30,"reason":"法规留存","confirm":"base"}))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["held"], true);
-    let (s, b) = req(&t.app, Method::DELETE, "/api/v1/storage/snapshots/snap-1", Some(&cookie), &[], None).await;
+    let (s, b) = req(&t.app, Method::DELETE, "/api/v1/storage/snapshots/snap-1", Some(&cookie), &[], Some(json!({"confirm":"base"}))).await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
     assert_eq!(b["code"], "LINAS-SNAPSHOT-PROTECTED");
     let mfa = linasd::totp::code_at(&secret, step + 1).unwrap();
@@ -136,7 +136,15 @@ async fn immutable_audit_and_onboarding_and_snapshot_hold() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     let (s, b) = req(&t.app, Method::POST, "/api/v1/storage/snapshots/snap-1/release", Some(&cookie), &[], Some(json!({"confirm":"RELEASE","reason":"提前解除","current_password":"Owner-Strong-Pass-2026","mfa_code":mfa}))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    // 该环境无 ZFS/priv 命令，解除保护后删除请求不应再被快照保护逻辑拦截
+    // 解除保护后仍必须显式输入快照名称确认，缺失或不匹配都不得进入删除路径。
     let (s, b) = req(&t.app, Method::DELETE, "/api/v1/storage/snapshots/snap-1", Some(&cookie), &[], None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(b["code"], "LINAS-VALID-001");
+    let (s, b) = req(&t.app, Method::DELETE, "/api/v1/storage/snapshots/snap-1", Some(&cookie), &[], Some(json!({"confirm":"wrong"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["code"], "LINAS-VALID-001");
+    // 该环境无 ZFS/priv 命令，确认正确后不应再被确认校验或快照保护逻辑拦截。
+    let (s, b) = req(&t.app, Method::DELETE, "/api/v1/storage/snapshots/snap-1", Some(&cookie), &[], Some(json!({"confirm":"base"}))).await;
     assert_ne!(b["code"], "LINAS-SNAPSHOT-PROTECTED", "{s} {b}");
+    assert_ne!(b["code"], "LINAS-VALID-001", "{s} {b}");
 }

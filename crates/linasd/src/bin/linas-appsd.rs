@@ -15,7 +15,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let app_name = config.kind.key();
     let label = config.kind.label();
     let addr = config.addr;
-    let (app, _state) = init_app(config).await?;
+    let (app, state) = init_app(config).await?;
+    // 定时向主控续期活跃转码租约；租约失效时终止本地 ffmpeg 会话，保证跨进程并发配额真实生效。
+    linasd::media_app::media::spawn_lease_keeper(state);
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(app = app_name, label, %addr, "linas-appsd listening");
 

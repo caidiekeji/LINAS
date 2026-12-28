@@ -4,16 +4,23 @@
 # 退出码：0=全部演练通过；77=环境不具备 root/zfs 能力而跳过；其它=真实演练失败。
 set -euo pipefail
 
-if [ "$(id -u)" -ne 0 ]; then
-  echo "SKIP(77): 需要 root 权限创建一次性 ZFS 测试池" >&2
+# 默认在缺少 root/ZFS 的机器上以 77 跳过；CI 设置 LINAS_ZFS_DRILL_REQUIRED=1 时必须是真演练，跳过即失败。
+unavailable() {
+  if [ "${LINAS_ZFS_DRILL_REQUIRED:-0}" = "1" ]; then
+    echo "FAIL: ZFS 演练门禁不可跳过：$*" >&2
+    exit 1
+  fi
+  echo "SKIP(77): $*" >&2
   exit 77
+}
+if [ "$(id -u)" -ne 0 ]; then
+  unavailable "需要 root 权限创建一次性 ZFS 测试池"
 fi
 for bin in zpool zfs sha256sum dd timeout; do
-  command -v "$bin" >/dev/null 2>&1 || { echo "SKIP(77): 缺少 $bin" >&2; exit 77; }
+  command -v "$bin" >/dev/null 2>&1 || unavailable "缺少 $bin"
 done
 if ! zpool list >/dev/null 2>&1; then
-  echo "SKIP(77): ZFS 内核模块未加载或不可用" >&2
-  exit 77
+  unavailable "ZFS 内核模块未加载或不可用"
 fi
 
 WORK="$(mktemp -d /var/tmp/linas-zfs-drill.XXXXXX)"

@@ -508,6 +508,7 @@ pub async fn spawn_background(state: AppState) {
             crate::config_backup::restore_guard_tick(&state).await;
             crate::backup::reconcile_interrupted_restores(&state).await;
             crate::storage::cleanup_expired_restore_snapshots(&state).await;
+            crate::gpu::lease_sweep(&state).await;
             crate::ops_ext::notification_tick(&state).await;
             crate::p5::shell_tasks_tick(&state).await;
             crate::p5::install_schedules_tick(&state).await;

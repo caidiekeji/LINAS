@@ -25,7 +25,8 @@ pub struct PrivConfig {
     pub root: PathBuf,
     pub zoneinfo_dir: PathBuf,
     pub allowed_uid: u32,
-    pub media_uids: Vec<u32>,
+    /// (DLNA 实例名, UID) 列表：媒体服务只能操作自己实例。
+    pub media_apps: Vec<(String, u32)>,
     pub chrony_conf_dir: PathBuf,
     pub chronyc_path: PathBuf,
     pub systemctl_path: PathBuf,
@@ -54,23 +55,35 @@ impl PrivConfig {
         let systemctl_path = env_path("LINAS_PRIV_SYSTEMCTL", "/usr/bin/systemctl");
         let date_path = env_path("LINAS_PRIV_DATE", "/usr/bin/date");
         let hwclock_path = env_path("LINAS_PRIV_HWCLOCK", "/usr/sbin/hwclock");
-        let media_uids = match std::env::var("LINAS_PRIV_MEDIA_UIDS") {
+        let media_apps = match std::env::var("LINAS_PRIV_MEDIA_ACCOUNTS") {
             Ok(raw) => raw
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| s.parse::<u32>().map_err(|_| PrivError::InvalidArgument("LINAS_PRIV_MEDIA_UIDS 包含无效 UID".into())))
+                .map(|item| {
+                    let (app, uid) = item
+                        .split_once('=')
+                        .ok_or_else(|| PrivError::InvalidArgument("LINAS_PRIV_MEDIA_ACCOUNTS 需为 app=uid 列表".into()))?;
+                    if !matches!(app.trim(), "cinema" | "photos" | "music") {
+                        return Err(PrivError::InvalidArgument("LINAS_PRIV_MEDIA_ACCOUNTS 含未知应用".into()));
+                    }
+                    let uid = uid
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| PrivError::InvalidArgument("LINAS_PRIV_MEDIA_ACCOUNTS 包含无效 UID".into()))?;
+                    Ok((app.trim().to_string(), uid))
+                })
                 .collect::<Result<Vec<_>, _>>()?,
-            Err(_) => ["linas-cinema", "linas-photos", "linas-music"]
+            Err(_) => [("cinema", "linas-cinema"), ("photos", "linas-photos"), ("music", "linas-music")]
                 .iter()
-                .filter_map(|name| lookup_uid(&root.join("etc/passwd"), name).ok())
+                .filter_map(|(app, user)| lookup_uid(&root.join("etc/passwd"), user).ok().map(|uid| ((*app).to_string(), uid)))
                 .collect(),
         };
         Ok(Self {
             root,
             zoneinfo_dir,
             allowed_uid,
-            media_uids,
+            media_apps,
             chrony_conf_dir,
             chronyc_path,
             systemctl_path,
@@ -610,18 +623,24 @@ impl PrivService {
 
     async fn apply_dlna(
         &self,
+        instance: &str,
         enabled: bool,
         port: u16,
         entries: &[(String, String)],
         inotify: bool,
         friendly_name: &str,
     ) -> Result<(), PrivError> {
+        if !matches!(instance, "global" | "cinema" | "photos" | "music") {
+            return Err(PrivError::InvalidArgument("DLNA 实例名不合法".into()));
+        }
         if port == 0 || friendly_name.trim().is_empty() || friendly_name.chars().count() > 64 || friendly_name.chars().any(char::is_control) {
             return Err(PrivError::InvalidArgument("DLNA 名称或端口不合法".into()));
         }
         let inotify_text = if inotify { "yes" } else { "no" };
+        let cache_dir = format!("/var/cache/minidlna-{instance}");
+        let log_dir = format!("/var/log/minidlna-{instance}");
         let mut content = format!(
-            "# Managed by linasd-priv. Do not edit.\nfriendly_name={friendly_name}\nexpand_wide=yes\ninotify={inotify_text}\nnotify_interval=60\nport={port}\n"
+            "# Managed by linasd-priv. Do not edit.\nfriendly_name={friendly_name}\nexpand_wide=yes\ninotify={inotify_text}\nnotify_interval=60\nport={port}\ndb_dir={cache_dir}\nlog_dir={log_dir}\n"
         );
         if enabled {
             if entries.is_empty() || entries.len() > 192 {
@@ -642,29 +661,43 @@ impl PrivService {
                 content.push_str(&format!("media_dir={kind},{clean}\n"));
             }
         }
-        write_atomic_beneath(&self.config.root, Path::new("/etc/minidlna.conf"), content.as_bytes(), 0o644)
-            .map_err(|e| PrivError::Io(format!("写入 minidlna.conf 失败: {e}")))?;
-        let cache = self.root_target("/var/cache/minidlna/files.db");
-        match fs::remove_file(&cache) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(PrivError::Io(format!("清理 minidlna 索引缓存失败: {e}"))),
+        let conf_path = format!("/etc/minidlna-{instance}.conf");
+        write_atomic_beneath(&self.config.root, Path::new(&conf_path), content.as_bytes(), 0o644)
+            .map_err(|e| PrivError::Io(format!("写入 {conf_path} 失败: {e}")))?;
+        // 清理本实例索引缓存，促使 MiniDLNA 按新配置重建；global 实例同时清理旧版单实例路径。
+        let mut caches = vec![self.root_target(&format!("{cache_dir}/files.db"))];
+        if instance == "global" { caches.push(self.root_target("/var/cache/minidlna/files.db")); }
+        for cache in caches {
+            match fs::remove_file(&cache) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(PrivError::Io(format!("清理 minidlna 索引缓存失败: {e}"))),
+            }
         }
+        let unit = format!("linas-dlna@{instance}.service");
         let s = &self.config.systemctl_path;
         if enabled {
-            let (ok, _, stderr) = Self::run(s, &["enable".into(), "minidlna.service".into()], 30).await?;
-            if !ok { return Err(PrivError::Dependency(format!("启用 minidlna 失败: {stderr}"))); }
-            let (ok, _, stderr) = Self::run(s, &["restart".into(), "minidlna.service".into()], 60).await?;
-            if !ok { return Err(PrivError::Dependency(format!("重启 minidlna 失败: {stderr}"))); }
+            let (ok, _, stderr) = Self::run(s, &["enable".into(), unit.clone()], 30).await?;
+            if !ok { return Err(PrivError::Dependency(format!("启用 {unit} 失败: {stderr}"))); }
+            let (ok, _, stderr) = Self::run(s, &["restart".into(), unit.clone()], 60).await?;
+            if !ok { return Err(PrivError::Dependency(format!("重启 {unit} 失败: {stderr}"))); }
         } else {
-            let (ok, _, stderr) = Self::run(s, &["disable".into(), "--now".into(), "minidlna.service".into()], 60).await?;
-            if !ok { return Err(PrivError::Dependency(format!("停用 minidlna 失败: {stderr}"))); }
+            let (ok, _, stderr) = Self::run(s, &["disable".into(), "--now".into(), unit.clone()], 60).await?;
+            if !ok { return Err(PrivError::Dependency(format!("停用 {unit} 失败: {stderr}"))); }
+        }
+        // 旧版单实例服务若曾启用，首轮应用新实例配置时停用，避免它抢占默认 8200 端口或覆盖新配置。
+        if instance == "global" {
+            let _ = Self::run(s, &["disable".into(), "--now".into(), "minidlna.service".into()], 30).await;
         }
         Ok(())
     }
 
-    async fn get_dlna_status(&self) -> String {
-        match Self::run(&self.config.systemctl_path, &["is-active".into(), "minidlna.service".into()], 10).await {
+    async fn get_dlna_status(&self, instance: &str) -> String {
+        if !matches!(instance, "global" | "cinema" | "photos" | "music") {
+            return "unknown".into();
+        }
+        let unit = format!("linas-dlna@{instance}.service");
+        match Self::run(&self.config.systemctl_path, &["is-active".into(), unit], 10).await {
             Ok((ok, stdout, _)) => match stdout.trim() {
                 "active" => "active".into(),
                 "inactive" | "failed" | "activating" => stdout.trim().to_string(),
@@ -947,6 +980,7 @@ impl PrivService {
 #[derive(Clone)]
 #[derive(Debug, serde::Deserialize, zbus::zvariant::Type)]
 pub struct DlnaConfig {
+    pub instance: String,
     pub enabled: bool,
     pub port: u16,
     pub entries: Vec<(String, String)>,
@@ -993,22 +1027,30 @@ impl AuthorizedCaller {
         Ok(())
     }
 
-    async fn check_media(
-        service: &PrivService,
-        connection: &Connection,
-        header: &Header<'_>,
-    ) -> fdo::Result<()> {
-        let uid = Self::caller_uid(connection, header).await?;
-        if !media_uid_allowed(&service.config, uid) {
-            tracing::warn!(caller_uid = uid, "拒绝非媒体服务 UID 调用受限 DLNA 接口");
-            return Err(fdo::Error::AccessDenied("调用方不是受信任媒体服务".into()));
+    /// 授权 DLNA 调用：主控可操作任意实例；媒体服务 UID 只能操作自身应用实例。
+    fn authorize_dlna(service: &PrivService, uid: u32, instance: &str) -> fdo::Result<()> {
+        if !matches!(instance, "global" | "cinema" | "photos" | "music") {
+            return Err(fdo::Error::InvalidArgs("未知 DLNA 实例".into()));
         }
-        Ok(())
+        if uid == service.config.allowed_uid {
+            return Ok(());
+        }
+        match media_app_for_uid(&service.config, uid) {
+            Some(app) if app == instance => Ok(()),
+            Some(_) => {
+                tracing::warn!(caller_uid = uid, instance, "拒绝媒体服务操作其他应用的 DLNA 实例");
+                Err(fdo::Error::AccessDenied("媒体服务只能修改所属应用的 DLNA 实例".into()))
+            }
+            None => {
+                tracing::warn!(caller_uid = uid, "拒绝非媒体服务 UID 调用受限 DLNA 接口");
+                Err(fdo::Error::AccessDenied("调用方不是受信任媒体服务".into()))
+            }
+        }
     }
 }
 
-fn media_uid_allowed(config: &PrivConfig, uid: u32) -> bool {
-    uid == config.allowed_uid || config.media_uids.contains(&uid)
+fn media_app_for_uid(config: &PrivConfig, uid: u32) -> Option<&str> {
+    config.media_apps.iter().find(|(_, u)| *u == uid).map(|(app, _)| app.as_str())
 }
 
 #[interface(name = "org.linas.Priv1")]
@@ -1146,11 +1188,13 @@ impl PrivInterface {
 
     async fn get_dlna_status(
         &self,
+        instance: String,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<String> {
-        AuthorizedCaller::check_media(&self.service, connection, &header).await?;
-        Ok(self.service.get_dlna_status().await)
+        let uid = AuthorizedCaller::caller_uid(connection, &header).await?;
+        AuthorizedCaller::authorize_dlna(&self.service, uid, &instance)?;
+        Ok(self.service.get_dlna_status(&instance).await)
     }
 
     async fn apply_dlna(
@@ -1159,10 +1203,11 @@ impl PrivInterface {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<()> {
-        AuthorizedCaller::check_media(&self.service, connection, &header).await?;
+        let uid = AuthorizedCaller::caller_uid(connection, &header).await?;
+        AuthorizedCaller::authorize_dlna(&self.service, uid, &cfg.instance)?;
         let service = self.service.clone();
         let guard = service.ops.lock().await;
-        let result = service.apply_dlna(cfg.enabled, cfg.port, &cfg.entries, cfg.inotify, &cfg.friendly_name).await;
+        let result = service.apply_dlna(&cfg.instance, cfg.enabled, cfg.port, &cfg.entries, cfg.inotify, &cfg.friendly_name).await;
         drop(guard);
         result.map_err(Into::into)
     }
@@ -1434,7 +1479,7 @@ mod tests {
             root,
             zoneinfo_dir: PathBuf::from("/usr/share/zoneinfo"),
             allowed_uid: unsafe { libc::getuid() },
-            media_uids: vec![4242, 4243],
+            media_apps: vec![("cinema".into(), 4242), ("photos".into(), 4243)],
             chronyc_path: PathBuf::from("/usr/bin/chronyc"),
             systemctl_path: PathBuf::from("/usr/bin/systemctl"),
             date_path: PathBuf::from("/usr/bin/date"),
@@ -1559,7 +1604,7 @@ mod tests {
     #[test]
     fn dlna_config_dbus_signature_matches_tuple_body() {
         use zbus::zvariant::Type;
-        assert_eq!(DlnaConfig::SIGNATURE, <(bool, u16, Vec<(String, String)>, bool, String)>::SIGNATURE);
+        assert_eq!(DlnaConfig::SIGNATURE, <(String, bool, u16, Vec<(String, String)>, bool, String)>::SIGNATURE);
     }
 
     #[tokio::test]
@@ -1568,21 +1613,40 @@ mod tests {
         fs::create_dir_all(dir.path().join("etc")).unwrap();
         fs::create_dir_all(dir.path().join("bin")).unwrap();
         let script = dir.path().join("bin/fake-systemctl");
-        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/calls.log\"\nexit 0\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let mut cfg = config(dir.path().to_path_buf());
         cfg.systemctl_path = script;
-        assert!(media_uid_allowed(&cfg, cfg.allowed_uid));
-        assert!(media_uid_allowed(&cfg, 4242));
-        assert!(!media_uid_allowed(&cfg, 999999));
+        let owner_uid = cfg.allowed_uid;
+        assert!(AuthorizedCaller::authorize_dlna(&PrivService::new(cfg.clone()), 4242, "cinema").is_ok());
+        assert!(AuthorizedCaller::authorize_dlna(&PrivService::new(cfg.clone()), 4242, "photos").is_err());
+        assert!(AuthorizedCaller::authorize_dlna(&PrivService::new(cfg.clone()), 4242, "global").is_err());
+        assert!(AuthorizedCaller::authorize_dlna(&PrivService::new(cfg.clone()), owner_uid, "global").is_ok());
+        assert!(AuthorizedCaller::authorize_dlna(&PrivService::new(cfg.clone()), 999999, "cinema").is_err());
+        assert!(AuthorizedCaller::authorize_dlna(&PrivService::new(cfg.clone()), owner_uid, "../etc").is_err());
         let service = PrivService::new(cfg);
-        service.apply_dlna(true, 8200, &[("V".into(), "/srv/movies".into())], true, "LINAS NAS").await.unwrap();
-        let conf = fs::read_to_string(dir.path().join("etc/minidlna.conf")).unwrap();
+        service.apply_dlna("global", true, 8200, &[("V".into(), "/srv/movies".into())], true, "LINAS NAS").await.unwrap();
+        let conf = fs::read_to_string(dir.path().join("etc/minidlna-global.conf")).unwrap();
         assert!(conf.contains("media_dir=V,/srv/movies\n"));
+        assert!(conf.contains("db_dir=/var/cache/minidlna-global\n"));
+        assert!(conf.contains("port=8200\n"));
         assert!(!conf.contains(".."));
+        service.apply_dlna("cinema", true, 8201, &[("V".into(), "/srv/movies".into())], true, "LINAS 影视").await.unwrap();
+        let cinema = fs::read_to_string(dir.path().join("etc/minidlna-cinema.conf")).unwrap();
+        assert!(cinema.contains("media_dir=V,/srv/movies\n"));
+        assert!(cinema.contains("port=8201\n"));
+        // 全局配置未被 cinema 实例覆盖
+        assert_eq!(fs::read_to_string(dir.path().join("etc/minidlna-global.conf")).unwrap(), conf);
+        assert_eq!(service.get_dlna_status("cinema").await, "active");
+        assert_eq!(service.get_dlna_status("../bad").await, "unknown");
+        let calls = fs::read_to_string(dir.path().join("bin/calls.log")).unwrap();
+        assert!(calls.contains("enable linas-dlna@global.service"));
+        assert!(calls.contains("restart linas-dlna@cinema.service"));
+        assert!(calls.contains("disable --now minidlna.service"));
 
-        assert!(service.apply_dlna(true, 8200, &[("V".into(), "/srv/../../etc/passwd".into())], true, "Bad").await.is_err());
-        assert_eq!(fs::read_to_string(dir.path().join("etc/minidlna.conf")).unwrap(), conf);
-        service.apply_dlna(false, 8200, &[], true, "LINAS NAS").await.unwrap();
+        assert!(service.apply_dlna("global", true, 8200, &[("V".into(), "/srv/../../etc/passwd".into())], true, "Bad").await.is_err());
+        assert_eq!(fs::read_to_string(dir.path().join("etc/minidlna-global.conf")).unwrap(), conf);
+        assert!(service.apply_dlna("unknown", true, 8200, &[("V".into(), "/srv/movies".into())], true, "Bad").await.is_err());
+        service.apply_dlna("global", false, 8200, &[], true, "LINAS NAS").await.unwrap();
     }
 }

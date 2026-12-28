@@ -1612,7 +1612,7 @@ async fn snapshot_row(state: &AppState, id: &str, trace: &str) -> ApiResult<Snap
     Ok(SnapshotCtx { id: row_str(&row, "id"), name: row_str(&row, "name"), zfs: row_str(&row, "zfs"), dataset_id: row_str(&row, "dataset_id"), pool: row_str(&row, "pool_id"), ds_name: row_str(&row, "ds_name"), fs_type: row_str(&row, "fs_type") })
 }
 
-pub async fn delete_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+pub async fn delete_snapshot(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>, NasJson(body): NasJson<ConfirmReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0;
     require_cap(&ctx, trace, "storage.operate")?;
     let sc = snapshot_row(&state, &id, trace).await?;
@@ -1621,6 +1621,7 @@ pub async fn delete_snapshot(State(state): State<AppState>, Extension(req): Exte
     if immutable != 0 || hold_active {
         return Err(ApiError::new(trace, StatusCode::CONFLICT, "LINAS-SNAPSHOT-PROTECTED", "快照受保护", if hold_active { format!("保护快照尚未到期（{}），请先由 Owner 提前解除", hold_until.unwrap_or_default()) } else { "快照处于不可变保护中，需到期并释放后才能删除".to_string() }));
     }
+    if body.confirm != sc.name { return Err(ApiError::field(trace, "confirm", "确认文本必须等于快照名称")); }
     delete_fs_snapshot(&state, &sc.dataset_id, &sc.name, trace).await?;
     sqlx::query("DELETE FROM storage_snapshots WHERE id = ?").bind(&sc.id).execute(&state.pool).await.ok();
     let full = format!("{}@{}", sc.zfs, sc.name);

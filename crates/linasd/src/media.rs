@@ -457,7 +457,7 @@ pub async fn get_dlna(State(state): State<AppState>, Extension(req): Extension<R
     let trace = &req.0; require_cap(&ctx, trace, "monitor.read")?;
     let val: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
     let cfg: Value = val.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_else(|| json!({"enabled": false, "library_ids": [], "user_groups": [], "port": 8200, "allowed_clients": []}));
-    let active = priv_raw(&state, "GetDlnaStatus", ()).await.unwrap_or_else(|_| "unknown".into());
+    let active = priv_raw(&state, "GetDlnaStatus", "global".to_string()).await.unwrap_or_else(|_| "unknown".into());
     let hostname = state.config.hostname.replace(['\n','\r'], "");
     let ids: Vec<String> = cfg["library_ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let mut libraries: Vec<Value> = Vec::new();
@@ -474,6 +474,12 @@ pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<
     let trace = &req.0; require_cap(&ctx, trace, "storage.manage")?;
     if body.port < 1 { return Err(ApiError::field(trace, "port", "端口必须在 1–65535 之间")); }
     if body.enabled {
+        let apps = get_setting(&state.pool, "media.dlna.apps").await.unwrap_or(Value::Null);
+        for app in ["cinema", "photos", "music"] {
+            if apps[app]["enabled"].as_bool() == Some(true) && apps[app]["port"].as_u64() == Some(body.port as u64) {
+                return Err(ApiError::field(trace, "port", format!("端口 {} 已被 {} 应用 DLNA 实例使用，请更换端口", body.port, app)));
+            }
+        }
         if body.library_ids.is_empty() || body.user_groups.is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DLNA-CONFIG", "DLNA 配置不完整", "启用 DLNA 前必须配置媒体库与用户组映射")); }
         if body.library_ids.len() > 64 || body.user_groups.len() > 64 { return Err(ApiError::field(trace, "library_ids", "媒体库或用户组数量超出限制")); }
         let mut seen_ids = std::collections::HashSet::new(); if body.library_ids.iter().any(|id| id.trim().is_empty() || !seen_ids.insert(id)) { return Err(ApiError::field(trace, "library_ids", "媒体库 ID 不能为空或重复")); }
@@ -507,21 +513,58 @@ pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<
         }
         if seen == 0 { return Err(ApiError::field(trace, "library_ids", "没有可用的媒体库目录")); }
         let friendly = format!("LINAS Media ({})", state.config.hostname.replace(['\n','\r'], ""));
-        priv_call_void(&state, "ApplyDlna", (true, body.port, entries, true, friendly)).await.map_err(|e| priv_error(trace, "ApplyDlna", e))?;    } else {
+        priv_call_void(&state, "ApplyDlna", ("global".to_string(), true, body.port, entries, true, friendly)).await.map_err(|e| priv_error(trace, "ApplyDlna", e))?;    } else {
         let friendly = format!("LINAS Media ({})", state.config.hostname.replace(['\n','\r'], ""));
-        priv_call_void(&state, "ApplyDlna", (false, body.port, Vec::<(String, String)>::new(), true, friendly)).await.map_err(|e| priv_error(trace, "ApplyDlna", e))?;
+        priv_call_void(&state, "ApplyDlna", ("global".to_string(), false, body.port, Vec::<(String, String)>::new(), true, friendly)).await.map_err(|e| priv_error(trace, "ApplyDlna", e))?;
     }
     let now = iso_now(); let cfg = json!({"enabled": body.enabled, "library_ids": body.library_ids, "user_groups": body.user_groups, "port": body.port, "allowed_clients": body.allowed_clients.iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect::<Vec<_>>()});
     let previous: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
-    sqlx::query("INSERT INTO system_settings (id, key, value, sensitive, updated_by, updated_at, version) VALUES (?, 'media.dlna', ?, 0, ?, ?, 1) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at, version = version + 1")
-        .bind(new_id()).bind(cfg.to_string()).bind(&ctx.user.id).bind(&now).execute(&state.pool).await.map_err(|_| internal(trace))?;
-    // F-48：DLNA 端口按客户端白名单经 nftables 过滤；失败则回退配置，避免服务已启用但暴露范围不可控。
+    if sqlx::query("INSERT INTO system_settings (id, key, value, sensitive, updated_by, updated_at, version) VALUES (?, 'media.dlna', ?, 0, ?, ?, 1) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at, version = version + 1")
+        .bind(new_id()).bind(cfg.to_string()).bind(&ctx.user.id).bind(&now).execute(&state.pool).await.is_err() {
+        let restored = restore_dlna_config(&state, previous.as_deref(), trace).await;
+        tracing::warn!(restored, "保存 DLNA 配置失败，已尝试恢复旧 MiniDLNA 配置");
+        return Err(internal(trace));
+    }
+    // F-48：DLNA 端口按客户端白名单经 nftables 过滤；失败则同时回退数据库与 MiniDLNA 配置，避免服务实际端口与持久化/防火墙状态不一致。
     if let Err(error) = crate::network::apply_firewall(&state, trace).await {
-        match previous { Some(prev) => { let _ = sqlx::query("UPDATE system_settings SET value = ? WHERE key = 'media.dlna'").bind(prev).execute(&state.pool).await; }, None => { let _ = sqlx::query("DELETE FROM system_settings WHERE key = 'media.dlna'").execute(&state.pool).await; } }
+        match previous.as_deref() {
+            Some(prev) => { if let Err(e) = sqlx::query("UPDATE system_settings SET value = ? WHERE key = 'media.dlna'").bind(prev).execute(&state.pool).await { tracing::error!(%e, "回滚 media.dlna 设置失败"); } }
+            None => { if let Err(e) = sqlx::query("DELETE FROM system_settings WHERE key = 'media.dlna'").execute(&state.pool).await { tracing::error!(%e, "删除新 media.dlna 设置失败"); } }
+        }
+        let restored = restore_dlna_config(&state, previous.as_deref(), trace).await;
+        tracing::warn!(restored, "应用 DLNA 防火墙失败，已回滚旧配置");
         return Err(error);
     }
     audit_action(&state, &headers, &ctx, "media.dlna.save", "media_dlna", None, cfg.clone()).await;
     Ok(Json(json!({"saved": true, "config": cfg})))
+}
+
+/// 按旧的 `media.dlna` JSON 重新下发 MiniDLNA 配置（包含 enable/disable），仅用于保存失败后的回滚。
+async fn restore_dlna_config(state: &AppState, previous: Option<&str>, trace: &str) -> bool {
+    let prev: Value = previous.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or(Value::Null);
+    let enabled = prev["enabled"].as_bool().unwrap_or(false);
+    let port = prev["port"].as_u64().filter(|p| (1..=65535).contains(p)).unwrap_or(8200) as u16;
+    let friendly = format!("LINAS Media ({})", state.config.hostname.replace(['\n', '\r'], ""));
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if enabled {
+        for lib in prev["library_ids"].as_array().cloned().unwrap_or_default() {
+            let Some(id) = lib.as_str() else { continue; };
+            let Ok(Some(row)) = sqlx::query("SELECT l.subpath, l.kind, d.mount_path FROM media_libraries l JOIN storage_datasets d ON d.id = l.dataset_id WHERE l.id = ?")
+                .bind(id).fetch_optional(&state.pool).await else { continue; };
+            let mount = row_str(&row, "mount_path"); let sub = row_str(&row, "subpath");
+            let full = if sub.is_empty() { mount } else { format!("{}/{}", mount.trim_end_matches('/'), sub) };
+            if !Path::new(&full).is_dir() { continue; }
+            let kinds: Vec<&str> = match row_str(&row, "kind").to_ascii_lowercase().as_str() {
+                "video" | "videos" | "movie" | "movies" => vec!["V"],
+                "photo" | "photos" | "image" | "images" => vec!["P"],
+                "audio" | "music" => vec!["A"],
+                _ => vec!["V", "P", "A"],
+            };
+            for kind in kinds { entries.push((kind.to_string(), full.clone())); }
+        }
+    }
+    let body = ("global".to_string(), enabled, port, entries, true, friendly);
+    priv_call_void(state, "ApplyDlna", body).await.map_err(|e| { tracing::warn!(error = ?e, "回滚 MiniDLNA 配置失败"); e }).is_ok()
 }
 
 pub async fn transcode_info(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: crate::auth::AuthContext, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {

@@ -85,6 +85,29 @@ class SecurityBaselineTests(unittest.TestCase):
         self.assertIn('"/usr/lib/linas/update.pub": (0, 0, 0o644)', build_src)
         self.assertNotIn('"/etc/linas/update.pub"', build_src)
 
+    def test_dlna_instances_are_isolated_in_image_and_units(self):
+        unit = (ROOT / "packaging" / "systemd" / "linas-dlna@.service").read_text()
+        for expected in [
+            "User=minidlna", "Group=minidlna", "Environment=CONFIGFILE=/etc/minidlna-%i.conf",
+            "RuntimeDirectory=minidlna-%i", "CacheDirectory=minidlna-%i", "LogsDirectory=minidlna-%i",
+            "Slice=linas-media.slice", "ProtectSystem=strict", "MemoryMax=512M",
+            "ExecStart=/usr/sbin/minidlnad -f $CONFIGFILE -P /run/minidlna-%i/minidlna.pid -S",
+        ]:
+            self.assertIn(expected, unit, f"linas-dlna@.service missing {expected}")
+        self.assertNotIn("SupplementaryGroups=linas", unit, "DLNA 实例不应加入 linas 组读取主控数据库")
+        build_src = BUILD_PY.read_text()
+        self.assertIn('("linas-dlna@.service", ROOT / "packaging/systemd/linas-dlna@.service")', build_src)
+        self.assertIn('overlay / f"etc/minidlna-{name}.conf"', build_src)
+        self.assertIn('for n in ("global", "cinema", "photos", "music")', build_src)
+        self.assertIn('f"var/cache/minidlna-{n}"', build_src)
+        self.assertIn('f"var/log/minidlna-{n}"', build_src)
+        self.assertIn("db_dir=/var/cache/minidlna-{name}", build_src)
+        self.assertIn("log_dir=/var/log/minidlna-{name}", build_src)
+        self.assertIn('"/etc/systemd/system/minidlna.service": "/dev/null"', build_src)
+        for kind in ["cinema", "photos", "music"]:
+            media_unit = (ROOT / "packaging" / "systemd" / f"linas-{kind}.service").read_text()
+            self.assertIn("Environment=LINAS_INTERNAL_SOCKET=/run/linas/internal.sock", media_unit)
+
 
 if __name__ == "__main__":
     unittest.main()

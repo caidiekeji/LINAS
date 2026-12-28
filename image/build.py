@@ -630,6 +630,7 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict, versi
         ("linas-restore-db.service", ROOT / "packaging/systemd/linas-restore-db.service"),
         ("linas-tasks.slice", ROOT / "packaging/systemd/linas-tasks.slice"),
         ("linas-media.slice", ROOT / "packaging/systemd/linas-media.slice"),
+        ("linas-dlna@.service", ROOT / "packaging/systemd/linas-dlna@.service"),
     ]:
         copy_file(src, overlay / "usr/lib/systemd/system" / unit, 0o644)
     copy_file(ROOT / "packaging/nftables.conf", overlay / "etc/nftables.conf", 0o644)
@@ -804,6 +805,18 @@ WantedBy=multi-user.target
         "# Managed by LINAS. Runtime configuration is written by linasd.\n"
         "friendly_name=LINAS NAS\nport=8200\n")
     (overlay / "etc/minidlna.conf").chmod(0o644)
+    # 每个 DLNA 实例独立配置文件与缓存/日志目录；运行时由 linasd-priv 原子写入。
+    for name, label, port in [
+        ("global", "LINAS NAS", 8200),
+        ("cinema", "LINAS 影视", 8201),
+        ("photos", "LINAS 相册", 8202),
+        ("music", "LINAS 音乐", 8203),
+    ]:
+        conf = overlay / f"etc/minidlna-{name}.conf"
+        conf.write_text(
+            "# Managed by LINAS. Runtime configuration is written by linasd-priv.\n"
+            f"friendly_name={label}\nport={port}\ndb_dir=/var/cache/minidlna-{name}\nlog_dir=/var/log/minidlna-{name}\n")
+        conf.chmod(0o644)
     (overlay / "etc/tmpfiles.d").mkdir(parents=True, exist_ok=True)
     (overlay / "etc/tmpfiles.d/linas.conf").write_text(
         f"d /run/linas 0750 {LINAS_UID} {LINAS_GID} -\nd /run/sshd 0755 0 0 -\n")
@@ -856,6 +869,8 @@ WantedBy=multi-user.target
         "etc/systemd/system/sockets.target.wants",
         "etc/clamav", "etc/linas", "etc/target", "var/lib/clamav", "var/log/clamav",
         "var/lib/minidlna", "var/cache/minidlna", "var/www/linas-acme/.well-known/acme-challenge",
+        *[f"var/cache/minidlna-{n}" for n in ("global", "cinema", "photos", "music")],
+        *[f"var/log/minidlna-{n}" for n in ("global", "cinema", "photos", "music")],
         "run/linas",
     ]:
         (overlay / d).mkdir(parents=True, exist_ok=True)
@@ -921,6 +936,8 @@ WantedBy=multi-user.target
     symlinks = {
         "/etc/localtime": "/usr/share/zoneinfo/Etc/UTC",
         "/etc/systemd/system/systemd-firstboot.service": "/dev/null",
+        # Debian minidlna 自带单实例 unit 会抢占 8200 且读取已废弃的 /etc/minidlna.conf，屏蔽后只允许 LINAS 实例化 unit。
+        "/etc/systemd/system/minidlna.service": "/dev/null",
         "/etc/systemd/system/multi-user.target.wants/systemd-networkd.service":
             "/usr/lib/systemd/system/systemd-networkd.service",
     }
@@ -1005,6 +1022,12 @@ WantedBy=multi-user.target
         "/var/log/clamav": (CLAMAV_UID, CLAMAV_GID, 0o750),
         "/var/lib/minidlna": (MINIDLNA_UID, MINIDLNA_GID, 0o750),
         "/var/cache/minidlna": (MINIDLNA_UID, MINIDLNA_GID, 0o750),
+        "/etc/minidlna-global.conf": (0, 0, 0o644),
+        "/etc/minidlna-cinema.conf": (0, 0, 0o644),
+        "/etc/minidlna-photos.conf": (0, 0, 0o644),
+        "/etc/minidlna-music.conf": (0, 0, 0o644),
+        **{f"/var/cache/minidlna-{n}": (MINIDLNA_UID, MINIDLNA_GID, 0o750) for n in ("global", "cinema", "photos", "music")},
+        **{f"/var/log/minidlna-{n}": (MINIDLNA_UID, MINIDLNA_GID, 0o750) for n in ("global", "cinema", "photos", "music")},
         "/var/www/linas-acme": (0, 0, 0o755),
         "/var/www/linas-acme/.well-known": (0, 0, 0o755),
         "/var/www/linas-acme/.well-known/acme-challenge": (0, 0, 0o755),

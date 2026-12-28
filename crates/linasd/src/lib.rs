@@ -31,6 +31,7 @@ pub mod media;
 pub mod media_ext;
 pub mod media_app;
 pub mod incidents;
+pub mod internal_api;
 pub mod smart;
 pub mod syslog;
 pub mod iscsi;

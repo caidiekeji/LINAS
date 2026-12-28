@@ -15,8 +15,8 @@
 ### 必须如实说明的边界上限
 
 1. **主控 RCE 仍近似 root**：Owner 可以运行 root 权限脚本与管理 Docker。任何允许 Owner 创建特权容器的 NAS 系统（群晖、威联通、TrueNAS 等）都有此性质。我们的隔离主要保护**非 Owner 角色**和**非主控媒体服务**不被轻易横向提权；不能宣传成“主控被打穿也无法 root”。
-2. **MiniDLNA 是共享单实例**：三个媒体服务与主控 DLNA 设置共用 `/etc/minidlna.conf`、`minidlna.service` 和 `/var/cache/minidlna/files.db`。目前通过 `linasd-priv` 串行锁消除了并发写配置损坏，但不同应用保存 DLNA 设置仍会覆盖全局 MiniDLNA 配置。彻底解耦需要改为 `minidlna@<app>.service` 模板实例（独立配置、独立端口、独立缓存库），**该项尚未实现，不计入已完成**。
-3. **跨进程 GPU 转码租约需走主控 API 仲裁**：当前媒体服务的 `host_pool` 以只读模式打开宿主库，而 `gpu.rs` 的 `acquire/release_transcode_lease` 会向宿主库写 `gpu_assignments`；同时 `CPU_ACTIVE` 为进程内原子计数，拆成 3 个独立进程后各算各的。本轮已修复两处吞错：`INSERT` 失败不再返回“未落库的伪硬件租约”（按策略回退 CPU 或明确返回 `503`），`DELETE` 释放失败写 WARN 日志。但跨进程全局并发与 GPU 租约写仍应由媒体服务通过主控内部 API 统一仲裁（主控单写者），该服务间租约代理**尚未实现，登记为后续拆分 storaged/mediad 边界前的准入项**。
+2. **MiniDLNA 已按应用实例隔离（代码层完成，真机待演练）**：主控 `global`、`cinema`、`photos`、`music` 各自使用 `/etc/minidlna-{实例}.conf`、`linas-dlna@{实例}.service`（独立 `minidlna` 身份、`linas-media.slice`、内存/CPU/IO 限额）、`/var/cache/minidlna-{实例}` 与 `/var/log/minidlna-{实例}`，默认端口 8200/8201/8202/8203。镜像通过 `/etc/systemd/system/minidlna.service -> /dev/null` 屏蔽 Debian 自带单实例服务。`linasd-priv` 的 D-Bus 接口新增实例参数，并按 `SO_PEERCRED` UID 限制媒体服务只能修改自身实例（`global` 仅主控可改）；媒体应用保存后通过主控内部 API `POST /internal/v1/media/dlna-state` 校验端口冲突、写入 `media.dlna.apps` 并重渲染防火墙；任一步失败回滚旧配置。真机多实例并发、systemd 模板实例启动与客户端发现仍需在镜像上验证。
+3. **跨进程 GPU 转码租约已收归主控内部 API 仲裁（代码层完成，真机待演练）**：新增 `/run/linas/internal.sock`（`linas:linas 0660`），主控 `internal_api.rs` 用内核 `SO_PEERCRED` 识别 `linas-cinema/linas-photos/linas-music`，提供 `POST /internal/v1/transcode/leases`、`POST .../{id}/renew`、`DELETE .../{id}`。租约持久化在 `transcode_leases`（迁移 `0047`），CPU 并发上限与 GPU 独占检查由主控单写者统一判定，TTL 90 秒、后台 30 秒 `lease_sweep` 回收崩溃进程租约；`assign_accelerator` 等接口拒绝正在转码的 GPU。媒体应用每 20 秒续期，续期失败自动终止转码会话，硬件转码失败回退 CPU 时先释放硬件租约再申请 CPU 租约。真机仍需验证 NVENC/VAAPI 实际转码会话、GPU 分配竞争与主控重启时租约回收。
 
 ## 2. 资源隔离与 ZFS ARC 上限
 
@@ -66,7 +66,7 @@
 - 所有 SQL 参数化；数据库迁移脚本 `IF NOT EXISTS` 可重复执行（`migrations/`）。
 - 配置类写操作失败回滚已有代码路径（例如 `save_dlna` 在 DB 更新失败时恢复旧 `media.dlna` 设置；`create_forward` 应用防火墙失败删除刚插入的行）。
 - 敏感操作审计通过 `audit_action` 落审计表并校验哈希链；`linasd-priv` 写文件采用临时文件 + `rename` 原子替换并拒绝符号链接目标。
-- 危险操作确认级别现状：Shell root 手动运行要求密码再认证；系统更新要求显式确认文本与预检令牌；磁盘擦除走独立 `WipeDevice` 接口与确认流程，禁止裸 `dd` 传非白名单参数。
+- 危险操作确认级别现状：Shell root 手动运行要求密码再认证；系统更新要求显式确认文本与预检令牌；磁盘擦除要求磁盘序列号 + 当前账户密码并禁止系统盘/在线池成员盘；成员盘退役、外接盘格式化、存储池删除/替换、数据集删除、快照回滚均要求与目标名称一致的确认文本；**快照永久删除自本轮起也要求确认文本等于快照名称**（前端使用站内 `uiPrompt`，后端在保护快照检查后校验），并审计落表。禁止裸 `dd` 传非白名单参数。
 
 ### 4.2 ZFS 版本兼容矩阵原则
 

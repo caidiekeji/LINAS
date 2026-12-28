@@ -43,6 +43,8 @@ jobs:
           cargo clippy -p linasd-priv --all-targets --locked -- -D warnings
       - name: Check workspace
         run: cargo check --workspace --all-targets --locked
+      - name: Run core integration tests
+        run: cargo test -p linasd --test gpu_lease --test firewall_nft --test prd_backend --locked -- --test-threads=1
       - name: Build release binaries
         run: cargo build --release --locked -p linasd -p linasd-priv
       - uses: actions/upload-artifact@v4
@@ -52,3 +54,29 @@ jobs:
             target/release/linasd
             target/release/linasd-priv
           if-no-files-found: error
+
+  cargo-audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit dependencies for known vulnerabilities
+        run: cargo audit
+
+  zfs-drill:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ZFS userspace and kernel module
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zfsutils-linux "linux-modules-extra-$(uname -r)" || sudo apt-get install -y zfs-dkms zfsutils-linux
+          sudo modprobe zfs
+          zpool version
+      - name: Run ZFS resilience drill (required gate)
+        env:
+          LINAS_ZFS_DRILL_REQUIRED: "1"
+        run: sudo --preserve-env=LINAS_ZFS_DRILL_REQUIRED bash scripts/zfs_resilience_drill.sh

@@ -12,6 +12,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr = config.addr;
     let (app, state) = linasd::init_app(config).await?;
     linasd::security::spawn_background(state.clone()).await;
+    // 媒体服务通过 Unix socket 内部接口向主控申请转码租约与同步 DLNA 状态，身份由内核 SO_PEERCRED 校验。
+    let internal_state = state.clone();
+    let internal_socket = state.config.internal_socket.clone();
+    tokio::spawn(async move {
+        if let Err(error) = linasd::internal_api::serve_at(internal_state, &internal_socket, linasd::internal_api::InternalAuth::from_system()).await {
+            tracing::error!(%error, socket = %internal_socket.display(), "linasd internal API stopped");
+        }
+    });
     // 首启即幂等应用与数据库实时配置一致的默认拒绝防火墙（静态 /etc/nftables.conf 已在网络前加载兜底）。
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;

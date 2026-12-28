@@ -56,12 +56,6 @@ fn media_kind(ext: &str) -> Option<(&'static str, &'static str)> {
 }
 
 fn default_true() -> bool { true }
-fn default_port() -> u16 { 8200 }
-
-fn bad_cmd_error(trace: &str, what: &str, out: &super::CmdOutput) -> ApiError {
-    let detail = if out.stderr.trim().is_empty() { format!("{what}失败（退出码 {:?}）", out.status) } else { format!("{what}失败：{}", out.stderr.trim().chars().take(300).collect::<String>()) };
-    ApiError::new(trace, StatusCode::BAD_GATEWAY, "LINAS-APP-DEP-002", "系统命令执行失败", detail)
-}
 
 fn host_pool<'a>(state: &'a AppState, trace: &str) -> ApiResult<&'a sqlx::SqlitePool> {
     state.host_pool.as_ref().ok_or_else(|| {
@@ -1041,19 +1035,44 @@ pub async fn public_media_download(State(state): State<AppState>, AxPath(token):
 pub async fn get_dlna(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
     let val: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
-    let cfg: Value = val.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_else(|| json!({"enabled": false, "library_ids": [], "user_groups": [], "port": 8200}));
-    let active = priv_raw(&state, "GetDlnaStatus", ()).await.unwrap_or_else(|_| "unknown".into());
+    let cfg: Value = val.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_else(|| json!({"enabled": false, "library_ids": [], "user_groups": [], "port": state.config.kind.dlna_port()}));
+    let active = priv_raw(&state, "GetDlnaStatus", state.config.kind.key().to_string()).await.unwrap_or_else(|_| "unknown".into());
     Ok(Json(json!({"config": cfg, "service_state": active})))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DlnaReq { pub enabled: bool, #[serde(default)] pub library_ids: Vec<String>, #[serde(default)] pub user_groups: Vec<String>, #[serde(default = "default_port")] pub port: u16 }
+pub struct DlnaReq { pub enabled: bool, #[serde(default)] pub library_ids: Vec<String>, #[serde(default)] pub user_groups: Vec<String>, #[serde(default)] pub port: Option<u16> }
+
+async fn dlna_entries(state: &AppState, library_ids: &[String], trace: &str) -> ApiResult<Vec<(String, String)>> {
+    let dlna_kind = match state.config.kind { AppKind::Cinema => "V", AppKind::Photos => "P", AppKind::Music => "A" };
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for lib in library_ids {
+        let row = sqlx::query("SELECT mount_path, subpath FROM media_libraries WHERE id = ?").bind(lib).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
+        let row = row.ok_or_else(|| ApiError::field(trace, "library_ids", format!("媒体库不存在: {lib}")))?;
+        let mount = row_str(&row, "mount_path"); let sub = row_str(&row, "subpath");
+        let full = if sub.is_empty() { mount } else { format!("{}/{}", mount.trim_end_matches('/'), sub) };
+        if !Path::new(&full).is_dir() { continue; }
+        entries.push((dlna_kind.to_string(), full));
+    }
+    Ok(entries)
+}
+
+fn dlna_friendly_name(state: &AppState) -> String {
+    format!("LINAS {} ({})", state.config.kind.dlna_label(), state.config.hostname.replace(['\n', '\r'], ""))
+}
+
+async fn apply_dlna_instance(state: &AppState, enabled: bool, port: u16, entries: Vec<(String, String)>, trace: &str) -> ApiResult<()> {
+    let body = (state.config.kind.key().to_string(), enabled, port, entries, true, dlna_friendly_name(state));
+    priv_call_void(state, "ApplyDlna", body).await.map_err(|e| priv_error(trace, "ApplyDlna", e))
+}
 
 pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<RequestId>, ctx: AuthContext, NasJson(body): NasJson<DlnaReq>) -> ApiResult<Json<Value>> {
     let trace = &req.0; require_cap(&ctx, trace, "media.use")?;
     if ctx.user.role != AppRole::Owner { return Err(ApiError::forbidden(trace, "LINAS-APP-AUTHZ-001", "仅应用所有者可配置 DLNA")); }
-    if body.port == 0 { return Err(ApiError::field(trace, "port", "端口必须为 1–65535")); }
+    let port = body.port.unwrap_or_else(|| state.config.kind.dlna_port());
+    if port == 0 { return Err(ApiError::field(trace, "port", "端口必须为 1–65535")); }
+    let mut entries: Vec<(String, String)> = Vec::new();
     if body.enabled {
         if body.library_ids.is_empty() || body.user_groups.is_empty() { return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-DLNA-CONFIG", "DLNA 配置不完整", "启用 DLNA 前必须配置媒体库与用户组映射")); }
         let user_count: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM users WHERE status = 'active'").fetch_one(&state.pool).await.unwrap_or(0);
@@ -1062,25 +1081,49 @@ pub async fn save_dlna(State(state): State<AppState>, Extension(req): Extension<
             let owner_exists = user_count > 0 && sqlx::query_scalar::<_, i64>("SELECT COUNT(1) FROM users WHERE role = 'owner' AND status = 'active'").fetch_one(&state.pool).await.unwrap_or(0) > 0;
             if !valid && !(gid == "owner" && owner_exists) { return Err(ApiError::field(trace, "user_groups", format!("用户组不存在: {gid}"))); }
         }
-        let dlna_kind = match state.config.kind { AppKind::Cinema => "V", AppKind::Photos => "P", AppKind::Music => "A" };
-        let mut entries: Vec<(String, String)> = Vec::new();
-        for lib in &body.library_ids {
-            let row = sqlx::query("SELECT mount_path, subpath FROM media_libraries WHERE id = ?").bind(lib).fetch_optional(&state.pool).await.map_err(|_| internal(trace))?;
-            let row = row.ok_or_else(|| ApiError::field(trace, "library_ids", format!("媒体库不存在: {lib}")))?;
-            let mount = row_str(&row, "mount_path"); let sub = row_str(&row, "subpath");
-            let full = if sub.is_empty() { mount } else { format!("{}/{}", mount.trim_end_matches('/'), sub) };
-            if !Path::new(&full).is_dir() { continue; }
-            entries.push((dlna_kind.to_string(), full));
-        }
+        entries = dlna_entries(&state, &body.library_ids, trace).await?;
         if entries.is_empty() { return Err(ApiError::field(trace, "library_ids", "没有可用的媒体库目录")); }
-        priv_call_void(&state, "ApplyDlna", (true, body.port, entries, true, "LINAS NAS".to_string())).await.map_err(|e| priv_error(trace, "ApplyDlna", e))?;
-    } else {
-        priv_call_void(&state, "ApplyDlna", (false, body.port, Vec::<(String, String)>::new(), true, "LINAS NAS".to_string())).await.map_err(|e| priv_error(trace, "ApplyDlna", e))?;
     }
-    let now = iso_now(); let cfg = json!({"enabled": body.enabled, "library_ids": body.library_ids, "user_groups": body.user_groups, "port": body.port});
-    sqlx::query("INSERT INTO app_settings (key, value, updated_by, updated_at) VALUES ('media.dlna', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at")
-        .bind(cfg.to_string()).bind(&ctx.user.id).bind(&now).execute(&state.pool).await.map_err(|error| { tracing::error!(error = %error, "save app dlna setting failed"); internal(trace) })?;
+    let previous_raw: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'media.dlna'").fetch_optional(&state.pool).await.unwrap_or(None);
+    let previous: Option<Value> = previous_raw.as_deref().and_then(|raw| serde_json::from_str(raw).ok());
+
+    apply_dlna_instance(&state, body.enabled, port, entries, trace).await?;
+    // 先让主控校验端口并重渲染防火墙；失败则恢复旧的 minidlna 配置，避免服务已启用但暴露范围不可控。
+    if let Err((status, code, title, detail)) = super::internal::sync_dlna_state(&state, body.enabled, port).await {
+        let rolled_back = rollback_dlna_config(&state, previous.as_ref(), trace).await;
+        tracing::warn!(%status, code = %code, detail = %detail, rolled_back, "应用 DLNA 防火墙同步失败，已回滚实例配置");
+        return Err(ApiError::new(trace, status, code.as_str(), title.as_str(), detail));
+    }
+    let now = iso_now(); let cfg = json!({"enabled": body.enabled, "library_ids": body.library_ids, "user_groups": body.user_groups, "port": port});
+    if let Err(error) = sqlx::query("INSERT INTO app_settings (key, value, updated_by, updated_at) VALUES ('media.dlna', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at")
+        .bind(cfg.to_string()).bind(&ctx.user.id).bind(&now).execute(&state.pool).await {
+        tracing::error!(%error, "保存应用 DLNA 设置失败，回滚实例配置");
+        let rolled_back = rollback_dlna_config(&state, previous.as_ref(), trace).await;
+        tracing::warn!(rolled_back, "应用 DLNA 实例配置回滚结果");
+        return Err(internal(trace));
+    }
     Ok(Json(json!({"saved": true, "config": cfg})))
+}
+
+/// 回滚到保存前的 DLNA 配置（包含 minidlna 实例与主控防火墙端口状态），仅记录失败不覆盖原始错误。
+async fn rollback_dlna_config(state: &AppState, previous: Option<&Value>, trace: &str) -> bool {
+    let (enabled, port, ids) = match previous {
+        Some(prev) => (
+            prev["enabled"].as_bool().unwrap_or(false),
+            prev["port"].as_u64().filter(|p| (1..=65535).contains(p)).unwrap_or(state.config.kind.dlna_port() as u64) as u16,
+            prev["library_ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default(),
+        ),
+        None => (false, state.config.kind.dlna_port(), Vec::new()),
+    };
+    let entries = if enabled { dlna_entries(state, &ids, trace).await.unwrap_or_default() } else { Vec::new() };
+    let mut ok = apply_dlna_instance(state, enabled, port, entries, trace).await.is_ok();
+    if ok {
+        if let Err((_, _, _, detail)) = super::internal::sync_dlna_state(state, enabled, port).await {
+            tracing::warn!(%detail, "回滚主控 DLNA 端口状态失败");
+            ok = false;
+        }
+    }
+    ok
 }
 
 // ---------------- Transcoding ----------------
@@ -1121,9 +1164,41 @@ async fn cleanup_hls_sessions(state: &AppState, keep: Option<&str>) {
         }
     }
     for (dir, lease) in removed {
-        crate::gpu::release_transcode_lease(&state.host_pool.clone().unwrap_or_else(|| state.pool.clone()), &lease).await;
+        if let Some(id) = lease.lease_id.as_deref() { super::internal::release(&state, id).await; }
         tokio::spawn(async move { let _ = tokio::fs::remove_dir_all(dir).await; });
     }
+}
+
+/// 每 20 秒向主控续期本进程活跃的转码租约（TTL 90 秒）。
+/// 主控明确返回租约已失效时终止对应 ffmpeg 会话并清理临时目录；网络/主控临时不可用只告警并在下周期重试。
+pub fn spawn_lease_keeper(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(20));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let leases: Vec<(String, String)> = {
+                let map = hls_sessions().lock().await;
+                map.iter().filter_map(|(sid, s)| s.lease.lease_id.clone().map(|id| (sid.clone(), id))).collect()
+            };
+            for (sid, lease_id) in leases {
+                match super::internal::renew(&state, &lease_id).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(session = %sid, lease = %lease_id, "转码租约已失效，终止本地转码会话");
+                        let removed = { hls_sessions().lock().await.remove(&sid) };
+                        if let Some(mut session) = removed {
+                            let _ = session.child.start_kill();
+                            let _ = session.child.wait().await;
+                            let dir = session.dir;
+                            tokio::spawn(async move { let _ = tokio::fs::remove_dir_all(dir).await; });
+                        }
+                    }
+                    Err(error) => tracing::warn!(session = %sid, %error, "转码租约续期暂时失败，下个周期重试"),
+                }
+            }
+        }
+    });
 }
 
 fn playlist_ready(path: &Path) -> bool {
@@ -1502,17 +1577,17 @@ pub async fn hls_playlist(State(state): State<AppState>, Extension(req): Extensi
     let log_path = dir.join("ffmpeg.log");
     let base_vf = transcode_filter(&probe, max_height);
     let spec = HlsCmdSpec { path: &path, start, is_bluray, playlist_id: playlist_id.as_deref(), guide_path: None, base_vf: &base_vf, sub_mode: sub_mode.as_ref(), audio_index, audio_channels, seg_pattern: &seg_pattern, playlist: &playlist };
-    let gpu_pool = state.host_pool.clone().unwrap_or_else(|| state.pool.clone());
-    let mut lease = match crate::gpu::acquire_transcode_lease(&gpu_pool, &id).await {
+    let mut lease = match super::internal::acquire(&state, &id, false).await {
         Ok(l) => l,
-        Err((status, code, title, detail)) => { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::new(trace, status, code, title, detail)); }
+        Err((status, code, title, detail)) => { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::new(trace, status, code.as_str(), title.as_str(), detail)); }
     };
     let mut child; let mut started_hw = lease.hw.is_some();
     loop {
         let mut cmd = build_hls_cmd(&spec, lease.hw.as_ref(), &log_path).map_err(|_| { internal(trace) })?;
         child = match cmd.spawn() { Ok(c) => c, Err(e) => {
             tracing::error!(error = %e, "spawn ffmpeg hls failed");
-            crate::gpu::release_transcode_lease(&gpu_pool, &lease).await; let _ = tokio::fs::remove_dir_all(&dir).await;
+            if let Some(lease_id) = lease.lease_id.as_deref() { super::internal::release(&state, lease_id).await; }
+            let _ = tokio::fs::remove_dir_all(&dir).await;
             return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "无法启动实时转码", "ffmpeg 启动失败"));
         }};
         let mut ready = false; let mut exited = false;
@@ -1527,16 +1602,16 @@ pub async fn hls_playlist(State(state): State<AppState>, Extension(req): Extensi
         if lease.hw.is_some() {
             // 硬件编码启动失败：释放硬件租约并回退 CPU（策略默认开启时）。
             tracing::warn!(log = %log.chars().take(400).collect::<String>(), media = %id, "hardware hls transcode failed, falling back to cpu");
-            crate::gpu::release_transcode_lease(&gpu_pool, &lease).await;
+            if let Some(lease_id) = lease.lease_id.as_deref() { super::internal::release(&state, lease_id).await; }
             let _ = tokio::fs::remove_file(&playlist).await;
             if let Ok(rd) = std::fs::read_dir(&dir) { for e in rd.flatten() { let n = e.file_name().to_string_lossy().to_string(); if n.starts_with("seg_") { let _ = std::fs::remove_file(e.path()); } } }
-            match crate::gpu::acquire_cpu_lease(&gpu_pool, &id).await {
+            match super::internal::acquire(&state, &id, true).await {
                 Ok(l) => { lease = l; continue; }
-                Err((status, code, title, detail)) => { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-MEDIA-002", title, format!("{detail}（硬件转码失败后无法回退：{}）", detail))); }
+                Err((_status, _code, title, detail)) => { let _ = tokio::fs::remove_dir_all(&dir).await; return Err(ApiError::new(trace, StatusCode::SERVICE_UNAVAILABLE, "LINAS-MEDIA-002", title.as_str(), format!("{detail}（硬件转码失败后无法回退）"))); }
             }
         }
         tracing::error!(exited, log = %log.chars().take(500).collect::<String>(), media = %id, "hls transcode failed to produce playlist");
-        crate::gpu::release_transcode_lease(&gpu_pool, &lease).await;
+        if let Some(lease_id) = lease.lease_id.as_deref() { super::internal::release(&state, lease_id).await; }
         let _ = tokio::fs::remove_dir_all(&dir).await;
         return Err(ApiError::new(trace, StatusCode::UNPROCESSABLE_ENTITY, "LINAS-MEDIA-001", "实时转码启动失败", if exited { "ffmpeg 提前退出，请确认媒体编码或安装 libx264 编码器" } else { "等待首个转码分片超时" }));
     }

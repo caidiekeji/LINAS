@@ -98,6 +98,21 @@
   - MiniDLNA 仍为共享单实例配置（`minidlna@<app>` 多实例未实现）；跨进程 GPU 转码租约主控 API 仲裁未实现（已修复伪租约与吞错）；未一次性拆 6 个领域守护进程；严格 CSP（`script-src 'unsafe-inline'`/`onclick` 收敛）未上线。
   - `cargo fmt --all` 未全仓执行；`cargo audit` 未接入 CI。
 
+## 6.3 本轮补充验证（跨进程租约仲裁、DLNA 多实例、危险操作确认与 CI 门禁）
+
+- **GPU 转码租约主控仲裁**：新增迁移 `0047_transcode_leases.sql`、`crates/linasd/src/internal_api.rs`、媒体侧 Unix HTTP 客户端 `media_app/internal.rs`；`gpu.rs` 删除进程内 `CPU_ACTIVE`，CPU 并发/GPU 占用从 `transcode_leases` 统一判定；`security.rs` 30 秒循环回收过期租约；三个媒体 unit 增加 `LINAS_INTERNAL_SOCKET=/run/linas/internal.sock`。
+- **MiniDLNA 实例隔离**：新增 `packaging/systemd/linas-dlna@.service`；`linasd-priv` 的 `PrivConfig` 改为 `media_apps: Vec<(String,u32)>`，`ApplyDlna`/`GetDlnaStatus` 增加实例名并按 UID 限定媒体服务只能操作自身实例；镜像生成 4 个 `/etc/minidlna-*.conf`、缓存/日志目录并 mask 自带 `minidlna.service`；主控 `media.rs` 校验全局端口冲突并在失败时回滚 MiniDLNA 配置；媒体应用保存后经内部 API 同步端口并重渲染防火墙（`network.rs` 同时放行启用实例的 1900/端口）；任一失败按旧配置回滚。
+- **危险存储操作收口**：核查 `start_erase`（序列号 + 密码）、`retire_pool_member`/`format_external`/`replace_pool_device`（确认文本）、`delete_pool`/`delete_dataset`/`rollback_snapshot`/`release`（确认文本 + 保护检查）；补齐 `delete_snapshot` 确认文本校验（`confirm == 快照名`）并更新前端 `uiPrompt` 与 `prd_backend` 测试。
+- **CI 门禁**：`.github/workflows/ci.yml` 新增 `cargo-audit`（漏洞门禁）与 `zfs-drill`（`ubuntu-24.04` 安装 ZFS 模块后以 `LINAS_ZFS_DRILL_REQUIRED=1` 运行 `scripts/zfs_resilience_drill.sh`，任何跳过都判失败）。
+- **本轮实测**：
+  - `cargo test -p linasd-priv --locked` 7 项通过；`cargo clippy -p linasd-priv --all-targets --locked -- -D warnings` 通过（含 D-Bus 六元组签名、实例隔离、跨实例/跨 UID 拒绝、实例配置互不覆盖与 systemctl 调用断言）。
+  - 新增 `crates/linasd/tests/gpu_lease.rs` 3 项通过：双 UID 共享全局 CPU 配额与 429、跨应用续期/释放拒绝、重复释放幂等、过期租约 sweep 回收、DLNA 端口冲突 409 与多实例防火墙渲染、真实 Unix 套接字内核 `SO_PEERCRED` 识别与 0660 权限。
+  - `scripts/check_code_quality.py` 输出 `QUALITY_GUARDRAILS_OK`；`image/tests` 13 项通过（新增 DLNA 实例 unit/镜像配置/mask 断言）；`packaging/tests` 7 项通过；`web/*.js` 全部 `node --check` 通过。
+  - `scripts/zfs_resilience_drill.sh`：非 root 默认返回 77；`LINAS_ZFS_DRILL_REQUIRED=1` 时返回 1（门禁不可跳过）。GitHub 托管 runner 上真实 ZFS 演练结果以 Actions `zfs-drill` job 为准，本地无特权环境未执行真实池创建。
+  - `cargo check --workspace --all-targets --locked` 最终 exit 0（lib 既有告警未清理）；受影响集成测试全部通过：`firewall_nft` 1、`gpu_lease` 3、`media_apps` 3、`nas_api` 1、`prd_backend` 2（含删除快照缺少确认 400、确认文本错误 422、确认正确后不再被确认校验拦截、保护快照 409）。
+  - `cargo audit` 与 `zfs-drill` 的 CI 结果需推送后由 GitHub Actions 实测确认；本轮未在本地执行 `cargo audit`（需联网拉取 advisory DB）。
+- **仍未完成/不宣称的项**：未拆分六领域进程；主 crate clippy 基线告警未全量清理；前端 `innerHTML`/内联 `onclick` 未收敛故未启用严格 CSP；未重建镜像、未做 UEFI/QEMU/真机 systemd 多实例与真实 GPU 转码演练。
+
 ## 7. 维护规则
 
 1. 任何 PRD 外新增能力必须先在 `00-index.md` 编号反查表中登记或明确标“实验/范围外”；禁止只写代码不更新 PRD。

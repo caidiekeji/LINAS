@@ -309,7 +309,7 @@ async fn ntp_config_sync_manual_time_and_failure_paths() {
             root: priv_root_path.clone(),
             zoneinfo_dir: PathBuf::from("/usr/share/zoneinfo"),
             allowed_uid: unsafe { libc::getuid() },
-            media_uids: vec![],
+            media_apps: vec![],
             chrony_conf_dir: conf_dir.clone(),
             chronyc_path: stubs.chronyc.clone(),
             systemctl_path: stubs.systemctl.clone(),

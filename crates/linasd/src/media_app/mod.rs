@@ -5,6 +5,7 @@
 //! listener, SQLite database, accounts, sessions, media libraries and index.
 
 pub mod auth;
+pub mod internal;
 pub mod media;
 
 use std::{fs, net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
@@ -46,6 +47,13 @@ impl AppKind {
     pub fn public_port(self) -> u16 {
         match self { Self::Cinema => 8005, Self::Photos => 8006, Self::Music => 8007 }
     }
+    /// 每个媒体应用拥有独立 DLNA 实例与固定默认端口，避免三个应用互相覆盖同一份 minidlna.conf。
+    pub fn dlna_port(self) -> u16 {
+        match self { Self::Cinema => 8201, Self::Photos => 8202, Self::Music => 8203 }
+    }
+    pub fn dlna_label(self) -> &'static str {
+        match self { Self::Cinema => "影视", Self::Photos => "相册", Self::Music => "音乐" }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +66,7 @@ pub struct AppConfig {
     pub trust_proxy: bool,
     pub hostname: String,
     pub priv_bus_address: Option<String>,
+    pub internal_socket: PathBuf,
 }
 
 impl AppConfig {
@@ -74,10 +83,13 @@ impl AppConfig {
         let trust_proxy = std::env::var("LINAS_TRUST_PROXY").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
         let hostname = std::env::var("LINAS_HOSTNAME").unwrap_or_else(|_| fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "linas".into()));
         let priv_bus_address = std::env::var("LINAS_PRIV_BUS_ADDRESS").ok().filter(|v| !v.trim().is_empty());
-        Ok(Self { kind, addr, data_dir, host_db_path, cookie_secure, trust_proxy, hostname, priv_bus_address })
+        let internal_socket = std::env::var("LINAS_INTERNAL_SOCKET").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+            .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/run/linas/internal.sock"));
+        Ok(Self { kind, addr, data_dir, host_db_path, cookie_secure, trust_proxy, hostname, priv_bus_address, internal_socket })
     }
 
     pub fn for_test(kind: AppKind, data_dir: PathBuf, host_db_path: Option<PathBuf>) -> Self {
+        let internal_socket = data_dir.join("..").join("internal-test.sock");
         Self {
             kind,
             addr: "127.0.0.1:0".parse().expect("valid test socket address"),
@@ -87,6 +99,7 @@ impl AppConfig {
             trust_proxy: false,
             hostname: "linas-test".into(),
             priv_bus_address: None,
+            internal_socket,
         }
     }
 

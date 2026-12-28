@@ -317,9 +317,16 @@ async fn render_firewall_inner(state: &AppState, trace: &str) -> ApiResult<Strin
     }
     let mgmt_ports = format!("tcp dport {{ 22, {http_port}, {https_port}, {app_ports} }}");
     conf.push_str("        ct state established,related accept\n        ct state invalid drop\n        ip protocol icmp accept\n        meta l4proto ipv6-icmp accept\n");
-    // F-48：DLNA 的外部客户端按白名单 CIDR 过滤（SSDP 发现 UDP 1900 + 媒体 HTTP 端口）。
-    let dlna = get_setting(&state.pool, "media.dlna").await.unwrap_or(Value::Null);
-    if dlna["enabled"].as_bool() == Some(true) {
+    // F-48：DLNA 外部客户端按各实例白名单 CIDR 过滤（SSDP 发现 UDP 1900 + 媒体 HTTP 端口）。
+    // 主控实例读取 media.dlna；影视/相册/音乐三个独立 DLNA 实例读取经内部 API 同步的 media.dlna.apps。
+    let global_dlna = get_setting(&state.pool, "media.dlna").await.unwrap_or(Value::Null);
+    let app_dlna = get_setting(&state.pool, "media.dlna.apps").await.unwrap_or(Value::Null);
+    let mut dlna_instances: Vec<Value> = Vec::new();
+    if global_dlna["enabled"].as_bool() == Some(true) { dlna_instances.push(global_dlna); }
+    for key in ["cinema", "photos", "music"] {
+        if app_dlna[key]["enabled"].as_bool() == Some(true) { dlna_instances.push(app_dlna[key].clone()); }
+    }
+    for dlna in dlna_instances {
         let port = dlna["port"].as_u64().filter(|p| (1..=65535).contains(p)).unwrap_or(8200);
         let configured: Vec<String> = dlna["allowed_clients"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let defaults = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"];

@@ -1,6 +1,5 @@
 //! A-56 GPU 与加速器分配：设备探测、独占/会话租约、转码策略与回退、自检、占用历史与掉线告警。
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use axum::{Extension, Json, extract::{Path as AxPath, Query, State}, http::{HeaderMap, StatusCode}};
 use serde::Deserialize;
@@ -8,7 +7,6 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use crate::{AppState, error::{ApiError, ApiResult}, nas_common::{NasJson, audit_action, bad_cmd_error, get_setting, iso_now, new_id, priv_exec, priv_write_file, put_setting, require_cap, row_str}, request_id::RequestId};
-use std::collections::HashMap;
 
 fn internal(t: &str) -> ApiError { ApiError::internal(t) }
 fn nf(t: &str, what: &str) -> ApiError { ApiError::new(t, StatusCode::NOT_FOUND, "LINAS-NOT-FOUND", "目标不存在", format!("{what}不存在")) }
@@ -221,8 +219,10 @@ pub async fn list_accelerators(State(state): State<AppState>, Extension(req): Ex
         .into_iter().map(|r| json!({"id": row_str(&r,"id"),"event_type": row_str(&r,"event_type"),"pci_address": row_str(&r,"pci_address"),"assigned_type": row_str(&r,"assigned_type"),"assigned_id": row_str(&r,"assigned_id"),"detail": row_str(&r,"detail"),"created_at": row_str(&r,"created_at")})).collect::<Vec<_>>();
     let policy = load_policy(&state).await;
     let iommu_enabled = Path::new("/sys/kernel/iommu_groups").read_dir().map(|mut d| d.next().is_some()).unwrap_or(false);
-    let active_transcode: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM gpu_assignments WHERE assigned_type = 'transcode' AND status = 'active'").fetch_one(&state.pool).await.unwrap_or(0);
-    Ok(Json(json!({"items": devices, "assignments": assignments, "events": events, "policy": policy, "iommu_enabled": iommu_enabled, "vfio_available": Path::new("/sys/bus/pci/drivers/vfio-pci").exists(), "active_hw_sessions": active_transcode, "cpu_active": CPU_ACTIVE.load(Ordering::Relaxed)})))
+    let now = iso_now();
+    let active_transcode: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM transcode_leases WHERE kind = 'hw' AND status = 'active' AND expires_at > ?").bind(&now).fetch_one(&state.pool).await.unwrap_or(0);
+    let active_cpu: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM transcode_leases WHERE kind = 'cpu' AND status = 'active' AND expires_at > ?").bind(&now).fetch_one(&state.pool).await.unwrap_or(0);
+    Ok(Json(json!({"items": devices, "assignments": assignments, "events": events, "policy": policy, "iommu_enabled": iommu_enabled, "vfio_available": Path::new("/sys/bus/pci/drivers/vfio-pci").exists(), "active_hw_sessions": active_transcode, "cpu_active": active_cpu})))
 }
 
 pub async fn probe_accelerators(State(state): State<AppState>, Extension(req): Extension<RequestId>, headers: HeaderMap, ctx: crate::auth::AuthContext) -> ApiResult<Json<Value>> {
@@ -285,6 +285,9 @@ pub async fn assign_accelerator(State(state): State<AppState>, Extension(req): E
     let Some(dev) = devices.iter().find(|d| d["pci_address"] == pci.as_str()) else { return Err(ApiError::field(trace, "pci_address", "加速设备不存在或已掉线")); };
     if let Some(occ) = active_exclusive(&state, &pci).await {
         return Err(conflict_gpu(trace, "LINAS-GPU-BUSY", "设备已被占用", format!("{} 已被 {}（{}）占用，请先释放", pci, occ["assigned_type"].as_str().unwrap_or(""), occ["assigned_id"].as_str().unwrap_or(""))));
+    }
+    if active_hw_lease_on(&state.pool, &pci).await {
+        return Err(conflict_gpu(trace, "LINAS-GPU-BUSY", "设备正在转码", format!("{pci} 存在进行中的硬件转码会话，请等待播放结束或稍后重试")));
     }
     let id = new_id(); let now = iso_now();
     match body.target_type.as_str() {
@@ -416,6 +419,9 @@ pub async fn selftest_accelerator(State(state): State<AppState>, Extension(req):
     if let Some(occ) = active_exclusive(&state, &pci).await {
         return Err(conflict_gpu(trace, "LINAS-GPU-BUSY", "设备正在被占用", format!("{} 正被 {} 使用，自检需在空闲状态运行", pci, occ["assigned_type"].as_str().unwrap_or(""))));
     }
+    if active_hw_lease_on(&state.pool, &pci).await {
+        return Err(conflict_gpu(trace, "LINAS-GPU-BUSY", "设备正在被占用", format!("{pci} 存在进行中的硬件转码会话，自检需在空闲状态运行")));
+    }
     let devices = scan_devices();
     let Some(dev) = devices.iter().find(|d| d["pci_address"] == pci.as_str()) else { return Err(ApiError::field(trace, "pci_address", "加速设备不存在")); };
     let vendor = dev["vendor_id"].as_str().unwrap_or(""); let driver = dev["driver"].as_str().unwrap_or(""); let render = dev["render_node"].as_str().unwrap_or("");
@@ -450,65 +456,103 @@ pub async fn selftest_accelerator(State(state): State<AppState>, Extension(req):
     Ok(Json(json!({"pci_address": pci, "result": result})))
 }
 
-// ---------------- 媒体转码租约 ----------------
+// ---------------- 媒体转码租约（主控统一仲裁） ----------------
+// 媒体进程分别运行在独立 UID 与独立进程中，不能在各自进程内计数；所有租约
+// 由主控写入 transcode_leases，并通过 Unix socket 内部 API 暴露给受信媒体进程。
 
-static CPU_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+pub const TRANSCODE_LEASE_TTL_SECS: i64 = 90;
+static LEASE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[derive(Clone, Debug)]
 pub struct TranscodeLease {
     pub lease_id: Option<String>,
     pub pci: String,
     pub hw: Option<HwKind>,
     pub cpu_slot: bool,
 }
+#[derive(Clone, Debug)]
 pub enum HwKind { Nvenc, Vaapi { node: String } }
 
 impl TranscodeLease {
     pub fn is_hw(&self) -> bool { self.hw.is_some() }
 }
-fn free_cpu_slot() -> bool {
-    loop {
-        let cur = CPU_ACTIVE.load(Ordering::SeqCst);
-        if cur >= 4 { return false; }
-        if CPU_ACTIVE.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() { return true; }
-    }
+
+pub struct LeaseGrant {
+    pub lease_id: String,
+    pub kind: &'static str,
+    pub pci: String,
+    pub hw: Option<HwKind>,
 }
 
-/// 媒体 HLS 会话启动时申请租约：优先按策略选择空闲硬件（会话级共享），否则按 CPU 并发/回退策略处理。
-pub async fn acquire_transcode_lease(pool: &sqlx::SqlitePool, media_id: &str) -> Result<TranscodeLease, (StatusCode, &'static str, &'static str, String)> {
-    let policy = load_policy_pool(pool).await;
+fn lease_expiry(now: chrono::DateTime<chrono::Utc>) -> String {
+    (now + chrono::Duration::seconds(TRANSCODE_LEASE_TTL_SECS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// 回收过期租约（媒体进程异常退出后未释放）并清理一周前的终态记录。
+pub async fn lease_sweep(state: &AppState) -> u64 {
+    let now = iso_now();
+    let expired = match sqlx::query("UPDATE transcode_leases SET status = 'expired', updated_at = ? WHERE status = 'active' AND expires_at <= ?")
+        .bind(&now).bind(&now).execute(&state.pool).await {
+        Ok(r) => r.rows_affected(),
+        Err(error) => { tracing::error!(%error, "回收过期转码租约失败"); return 0; }
+    };
+    if expired > 0 { tracing::warn!(expired, "回收过期转码租约（媒体进程未续期）"); }
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    if let Err(error) = sqlx::query("DELETE FROM transcode_leases WHERE status != 'active' AND updated_at < ?").bind(&cutoff).execute(&state.pool).await {
+        tracing::warn!(%error, "清理历史转码租约记录失败");
+    }
+    expired
+}
+
+async fn active_hw_lease_on(pool: &sqlx::SqlitePool, pci: &str) -> bool {
+    let now = iso_now();
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(1) FROM transcode_leases WHERE kind = 'hw' AND pci_address = ? AND status = 'active' AND expires_at > ?")
+        .bind(pci).bind(&now).fetch_one(pool).await.unwrap_or(0) > 0
+}
+
+/// 申请转码租约：优先按策略选择空闲且未被独占的硬件（会话级共享），否则按全局 CPU 并发/回退策略分配槽位。
+/// 调用方必须已通过内部接口身份校验（app 由调用方 UID 推导，不信任请求体）。
+pub async fn lease_acquire(state: &AppState, app: &str, media_id: &str, cpu_only: bool) -> Result<LeaseGrant, (StatusCode, &'static str, &'static str, String)> {
+    if media_id.is_empty() || media_id.len() > 128 || media_id.chars().any(char::is_control) {
+        return Err((StatusCode::BAD_REQUEST, "LINAS-MEDIA-004", "转码请求参数不合法", "媒体标识为空或格式无效".into()));
+    }
+    let _guard = LEASE_LOCK.lock().await;
+    lease_sweep(state).await;
+    let policy = load_policy_pool(&state.pool).await;
     let auto = policy["auto_select"].as_bool().unwrap_or(true);
     let fallback = policy["cpu_fallback"].as_bool().unwrap_or(true);
-    let cpu_limit = policy["cpu_concurrency"].as_i64().unwrap_or(2).clamp(1, 4) as usize;
+    let cpu_limit = policy["cpu_concurrency"].as_i64().unwrap_or(2).clamp(1, 4);
     let preferred = policy["media_gpu"].as_str().unwrap_or("");
-    let devices = reconcile_missing_pool(pool).await;
-    let mut candidates: Vec<&Value> = Vec::new();
-    if preferred != "cpu" {
+    let now = iso_now();
+    let expires = lease_expiry(chrono::Utc::now());
+    if !cpu_only && preferred != "cpu" {
+        let devices = reconcile_missing_pool(&state.pool).await;
+        let mut candidate: Option<(String, HwKind)> = None;
         for d in devices.iter() {
-            if !d["capabilities"]["transcode"].as_bool().unwrap_or(false) { continue; }
-            if !d["driver_loaded"].as_bool().unwrap_or(false) { continue; }
+            if !d["capabilities"]["transcode"].as_bool().unwrap_or(false) || !d["driver_loaded"].as_bool().unwrap_or(false) { continue; }
             let pci = d["pci_address"].as_str().unwrap_or("");
-            if active_exclusive_pool(pool, pci).await.is_some() { continue; }
-            if preferred.is_empty() || preferred == "auto" { if auto { candidates.push(d); } }
-            else if preferred == pci { candidates.push(d); }
+            if active_exclusive_pool(&state.pool, pci).await.is_some() { continue; }
+            let is_auto = preferred.is_empty() || preferred == "auto";
+            if is_auto && !auto { continue; }
+            if !is_auto && preferred != pci { continue; }
+            let vendor = d["vendor_id"].as_str().unwrap_or("");
+            let hw = if vendor == "0x10de" && Path::new("/dev/nvidia0").exists() { HwKind::Nvenc }
+                else if let Some(node) = d["render_node"].as_str() { HwKind::Vaapi { node: node.to_string() } }
+                else { continue };
+            candidate = Some((pci.to_string(), hw));
+            break;
         }
-    }
-    if let Some(dev) = candidates.first() {
-        let pci = dev["pci_address"].as_str().unwrap_or("").to_string();
-        let vendor = dev["vendor_id"].as_str().unwrap_or("");
-        let hw = if vendor == "0x10de" && Path::new("/dev/nvidia0").exists() { Some(HwKind::Nvenc) }
-            else { dev["render_node"].as_str().map(|n| HwKind::Vaapi { node: n.to_string() }) };
-        if let Some(kind) = hw {
-            let id = new_id(); let now = iso_now();
-            let detail = match &kind { HwKind::Nvenc => "NVENC", HwKind::Vaapi { .. } => "VAAPI" };
-            let inserted = sqlx::query("INSERT INTO gpu_assignments (id, pci_address, assigned_type, assigned_id, mode, status, detail, started_at, created_at, updated_at) VALUES (?, ?, 'transcode', ?, 'session', 'active', ?, ?, ?, ?)")
-                .bind(&id).bind(&pci).bind(media_id).bind(detail).bind(&now).bind(&now).bind(&now).execute(pool).await;
+        if let Some((pci, hw)) = candidate {
+            let id = new_id();
+            let detail = match &hw { HwKind::Nvenc => "NVENC", HwKind::Vaapi { .. } => "VAAPI" };
+            let inserted = sqlx::query("INSERT INTO transcode_leases (id, app, media_id, kind, pci_address, hw_detail, status, expires_at, created_at, updated_at) VALUES (?, ?, ?, 'hw', ?, ?, 'active', ?, ?, ?)")
+                .bind(&id).bind(app).bind(media_id).bind(&pci).bind(detail).bind(&expires).bind(&now).bind(&now).execute(&state.pool).await;
             match inserted {
                 Ok(_) => {
-                    events_insert_pool(pool, "assign", &pci, "transcode", media_id, &format!("转码会话共享租约（{detail}）")).await;
-                    return Ok(TranscodeLease { lease_id: Some(id), pci, hw: Some(kind), cpu_slot: false });
+                    events_insert_pool(&state.pool, "assign", &pci, "transcode", media_id, &format!("{app} 转码会话共享硬件租约（{detail}）")).await;
+                    return Ok(LeaseGrant { lease_id: id, kind: "hw", pci, hw: Some(hw) });
                 }
                 Err(error) => {
-                    // 媒体服务以只读连接打开宿主库时，绝不返回一条实际未落库的“伪独占租约”；按策略回退 CPU 或显式报错。
                     tracing::warn!(%error, %pci, "GPU 转码租约写入失败，未建立硬件租约");
                     if !fallback {
                         return Err((StatusCode::SERVICE_UNAVAILABLE, "LINAS-MEDIA-003", "转码租约登记失败", "硬件转码租约未能写入共享状态，且策略禁止 CPU 回退".into()));
@@ -520,45 +564,49 @@ pub async fn acquire_transcode_lease(pool: &sqlx::SqlitePool, media_id: &str) ->
     if !fallback {
         return Err((StatusCode::TOO_MANY_REQUESTS, "LINAS-MEDIA-002", "无可用转码资源", "没有空闲硬件加速器且未开启 CPU 回退，请稍后重试".into()));
     }
-    // CPU 槽位并发：基于当前媒体会话，全局不超过策略并发；先检查原子计数。
-    let mut acquired = false;
-    loop {
-        let cur = CPU_ACTIVE.load(Ordering::SeqCst);
-        if cur >= cpu_limit { break; }
-        if CPU_ACTIVE.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() { acquired = true; break; }
-    }
-    if !acquired {
+    let active_cpu: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM transcode_leases WHERE kind = 'cpu' AND status = 'active' AND expires_at > ?").bind(&now).fetch_one(&state.pool).await
+        .map_err(|error| { tracing::error!(%error, "统计 CPU 转码租约失败"); (StatusCode::SERVICE_UNAVAILABLE, "LINAS-MEDIA-005", "转码租约服务不可用", "无法读取转码并发状态".into()) })?;
+    if active_cpu >= cpu_limit {
         return Err((StatusCode::TOO_MANY_REQUESTS, "LINAS-MEDIA-002", "转码并发已满", format!("没有空闲硬件加速器，CPU 转码并发已达上限 {cpu_limit} 路，请关闭其他播放后重试")));
     }
-    Ok(TranscodeLease { lease_id: None, pci: String::new(), hw: None, cpu_slot: true })
+    let id = new_id();
+    sqlx::query("INSERT INTO transcode_leases (id, app, media_id, kind, pci_address, hw_detail, status, expires_at, created_at, updated_at) VALUES (?, ?, ?, 'cpu', '', 'CPU', 'active', ?, ?, ?)")
+        .bind(&id).bind(app).bind(media_id).bind(&expires).bind(&now).bind(&now).execute(&state.pool).await
+        .map_err(|error| { tracing::error!(%error, "写入 CPU 转码租约失败"); (StatusCode::SERVICE_UNAVAILABLE, "LINAS-MEDIA-003", "转码租约登记失败", "CPU 转码租约未能写入共享状态".into()) })?;
+    Ok(LeaseGrant { lease_id: id, kind: "cpu", pci: String::new(), hw: None })
 }
 
-/// 仅申请 CPU 转码槽位（硬件编码失败后的回退路径，仍遵守并发与回退开关）。
-pub async fn acquire_cpu_lease(pool: &sqlx::SqlitePool, _media_id: &str) -> Result<TranscodeLease, (StatusCode, &'static str, &'static str, String)> {
-    let policy = load_policy_pool(pool).await;
-    if !policy["cpu_fallback"].as_bool().unwrap_or(true) {
-        return Err((StatusCode::TOO_MANY_REQUESTS, "LINAS-MEDIA-002", "未开启 CPU 回退", "硬件转码失败且策略禁止回退 CPU".into()));
+/// 心跳续期：租约已过期/已释放返回 Ok(false)，由媒体进程终止对应转码会话；存储错误返回 Err 以便下周期重试。
+pub async fn lease_renew(state: &AppState, app: &str, lease_id: &str) -> Result<bool, ()> {
+    let now = iso_now();
+    let expires = lease_expiry(chrono::Utc::now());
+    match sqlx::query("UPDATE transcode_leases SET expires_at = ?, updated_at = ? WHERE id = ? AND app = ? AND status = 'active' AND expires_at > ?")
+        .bind(&expires).bind(&now).bind(lease_id).bind(app).bind(&now).execute(&state.pool).await {
+        Ok(r) => Ok(r.rows_affected() > 0),
+        Err(error) => { tracing::warn!(%error, %lease_id, "续期转码租约失败"); Err(()) }
     }
-    let cpu_limit = policy["cpu_concurrency"].as_i64().unwrap_or(2).clamp(1, 4) as usize;
-    let mut acquired = false;
-    loop {
-        let cur = CPU_ACTIVE.load(Ordering::SeqCst);
-        if cur >= cpu_limit { break; }
-        if CPU_ACTIVE.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() { acquired = true; break; }
-    }
-    if !acquired { return Err((StatusCode::TOO_MANY_REQUESTS, "LINAS-MEDIA-002", "转码并发已满", format!("CPU 转码并发已达上限 {cpu_limit} 路"))); }
-    Ok(TranscodeLease { lease_id: None, pci: String::new(), hw: None, cpu_slot: true })
 }
 
-pub async fn release_transcode_lease(pool: &sqlx::SqlitePool, lease: &TranscodeLease) {
-    if lease.cpu_slot { let _ = CPU_ACTIVE.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1))); }
-    if let Some(id) = &lease.lease_id {
-        let pci: Option<String> = sqlx::query_scalar("SELECT pci_address FROM gpu_assignments WHERE id = ?").bind(id).fetch_optional(pool).await.ok().flatten();
-        if let Err(error) = sqlx::query("DELETE FROM gpu_assignments WHERE id = ?").bind(id).execute(pool).await {
-            tracing::warn!(%error, %id, "释放 GPU 转码租约删除记录失败");
+/// 释放租约（幂等）：会话结束、进程优雅退出或硬件转码失败回退时调用。
+pub async fn lease_release(state: &AppState, app: &str, lease_id: &str) -> bool {
+    let now = iso_now();
+    let row = match sqlx::query("SELECT kind, pci_address, status FROM transcode_leases WHERE id = ? AND app = ?").bind(lease_id).bind(app).fetch_optional(&state.pool).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return false,
+        Err(error) => { tracing::warn!(%error, %lease_id, "读取转码租约失败"); return false; }
+    };
+    let status = row_str(&row, "status");
+    if status == "active" || status == "expired" {
+        if let Err(error) = sqlx::query("UPDATE transcode_leases SET status = 'released', updated_at = ? WHERE id = ? AND app = ? AND status IN ('active', 'expired')")
+            .bind(&now).bind(lease_id).bind(app).execute(&state.pool).await {
+            tracing::warn!(%error, %lease_id, "释放转码租约失败");
+            return false;
         }
-        events_insert_pool(pool, "release", pci.as_deref().unwrap_or(""), "transcode", "", "转码会话结束，释放共享租约").await;
+        if status == "active" {
+            events_insert_pool(&state.pool, "release", &row_str(&row, "pci_address"), "transcode", app, "转码会话结束，释放租约").await;
+        }
     }
+    true
 }
 
 pub async fn gpu_tick(state: &AppState) { let _ = reconcile_missing(state).await; }

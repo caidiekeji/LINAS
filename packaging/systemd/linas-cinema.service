@@ -12,6 +12,7 @@ Group=linas-cinema
 # 仅通过附加组只读主库（0640 group=linas），不与其它媒体服务共享可写身份。
 SupplementaryGroups=linas
 Environment=LINAS_APP_KIND=cinema
+Environment=LINAS_INTERNAL_SOCKET=/run/linas/internal.sock
 Environment=LINAS_APP_ADDR=127.0.0.1:8455
 Environment=LINAS_APP_DATA_DIR=/system-data/apps/cinema
 Environment=LINAS_HOST_DB_PATH=/system-data/linas.db

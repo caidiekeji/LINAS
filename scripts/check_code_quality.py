@@ -52,6 +52,7 @@ def main() -> None:
         unit = (ROOT / f"packaging/systemd/linas-{kind}.service").read_text()
         check(f"User=linas-{kind}\n" in unit and "\nUser=linas\n" not in unit, f"linas-{kind} 回退共享 linas 用户")
         check("PrivateTmp=true" in unit and "ProtectSystem=strict" in unit, f"linas-{kind} 缺少文件系统沙箱")
+        check("Environment=LINAS_INTERNAL_SOCKET=/run/linas/internal.sock" in unit, f"linas-{kind} 未指定主控内部 socket")
     slice_unit = (ROOT / "packaging/systemd/linas-tasks.slice").read_text()
     check("IOWeight=" in slice_unit and "TasksMax=" in slice_unit, "linas-tasks.slice 缺少资源限额")
 
@@ -61,6 +62,18 @@ def main() -> None:
     for f in ["media.rs", "media_app/media.rs"]:
         check('"ApplyDlna"' in (ROOT / "crates/linasd/src" / f).read_text(), f"{f} 未调用窄接口 ApplyDlna")
     check('"/etc/minidlna.conf"' not in (ROOT / "crates/linasd/src/media.rs").read_text(), "media.rs 不得直写 /etc/minidlna.conf")
+    for inst in ["global", "cinema", "photos", "music"]:
+        check(f'"{inst}"' in priv_rs, f"linasd-priv 未覆盖 DLNA 实例 {inst}")
+    check("authorize_dlna" in priv_rs and "media_app_for_uid" in priv_rs, "linasd-priv 缺少 DLNA 实例调用方授权隔离")
+    dlna_unit = (ROOT / "packaging/systemd/linas-dlna@.service").read_text()
+    check("User=minidlna\n" in dlna_unit and "ProtectSystem=strict" in dlna_unit and "MemoryMax=512M" in dlna_unit, "linas-dlna@.service 缺少独立身份或沙箱限额")
+    check("CONFIGFILE=/etc/minidlna-%i.conf" in dlna_unit, "linas-dlna@.service 未按实例读取配置")
+    internal_rs = (ROOT / "crates/linasd/src/internal_api.rs").read_text()
+    check("peer_cred()" in internal_rs and "internal.sock" in (ROOT / "crates/linasd/src/config.rs").read_text(), "主控内部 API 必须使用内核凭据并监听 /run/linas/internal.sock")
+    check('"/internal/v1/media/dlna-state"' in internal_rs, "主控内部 API 缺少 DLNA 端口同步路由")
+    check("media.dlna.apps" in (ROOT / "crates/linasd/src/network.rs").read_text(), "防火墙渲染未纳入各应用 DLNA 实例端口")
+    priv_tests = (ROOT / "crates/linasd-priv/src/lib.rs").read_text()
+    check("AuthorizedCaller::authorize_dlna" in priv_tests, "linasd-priv 缺少 DLNA 跨实例拒绝测试")
     root = ET.parse(ROOT / "packaging/dbus/org.linas.Priv1.conf").getroot()
     policy_users = {p.attrib.get("user") for p in root.findall("policy")}
     check({"linas", "linas-cinema", "linas-photos", "linas-music"}.issubset(policy_users), "D-Bus 策略未覆盖媒体独立用户")
