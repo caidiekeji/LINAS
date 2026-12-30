@@ -1,4 +1,10 @@
-use std::{ffi::{CStr, CString}, fs, sync::{Mutex, OnceLock}, time::Duration};
+use crate::nas_common::require_cap;
+use std::{
+    ffi::{CStr, CString},
+    fs,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 use axum::{
     Extension, Json,
@@ -81,17 +87,6 @@ fn require_read(ctx: &AuthContext, trace_id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn require_write(ctx: &AuthContext, trace_id: &str) -> ApiResult<()> {
-    ensure_enrolled(ctx, trace_id)?;
-    if !ctx.capabilities.contains(&"system.manage") {
-        return Err(ApiError::forbidden(
-            trace_id,
-            "LINAS-AUTHZ-001",
-            "缺少 system.manage 能力",
-        ));
-    }
-    Ok(())
-}
 
 fn valid_locale(locale: &str) -> bool {
     matches!(locale, "zh-CN" | "en-US")
@@ -155,20 +150,22 @@ async fn update_setting(
     expected_version: i64,
     trace_id: &str,
 ) -> ApiResult<Value> {
-    let _guard = state.audit_lock.lock().await;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin system setting update failed");
         ApiError::internal(trace_id)
     })?;
-    let row = sqlx::query("SELECT value, version, updated_at, updated_by FROM system_settings WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "load setting for update failed");
-            ApiError::internal(trace_id)
-        })?
-        .ok_or_else(|| ApiError::internal(trace_id))?;
+    let row = sqlx::query(
+        "SELECT value, version, updated_at, updated_by FROM system_settings WHERE key = ?",
+    )
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "load setting for update failed");
+        ApiError::internal(trace_id)
+    })?
+    .ok_or_else(|| ApiError::internal(trace_id))?;
     let current_version: i64 = row.try_get("version").unwrap_or_default();
     let old_raw: String = row.try_get("value").unwrap_or_default();
     if current_version != expected_version {
@@ -181,12 +178,15 @@ async fn update_setting(
             "系统设置已被其他操作修改，请刷新后重试",
         )
         .with_extra("version", current_version)
-        .with_extra("current", json!({
-            "value": old_value,
-            "version": current_version,
-            "updated_at": row.try_get::<String, _>("updated_at").unwrap_or_default(),
-            "updated_by": row.try_get::<Option<String>, _>("updated_by").unwrap_or(None)
-        })));
+        .with_extra(
+            "current",
+            json!({
+                "value": old_value,
+                "version": current_version,
+                "updated_at": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+                "updated_by": row.try_get::<Option<String>, _>("updated_by").unwrap_or(None)
+            }),
+        ));
     }
     let old_value: Value = serde_json::from_str(&old_raw).unwrap_or(Value::Null);
     let new_json = serde_json::to_string(new_value).map_err(|e| {
@@ -214,6 +214,7 @@ async fn update_setting(
     }
     let new_value_json: Value = serde_json::from_str(&new_json).unwrap_or(Value::Null);
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -283,8 +284,10 @@ pub async fn put_locale(
     payload: Result<Json<LocaleReq>, JsonRejection>,
 ) -> ApiResult<Response> {
     let trace_id = &req_id.0;
-    require_write(&ctx, trace_id)?;
-    let Json(body) = payload.map_err(|_| ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段"))?;
+    require_cap(&ctx, trace_id, "system.manage")?;
+    let Json(body) = payload.map_err(|_| {
+        ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
+    })?;
     if !valid_locale(&body.locale) {
         return Err(ApiError::validation(
             trace_id,
@@ -344,8 +347,10 @@ pub async fn patch_device_name(
     payload: Result<Json<DeviceNameReq>, JsonRejection>,
 ) -> ApiResult<Response> {
     let trace_id = &req_id.0;
-    require_write(&ctx, trace_id)?;
-    let Json(body) = payload.map_err(|_| ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段"))?;
+    require_cap(&ctx, trace_id, "system.manage")?;
+    let Json(body) = payload.map_err(|_| {
+        ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
+    })?;
     validate_device_name(&body.device_name).map_err(|reason| {
         ApiError::validation(
             trace_id,
@@ -424,8 +429,8 @@ fn serial_number() -> Option<String> {
 }
 
 fn machine_id() -> Option<String> {
-    let id = read_trimmed("/etc/machine-id")
-        .or_else(|| read_trimmed("/var/lib/dbus/machine-id"))?;
+    let id =
+        read_trimmed("/etc/machine-id").or_else(|| read_trimmed("/var/lib/dbus/machine-id"))?;
     if id.len() > 64 || id.chars().any(char::is_control) {
         return None;
     }
@@ -511,7 +516,6 @@ pub async fn get_system_identity(
     })))
 }
 
-
 async fn priv_set_timezone(state: &AppState, timezone: &str, trace_id: &str) -> ApiResult<()> {
     let address = state.config.priv_bus_address.clone();
     let timezone = timezone.to_string();
@@ -579,19 +583,21 @@ fn valid_ntp_hostname(value: &str) -> bool {
     if value.is_empty() || value.len() > 253 || !value.contains('.') {
         return false;
     }
-    if value.bytes().any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'.')) {
+    if value
+        .bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+    {
         return false;
     }
     let labels: Vec<&str> = value.split('.').collect();
     if labels.iter().any(|label| {
-        label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
+        label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
     }) {
         return false;
     }
-    labels.last().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+    labels
+        .last()
+        .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
 fn validate_ntp_servers(servers: &[String]) -> Result<(), &'static str> {
@@ -688,12 +694,7 @@ async fn priv_get_ntp_snapshot(state: &AppState, trace_id: &str) -> Value {
     })
 }
 
-fn ntp_view(
-    config: &NtpConfig,
-    row: &SettingRow,
-    runtime: &NtpRuntime,
-    snapshot: &Value,
-) -> Value {
+fn ntp_view(config: &NtpConfig, row: &SettingRow, runtime: &NtpRuntime, snapshot: &Value) -> Value {
     let tracking_ok = snapshot["tracking_ok"].as_bool().unwrap_or(false);
     let leap_status = snapshot["leap_status"].as_str();
     let reachable = snapshot["sources_reachable"].as_i64().unwrap_or(0);
@@ -722,10 +723,11 @@ fn ntp_view(
     } else {
         "error"
     };
-    let last_sync_at = runtime
-        .last_sync_at
-        .clone()
-        .or_else(|| snapshot["ref_time"].as_str().and_then(parse_chrony_ref_time));
+    let last_sync_at = runtime.last_sync_at.clone().or_else(|| {
+        snapshot["ref_time"]
+            .as_str()
+            .and_then(parse_chrony_ref_time)
+    });
     let last_error = if status == "error" {
         runtime
             .last_error
@@ -860,11 +862,17 @@ async fn priv_set_ntp(
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => {
             tracing::error!(%error, trace_id, "call linasd-priv SetNtp failed");
-            Err(ntp_dependency_error(trace_id, "特权代理 linasd-priv 配置 NTP 失败，系统时间配置未修改"))
+            Err(ntp_dependency_error(
+                trace_id,
+                "特权代理 linasd-priv 配置 NTP 失败，系统时间配置未修改",
+            ))
         }
         Err(_) => {
             tracing::error!(trace_id, "call linasd-priv SetNtp timed out");
-            Err(ntp_dependency_error(trace_id, "特权代理 linasd-priv 响应超时，系统时间配置未修改"))
+            Err(ntp_dependency_error(
+                trace_id,
+                "特权代理 linasd-priv 响应超时，系统时间配置未修改",
+            ))
         }
     }
 }
@@ -881,6 +889,42 @@ fn ntp_dependency_error(trace_id: &str, detail: &str) -> ApiError {
     .retryable()
 }
 
+static CLOCK_APPLY_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+async fn rollback_ntp_config(state: &AppState, old: &NtpConfig, trace_id: &str) {
+    if let Err(error) = priv_set_ntp(state, old.enabled, &old.servers, trace_id).await {
+        tracing::error!(error = ?error, trace_id, "NTP 配置入库失败后回滚系统 NTP 失败，需人工核查 chronyd 状态");
+    }
+}
+
+async fn rollback_timezone_config(state: &AppState, old: &str, trace_id: &str) {
+    if let Err(error) = priv_set_timezone(state, old, trace_id).await {
+        tracing::error!(error = ?error, trace_id, "时区配置入库失败后回滚系统时区失败，需人工核查 timedatectl 状态");
+    }
+}
+
+fn ntp_version_conflict(trace_id: &str, row: &SettingRow, config: &NtpConfig) -> ApiError {
+    ApiError::new(
+        trace_id,
+        StatusCode::CONFLICT,
+        "LINAS-VERSION-001",
+        "版本冲突",
+        "NTP 配置已被其他操作修改，请刷新后重试",
+    )
+    .with_extra("version", row.version)
+    .with_extra(
+        "current",
+        json!({
+            "enabled": config.enabled,
+            "servers": config.servers,
+            "version": row.version,
+            "updated_at": row.updated_at,
+            "updated_by": row.updated_by
+        }),
+    )
+}
+
 pub async fn put_ntp(
     State(state): State<AppState>,
     Extension(req_id): Extension<RequestId>,
@@ -889,7 +933,7 @@ pub async fn put_ntp(
     payload: Result<Json<NtpConfigReq>, JsonRejection>,
 ) -> ApiResult<Response> {
     let trace_id = &req_id.0;
-    require_write(&ctx, trace_id)?;
+    require_cap(&ctx, trace_id, "system.manage")?;
     let Json(body) = payload.map_err(|_| {
         ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
     })?;
@@ -897,39 +941,17 @@ pub async fn put_ntp(
         return Err(ApiError::field(trace_id, "servers", reason));
     }
     let expected_version = parse_if_match(&headers, trace_id)?;
-    let _guard = state.audit_lock.lock().await;
+    // 时钟配置串行化用独立 CLOCK_APPLY_LOCK，绝不让 audit_lock 跨 D-Bus 调用持有。
+    let _clock_guard = CLOCK_APPLY_LOCK.lock().await;
     let old_row = load_setting(&state, NTP_KEY, trace_id).await?;
     let old_config = parse_ntp_config(&old_row.value, trace_id)?;
     if old_row.version != expected_version {
-        return Err(ApiError::new(
-            trace_id,
-            StatusCode::CONFLICT,
-            "LINAS-VERSION-001",
-            "版本冲突",
-            "NTP 配置已被其他操作修改，请刷新后重试",
-        )
-        .with_extra("version", old_row.version)
-        .with_extra("current", json!({
-            "enabled": old_config.enabled,
-            "servers": old_config.servers,
-            "version": old_row.version,
-            "updated_at": old_row.updated_at,
-            "updated_by": old_row.updated_by
-        })));
+        return Err(ntp_version_conflict(trace_id, &old_row, &old_config));
     }
-    priv_set_ntp(&state, body.enabled, &body.servers, trace_id).await?;
-    let current_dt = Utc::now();
-    let current = iso(current_dt);
-    let new_config = NtpConfig {
-        enabled: body.enabled,
-        servers: body.servers,
-    };
-    let new_json = serde_json::to_string(&new_config).map_err(|e| {
-        tracing::error!(error = %e, "encode ntp setting failed");
-        ApiError::internal(trace_id)
-    })?;
     let runtime_row = load_setting(&state, NTP_RUNTIME_KEY, trace_id).await?;
     let mut runtime = parse_ntp_runtime(&runtime_row.value, trace_id)?;
+    let current_dt = Utc::now();
+    let current = iso(current_dt);
     if body.enabled {
         runtime.last_attempt_at = Some(current.clone());
         runtime.last_result = Some("pending".into());
@@ -938,84 +960,83 @@ pub async fn put_ntp(
         runtime.last_result = Some("disabled".into());
         runtime.last_error = None;
     }
+    let new_config = NtpConfig {
+        enabled: body.enabled,
+        servers: body.servers,
+    };
+    let new_json = serde_json::to_string(&new_config).map_err(|e| {
+        tracing::error!(error = %e, "encode ntp setting failed");
+        ApiError::internal(trace_id)
+    })?;
     let runtime_json = serde_json::to_string(&runtime).map_err(|e| {
         tracing::error!(error = %e, "encode ntp runtime failed");
         ApiError::internal(trace_id)
     })?;
-    let mut tx = state.pool.begin().await.map_err(|e| {
-        tracing::error!(error = %e, "begin ntp update failed");
-        ApiError::internal(trace_id)
-    })?;
-    let updated = sqlx::query(
-        "UPDATE system_settings SET value = ?, updated_by = ?, updated_at = ?, version = version + 1 \
-         WHERE key = ? AND version = ?",
-    )
-    .bind(&new_json)
-    .bind(&ctx.user.id)
-    .bind(&current)
-    .bind(NTP_KEY)
-    .bind(expected_version)
-    .execute(&mut *tx)
-    .await;
-    let updated = match updated {
-        Ok(result) if result.rows_affected() == 1 => result,
-        Ok(_) => {
-            drop(tx);
-            let _ = priv_set_ntp(&state, old_config.enabled, &old_config.servers, trace_id).await;
-            return Err(ApiError::internal(trace_id));
+
+    // D-Bus 调用在审计锁与数据库写事务之外执行。
+    priv_set_ntp(&state, new_config.enabled, &new_config.servers, trace_id).await?;
+
+    let audit_guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
+    let persist_result: Result<(), sqlx::Error> = async {
+        let mut tx = state.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE system_settings SET value = ?, updated_by = ?, updated_at = ?, version = version + 1 \
+             WHERE key = ? AND version = ?",
+        )
+        .bind(&new_json)
+        .bind(&ctx.user.id)
+        .bind(&current)
+        .bind(NTP_KEY)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound);
         }
-        Err(e) => {
-            tracing::error!(error = %e, "update ntp setting failed");
-            drop(tx);
-            let _ = priv_set_ntp(&state, old_config.enabled, &old_config.servers, trace_id).await;
-            return Err(ApiError::internal(trace_id));
+        sqlx::query(
+            "UPDATE system_settings SET value = ?, updated_at = ?, version = version + 1 WHERE key = ?",
+        )
+        .bind(&runtime_json)
+        .bind(&current)
+        .bind(NTP_RUNTIME_KEY)
+        .execute(&mut *tx)
+        .await?;
+        audit::append_tx(
+            &audit_guard,
+            &mut tx,
+            AuditEntry {
+                actor_type: "user",
+                actor_id: Some(&ctx.user.id),
+                source_ip: Some(&client_ip(&headers, &state)),
+                user_agent: Some(&user_agent(&headers)),
+                action: "system.ntp.updated",
+                resource_type: "system_setting",
+                resource_id: Some(NTP_KEY),
+                outcome: "success",
+                reason: None,
+                metadata: json!({
+                    "from": {"enabled": old_config.enabled, "servers": old_config.servers},
+                    "to": {"enabled": new_config.enabled, "servers": new_config.servers}
+                }),
+            },
+        )
+        .await?;
+        tx.commit().await
+    }.await;
+
+    if let Err(error) = persist_result {
+        drop(audit_guard);
+        rollback_ntp_config(&state, &old_config, trace_id).await;
+        if matches!(error, sqlx::Error::RowNotFound) {
+            let fresh = load_setting(&state, NTP_KEY, trace_id).await?;
+            let fresh_cfg = parse_ntp_config(&fresh.value, trace_id)?;
+            return Err(ntp_version_conflict(trace_id, &fresh, &fresh_cfg));
         }
-    };
-    let _ = updated;
-    let runtime_updated = sqlx::query(
-        "UPDATE system_settings SET value = ?, updated_at = ?, version = version + 1 WHERE key = ?",
-    )
-    .bind(&runtime_json)
-    .bind(&current)
-    .bind(NTP_RUNTIME_KEY)
-    .execute(&mut *tx)
-    .await;
-    if let Err(e) = runtime_updated {
-        tracing::error!(error = %e, "update ntp runtime failed");
-        drop(tx);
-        let _ = priv_set_ntp(&state, old_config.enabled, &old_config.servers, trace_id).await;
+        tracing::error!(error = %error, "persist ntp setting failed");
         return Err(ApiError::internal(trace_id));
     }
-    let audit_result = audit::append_tx(
-        &mut tx,
-        AuditEntry {
-            actor_type: "user",
-            actor_id: Some(&ctx.user.id),
-            source_ip: Some(&client_ip(&headers, &state)),
-            user_agent: Some(&user_agent(&headers)),
-            action: "system.ntp.updated",
-            resource_type: "system_setting",
-            resource_id: Some(NTP_KEY),
-            outcome: "success",
-            reason: None,
-            metadata: json!({
-                "from": {"enabled": old_config.enabled, "servers": old_config.servers},
-                "to": {"enabled": new_config.enabled, "servers": new_config.servers}
-            }),
-        },
-    )
-    .await;
-    if let Err(e) = audit_result {
-        tracing::error!(error = %e, "write ntp audit failed");
-        drop(tx);
-        let _ = priv_set_ntp(&state, old_config.enabled, &old_config.servers, trace_id).await;
-        return Err(ApiError::internal(trace_id));
-    }
-    if let Err(e) = tx.commit().await {
-        tracing::error!(error = %e, "commit ntp update failed");
-        let _ = priv_set_ntp(&state, old_config.enabled, &old_config.servers, trace_id).await;
-        return Err(ApiError::internal(trace_id));
-    }
+    drop(audit_guard);
+
     let new_row = SettingRow {
         value: new_json,
         version: expected_version + 1,
@@ -1036,7 +1057,7 @@ pub async fn sync_ntp_now(
 ) -> ApiResult<Response> {
     let trace_id = &req_id.0;
     require_read(&ctx, trace_id)?;
-    let _guard = state.audit_lock.lock().await;
+    let _clock_guard = CLOCK_APPLY_LOCK.lock().await;
     let (config, _config_row, runtime) = load_ntp_state(&state, trace_id).await?;
     if !config.enabled {
         return Err(ApiError::new(
@@ -1064,6 +1085,28 @@ pub async fn sync_ntp_now(
             .with_extra("retry_after_seconds", wait));
         }
     }
+    // 在 D-Bus 调用前先持久化本次尝试时间，避免并发请求在 15s 同步窗口内绕过 5s 限频重复触发 chronyd 步进。
+    let attempt_iso = iso(now);
+    let mut pending_runtime = runtime;
+    pending_runtime.last_attempt_at = Some(attempt_iso.clone());
+    pending_runtime.last_result = Some("pending".into());
+    let pending_json = serde_json::to_string(&pending_runtime).map_err(|e| {
+        tracing::error!(error = %e, "encode ntp pending runtime failed");
+        ApiError::internal(trace_id)
+    })?;
+    sqlx::query(
+        "UPDATE system_settings SET value = ?, updated_at = ?, version = version + 1 WHERE key = ?",
+    )
+    .bind(&pending_json)
+    .bind(&attempt_iso)
+    .bind(NTP_RUNTIME_KEY)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "reserve ntp attempt timestamp failed");
+        ApiError::internal(trace_id)
+    })?;
+
     let address = state.config.priv_bus_address.clone();
     let call = async move {
         let builder = match address.as_deref() {
@@ -1083,6 +1126,7 @@ pub async fn sync_ntp_now(
         let raw: String = reply.body().deserialize()?;
         Ok::<String, zbus::Error>(raw)
     };
+    // 15s D-Bus 超时窗口在 audit_lock 之外运行。
     let outcome = tokio::time::timeout(Duration::from_secs(15), call).await;
     let (ok, offset, message) = match outcome {
         Ok(Ok(raw)) => match serde_json::from_str::<Value>(&raw) {
@@ -1105,9 +1149,8 @@ pub async fn sync_ntp_now(
             (false, None, "特权代理 linasd-priv 响应超时".to_string())
         }
     };
-    let current = iso(now);
-    let mut updated_runtime = runtime;
-    updated_runtime.last_attempt_at = Some(current.clone());
+    let current = iso(Utc::now());
+    let mut updated_runtime = pending_runtime;
     if ok {
         updated_runtime.last_sync_at = Some(current.clone());
         updated_runtime.last_sync_offset_seconds = offset;
@@ -1125,50 +1168,50 @@ pub async fn sync_ntp_now(
         tracing::error!(error = %e, "encode ntp runtime failed");
         ApiError::internal(trace_id)
     })?;
-    let mut tx = state.pool.begin().await.map_err(|e| {
-        tracing::error!(error = %e, "begin ntp sync update failed");
-        ApiError::internal(trace_id)
-    })?;
-    sqlx::query("UPDATE system_settings SET value = ?, updated_at = ?, version = version + 1 WHERE key = ?")
-        .bind(&runtime_json)
-        .bind(&current)
-        .bind(NTP_RUNTIME_KEY)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "update ntp runtime failed");
-            ApiError::internal(trace_id)
-        })?;
-    audit::append_tx(
-        &mut tx,
-        AuditEntry {
-            actor_type: "user",
-            actor_id: Some(&ctx.user.id),
-            source_ip: Some(&client_ip(&headers, &state)),
-            user_agent: Some(&user_agent(&headers)),
-            action: "system.ntp.synced",
-            resource_type: "system_setting",
-            resource_id: Some(NTP_KEY),
-            outcome: if ok { "success" } else { "failure" },
-            reason: if ok { None } else { Some("sync_failed") },
-            metadata: json!({
-                "offset_seconds": offset,
-                "result": if ok { "success" } else { "failed" },
-                "message": if message.is_empty() { None } else { Some(&message) }
-            }),
-        },
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "write ntp sync audit failed");
-        ApiError::internal(trace_id)
-    })?;
-    tx.commit().await.map_err(|e| {
-        tracing::error!(error = %e, "commit ntp sync update failed");
-        ApiError::internal(trace_id)
-    })?;
+
+    let audit_guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
+    let write_result: Result<(), sqlx::Error> = async {
+        let mut tx = state.pool.begin().await?;
+        sqlx::query("UPDATE system_settings SET value = ?, updated_at = ?, version = version + 1 WHERE key = ?")
+            .bind(&runtime_json)
+            .bind(&current)
+            .bind(NTP_RUNTIME_KEY)
+            .execute(&mut *tx)
+            .await?;
+        audit::append_tx(
+            &audit_guard,
+            &mut tx,
+            AuditEntry {
+                actor_type: "user",
+                actor_id: Some(&ctx.user.id),
+                source_ip: Some(&client_ip(&headers, &state)),
+                user_agent: Some(&user_agent(&headers)),
+                action: "system.ntp.synced",
+                resource_type: "system_setting",
+                resource_id: Some(NTP_KEY),
+                outcome: if ok { "success" } else { "failure" },
+                reason: if ok { None } else { Some("sync_failed") },
+                metadata: json!({
+                    "offset_seconds": offset,
+                    "result": if ok { "success" } else { "failed" },
+                    "message": if message.is_empty() { None } else { Some(&message) }
+                }),
+            },
+        )
+        .await?;
+        tx.commit().await
+    }.await;
+    drop(audit_guard);
+    if let Err(e) = write_result {
+        tracing::error!(error = %e, "write ntp sync result failed");
+        return Err(ApiError::internal(trace_id));
+    }
     if !ok {
-        let reason = if message.is_empty() { "NTP 同步失败".to_string() } else { message };
+        let reason = if message.is_empty() {
+            "NTP 同步失败".to_string()
+        } else {
+            message
+        };
         return Err(ApiError::new(
             trace_id,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1207,13 +1250,10 @@ async fn record_manual_time_failure(
     requested: DateTime<Utc>,
     delta_seconds: i64,
     reason: &str,
-) -> ApiResult<()> {
-    let mut tx = state.pool.begin().await.map_err(|e| {
-        tracing::error!(error = %e, trace_id, "begin manual time failure audit failed");
-        ApiError::internal(trace_id)
-    })?;
-    audit::append_tx(
-        &mut tx,
+) {
+    if let Err(error) = audit::record(
+        &state.pool,
+        &state.audit_lock,
         AuditEntry {
             actor_type: "user",
             actor_id: Some(&ctx.user.id),
@@ -1232,14 +1272,9 @@ async fn record_manual_time_failure(
         },
     )
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, trace_id, "write manual time failure audit failed");
-        ApiError::internal(trace_id)
-    })?;
-    tx.commit().await.map_err(|e| {
-        tracing::error!(error = %e, trace_id, "commit manual time failure audit failed");
-        ApiError::internal(trace_id)
-    })
+    {
+        tracing::error!(error = %error, trace_id, "write manual time failure audit failed");
+    }
 }
 
 pub async fn set_system_time(
@@ -1250,17 +1285,20 @@ pub async fn set_system_time(
     payload: Result<Json<SetSystemTimeReq>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let trace_id = &req_id.0;
-    require_write(&ctx, trace_id)?;
+    require_cap(&ctx, trace_id, "system.manage")?;
     let Json(body) = payload.map_err(|_| {
         ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
     })?;
-    let parsed = DateTime::parse_from_rfc3339(body.utc_time.trim()).map_err(|_| {
-        ApiError::field(trace_id, "utc_time", "必须是带时区的 RFC 3339 时间")
-    })?;
+    let parsed = DateTime::parse_from_rfc3339(body.utc_time.trim())
+        .map_err(|_| ApiError::field(trace_id, "utc_time", "必须是带时区的 RFC 3339 时间"))?;
     let requested = parsed.with_timezone(&Utc);
     let year = chrono::Datelike::year(&requested);
     if !(2000..=2100).contains(&year) {
-        return Err(ApiError::field(trace_id, "utc_time", "年份必须在 2000–2100 之间"));
+        return Err(ApiError::field(
+            trace_id,
+            "utc_time",
+            "年份必须在 2000–2100 之间",
+        ));
     }
     let previous = Utc::now();
     let delta_seconds = requested.timestamp() - previous.timestamp();
@@ -1273,7 +1311,8 @@ pub async fn set_system_time(
     }
     let source_ip = client_ip(&headers, &state);
     let user_agent = user_agent(&headers);
-    let _guard = state.audit_lock.lock().await;
+    // 串行化时钟修改但不占用审计锁：D-Bus SetSystemTime 与失败审计均在 audit_lock 外执行。
+    let _clock_guard = CLOCK_APPLY_LOCK.lock().await;
     let (ntp_config, _config_row, _runtime) = load_ntp_state(&state, trace_id).await?;
     if ntp_config.enabled {
         return Err(ApiError::new(
@@ -1286,12 +1325,9 @@ pub async fn set_system_time(
     }
     let hash = ctx.user.password_hash.as_deref().unwrap_or("");
     if hash.is_empty() || !verify_password(&body.current_password, hash) {
-        let mut tx = state.pool.begin().await.map_err(|e| {
-            tracing::error!(error = %e, trace_id, "begin manual time denied audit failed");
-            ApiError::internal(trace_id)
-        })?;
-        audit::append_tx(
-            &mut tx,
+        if let Err(error) = audit::record(
+            &state.pool,
+            &state.audit_lock,
             AuditEntry {
                 actor_type: "user",
                 actor_id: Some(&ctx.user.id),
@@ -1306,14 +1342,9 @@ pub async fn set_system_time(
             },
         )
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, trace_id, "write manual time denied audit failed");
-            ApiError::internal(trace_id)
-        })?;
-        tx.commit().await.map_err(|e| {
-            tracing::error!(error = %e, trace_id, "commit manual time denied audit failed");
-            ApiError::internal(trace_id)
-        })?;
+        {
+            tracing::error!(error = %error, trace_id, "write manual time denied audit failed");
+        }
         return Err(ApiError::forbidden(
             trace_id,
             "LINAS-AUTH-001",
@@ -1354,7 +1385,7 @@ pub async fn set_system_time(
                 delta_seconds,
                 "privileged_agent_failed",
             )
-            .await?;
+            .await;
             return Err(ntp_dependency_error(
                 trace_id,
                 "特权代理 linasd-priv 设置系统时间失败，系统时钟未修改",
@@ -1372,7 +1403,7 @@ pub async fn set_system_time(
                 delta_seconds,
                 "privileged_agent_timeout",
             )
-            .await?;
+            .await;
             return Err(ntp_dependency_error(
                 trace_id,
                 "特权代理 linasd-priv 响应超时，系统时钟未修改",
@@ -1380,12 +1411,9 @@ pub async fn set_system_time(
         }
     };
     let rtc_updated = warning.is_empty();
-    let mut tx = state.pool.begin().await.map_err(|e| {
-        tracing::error!(error = %e, trace_id, "begin manual time audit failed");
-        ApiError::internal(trace_id)
-    })?;
-    audit::append_tx(
-        &mut tx,
+    audit::record(
+        &state.pool,
+        &state.audit_lock,
         AuditEntry {
             actor_type: "user",
             actor_id: Some(&ctx.user.id),
@@ -1409,10 +1437,6 @@ pub async fn set_system_time(
     .await
     .map_err(|e| {
         tracing::error!(error = %e, trace_id, "write manual time audit failed");
-        ApiError::internal(trace_id)
-    })?;
-    tx.commit().await.map_err(|e| {
-        tracing::error!(error = %e, trace_id, "commit manual time audit failed");
         ApiError::internal(trace_id)
     })?;
     let resolve_now = iso(Utc::now());
@@ -1443,7 +1467,8 @@ static TZ_LOCK: Mutex<()> = Mutex::new(());
 fn restore_tz(previous: Option<std::ffi::OsString>) {
     unsafe {
         if let Some(previous) = previous
-            && let Ok(value) = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(previous.as_os_str()))
+            && let Ok(value) =
+                CString::new(std::os::unix::ffi::OsStrExt::as_bytes(previous.as_os_str()))
         {
             libc::setenv(c"TZ".as_ptr(), value.as_ptr(), 1);
         } else {
@@ -1459,7 +1484,9 @@ fn local_time_preview(
     trace_id: &str,
 ) -> ApiResult<(String, i32, String)> {
     // glibc does not expose a thread-local IANA timezone API; serialize TZ mutation and restore it.
-    let _tz_guard = TZ_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _tz_guard = TZ_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let c_tz = CString::new(timezone).map_err(|_| ApiError::internal(trace_id))?;
     let previous_tz = std::env::var_os("TZ");
     let seconds = utc.timestamp() as libc::time_t;
@@ -1540,26 +1567,33 @@ pub async fn put_timezone(
     payload: Result<Json<TimezoneReq>, JsonRejection>,
 ) -> ApiResult<Response> {
     let trace_id = &req_id.0;
-    require_write(&ctx, trace_id)?;
-    let Json(body) = payload.map_err(|_| ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段"))?;
+    require_cap(&ctx, trace_id, "system.manage")?;
+    let Json(body) = payload.map_err(|_| {
+        ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
+    })?;
     if !crate::account::valid_timezone(&body.timezone) {
         return Err(ApiError::validation(
             trace_id,
             "系统时区不符合约束",
-            vec![FieldError::new("timezone", "必须是系统 tzdata 中存在的 IANA 时区")],
+            vec![FieldError::new(
+                "timezone",
+                "必须是系统 tzdata 中存在的 IANA 时区",
+            )],
         ));
     }
     let expected_version = parse_if_match(&headers, trace_id)?;
-    let _guard = state.audit_lock.lock().await;
-    let row = sqlx::query("SELECT value, version, updated_at, updated_by FROM system_settings WHERE key = ?")
-        .bind(TIMEZONE_KEY)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "load timezone setting failed");
-            ApiError::internal(trace_id)
-        })?
-        .ok_or_else(|| ApiError::internal(trace_id))?;
+    let _clock_guard = CLOCK_APPLY_LOCK.lock().await;
+    let row = sqlx::query(
+        "SELECT value, version, updated_at, updated_by FROM system_settings WHERE key = ?",
+    )
+    .bind(TIMEZONE_KEY)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "load timezone setting failed");
+        ApiError::internal(trace_id)
+    })?
+    .ok_or_else(|| ApiError::internal(trace_id))?;
     let current_version: i64 = row.try_get("version").unwrap_or_default();
     let old_raw: String = row.try_get("value").unwrap_or_default();
     let old_timezone = parse_setting_string(&old_raw, trace_id)?;
@@ -1572,15 +1606,16 @@ pub async fn put_timezone(
             "系统时区已被其他操作修改，请刷新后重试",
         )
         .with_extra("version", current_version)
-        .with_extra("current", json!({
-            "value": old_timezone,
-            "version": current_version,
-            "updated_at": row.try_get::<String, _>("updated_at").unwrap_or_default(),
-            "updated_by": row.try_get::<Option<String>, _>("updated_by").unwrap_or(None)
-        })));
+        .with_extra(
+            "current",
+            json!({
+                "value": old_timezone,
+                "version": current_version,
+                "updated_at": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+                "updated_by": row.try_get::<Option<String>, _>("updated_by").unwrap_or(None)
+            }),
+        ));
     }
-
-    priv_set_timezone(&state, &body.timezone, trace_id).await?;
     let current_dt = Utc::now();
     let current = iso(current_dt);
     let preview = preview_json(current_dt, &body.timezone, trace_id)?;
@@ -1588,63 +1623,64 @@ pub async fn put_timezone(
         tracing::error!(error = %e, "encode timezone setting failed");
         ApiError::internal(trace_id)
     })?;
-    let mut tx = state.pool.begin().await.map_err(|e| {
-        tracing::error!(error = %e, "begin timezone update failed");
-        ApiError::internal(trace_id)
-    })?;
-    let updated = sqlx::query(
-        "UPDATE system_settings SET value = ?, updated_by = ?, updated_at = ?, version = version + 1 \
-         WHERE key = ? AND version = ?",
-    )
-    .bind(&new_json)
-    .bind(&ctx.user.id)
-    .bind(&current)
-    .bind(TIMEZONE_KEY)
-    .bind(expected_version)
-    .execute(&mut *tx)
-    .await;
-    let updated = match updated {
-        Ok(result) if result.rows_affected() == 1 => result,
-        Ok(_) => {
-            drop(tx);
-            let _ = priv_set_timezone(&state, &old_timezone, trace_id).await;
-            return Err(ApiError::internal(trace_id));
+
+    // 系统时区 D-Bus 切换在审计锁与写事务之外执行；入库失败时显式回滚并记录回滚失败。
+    priv_set_timezone(&state, &body.timezone, trace_id).await?;
+
+    let audit_guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
+    let persist_result: Result<(), sqlx::Error> = async {
+        let mut tx = state.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE system_settings SET value = ?, updated_by = ?, updated_at = ?, version = version + 1 \
+             WHERE key = ? AND version = ?",
+        )
+        .bind(&new_json)
+        .bind(&ctx.user.id)
+        .bind(&current)
+        .bind(TIMEZONE_KEY)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound);
         }
-        Err(e) => {
-            tracing::error!(error = %e, "update timezone setting failed");
-            drop(tx);
-            let _ = priv_set_timezone(&state, &old_timezone, trace_id).await;
-            return Err(ApiError::internal(trace_id));
+        audit::append_tx(
+            &audit_guard,
+            &mut tx,
+            AuditEntry {
+                actor_type: "user",
+                actor_id: Some(&ctx.user.id),
+                source_ip: Some(&client_ip(&headers, &state)),
+                user_agent: Some(&user_agent(&headers)),
+                action: "system.timezone.updated",
+                resource_type: "system_setting",
+                resource_id: Some(TIMEZONE_KEY),
+                outcome: "success",
+                reason: None,
+                metadata: json!({"from": old_timezone, "to": body.timezone, "preview": preview}),
+            },
+        )
+        .await?;
+        tx.commit().await
+    }.await;
+
+    if let Err(error) = persist_result {
+        drop(audit_guard);
+        rollback_timezone_config(&state, &old_timezone, trace_id).await;
+        if matches!(error, sqlx::Error::RowNotFound) {
+            return Err(ApiError::new(
+                trace_id,
+                StatusCode::CONFLICT,
+                "LINAS-VERSION-001",
+                "版本冲突",
+                "系统时区已被其他操作修改，请刷新后重试",
+            ));
         }
-    };
-    let audit_result = audit::append_tx(
-        &mut tx,
-        AuditEntry {
-            actor_type: "user",
-            actor_id: Some(&ctx.user.id),
-            source_ip: Some(&client_ip(&headers, &state)),
-            user_agent: Some(&user_agent(&headers)),
-            action: "system.timezone.updated",
-            resource_type: "system_setting",
-            resource_id: Some(TIMEZONE_KEY),
-            outcome: "success",
-            reason: None,
-            metadata: json!({"from": old_timezone, "to": body.timezone, "preview": preview}),
-        },
-    )
-    .await;
-    if let Err(e) = audit_result {
-        tracing::error!(error = %e, "write timezone audit failed");
-        drop(tx);
-        let _ = priv_set_timezone(&state, &old_timezone, trace_id).await;
+        tracing::error!(error = %error, "persist timezone setting failed");
         return Err(ApiError::internal(trace_id));
     }
-    if let Err(e) = tx.commit().await {
-        tracing::error!(error = %e, "commit timezone update failed");
-        let _ = priv_set_timezone(&state, &old_timezone, trace_id).await;
-        return Err(ApiError::internal(trace_id));
-    }
-    let _ = updated;
+    drop(audit_guard);
+
     let version = expected_version + 1;
     let response = json!({
         "timezone": body.timezone,

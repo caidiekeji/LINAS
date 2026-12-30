@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""LINAS NAS 命令行管理工具（对标 midclt/ssh）。
+
+通过 HTTPS REST API 管理本机 NAS；认证支持用户名密码登录并缓存会话 Cookie，或直接传 API Token。
+用法：
+  linas --url https://127.0.0.1:8443 login owner
+  linas storage pools
+  linas shares list
+  linas api GET /api/v1/storage/overview
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import ssl
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+DEFAULT_URL = os.environ.get("LINAS_URL", "https://127.0.0.1:8443")
+CONFIG = Path(os.environ.get("LINAS_CLI_CONFIG", "~/.config/linas/cli.json")).expanduser()
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(CONFIG.read_text(encoding="utf-8"))
+    except Exception:
+        return {"url": DEFAULT_URL}
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps(cfg), encoding="utf-8")
+    try:
+        CONFIG.chmod(0o600)
+    except OSError:
+        pass
+
+
+def request(cfg: dict, method: str, path: str, body=None, headers=None, insecure=False) -> tuple[int, object]:
+    url = (cfg.get("url") or DEFAULT_URL).rstrip("/") + path
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Accept", "application/json")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if cfg.get("token"):
+        req.add_header("Authorization", f"Bearer {cfg['token']}")
+    if cfg.get("cookie"):
+        req.add_header("Cookie", cfg["cookie"])
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=60) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            cookie = resp.headers.get("Set-Cookie")
+            if cookie:
+                cfg["cookie"] = cookie.split(";")[0]
+                save_config(cfg)
+            try:
+                return resp.status, json.loads(raw) if raw else {}
+            except Exception:
+                return resp.status, raw
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, raw
+
+
+def out(value: object) -> None:
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def cmd_login(cfg: dict, args) -> int:
+    cfg["url"] = args.url or cfg.get("url") or DEFAULT_URL
+    password = args.password or os.environ.get("LINAS_PASSWORD")
+    if not password:
+        import getpass
+        password = getpass.getpass("Password: ")
+    status, body = request(cfg, "POST", "/api/v1/auth/login", {"username": args.username, "password": password}, insecure=args.insecure)
+    if status in (200, 201):
+        out({"logged_in": True, "username": args.username})
+        return 0
+    err(body)
+    return 1
+
+
+def err(body: object) -> None:
+    print(json.dumps(body, ensure_ascii=False), file=sys.stderr)
+
+
+def cmd_api(cfg: dict, args) -> int:
+    body = json.loads(args.body) if args.body else None
+    status, resp = request(cfg, args.method.upper(), args.path, body, insecure=args.insecure)
+    out({"status": status, "body": resp})
+    return 0 if 200 <= status < 300 else 1
+
+
+def cmd_shortcut(cfg: dict, group: str, sub: str, args) -> int:
+    routes = {
+        "storage": {
+            "overview": ("GET", "/api/v1/storage/overview"),
+            "pools": ("GET", "/api/v1/storage/pools"),
+            "datasets": ("GET", "/api/v1/storage/datasets"),
+            "snapshots": ("GET", "/api/v1/storage/snapshots"),
+            "create-pool": ("POST", "/api/v1/storage/pools"),
+        },
+        "shares": {"list": ("GET", "/api/v1/shares")},
+        "backup": {
+            "targets": ("GET", "/api/v1/backup/targets"),
+            "jobs": ("GET", "/api/v1/backup/jobs"),
+            "runs": ("GET", "/api/v1/backup/runs"),
+        },
+        "system": {
+            "overview": ("GET", "/api/v1/system/overview"),
+            "updates": ("GET", "/api/v1/updates/status"),
+            "audit": ("GET", "/api/v1/audit/logs"),
+        },
+        "alerts": {"list": ("GET", "/api/v1/alerts")},
+    }
+    spec = routes.get(group, {}).get(sub)
+    if not spec:
+        err({"error": f"unknown command: {group} {sub}"})
+        return 2
+    method, path = spec
+    body = json.loads(args.body) if getattr(args, "body", None) else None
+    status, resp = request(cfg, method, path, body, insecure=args.insecure)
+    if 200 <= status < 300:
+        out(resp)
+        return 0
+    err({"status": status, "body": resp})
+    return 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="linas", description="LINAS NAS CLI")
+    parser.add_argument("--url", default=None, help="管理 API 地址（默认 https://127.0.0.1:8443）")
+    parser.add_argument("--token", default=None, help="API Token（替代登录 Cookie）")
+    parser.add_argument("--insecure", action="store_true", help="跳过 TLS 证书校验（仅受限环境）")
+    sub = parser.add_subparsers(dest="cmd")
+    p_login = sub.add_parser("login")
+    p_login.add_argument("username")
+    p_login.add_argument("--password")
+    p_api = sub.add_parser("api")
+    p_api.add_argument("method")
+    p_api.add_argument("path")
+    p_api.add_argument("--body")
+    for group in ["storage", "shares", "backup", "system", "alerts"]:
+        pg = sub.add_parser(group)
+        pg.add_argument("sub")
+        pg.add_argument("--body")
+    args = parser.parse_args()
+    cfg = load_config()
+    if args.url:
+        cfg["url"] = args.url
+    if args.token:
+        cfg["token"] = args.token
+        save_config(cfg)
+    if args.cmd is None:
+        parser.print_help()
+        return 2
+    if args.cmd == "login":
+        return cmd_login(cfg, args)
+    if args.cmd == "api":
+        return cmd_api(cfg, args)
+    return cmd_shortcut(cfg, args.cmd, args.sub, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

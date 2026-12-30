@@ -5,6 +5,7 @@ After=dbus.service
 Requires=dbus.service
 
 [Service]
+Slice=linas-core.slice
 Type=dbus
 BusName=org.linas.Priv1
 ExecStart=/usr/lib/linas/linasd-priv
@@ -12,6 +13,18 @@ User=root
 NoNewPrivileges=yes
 Restart=on-failure
 RestartSec=2
+# 不启用 ProtectKernelTunables/ProtectSystem/SystemCallFilter：需写 /sys ARC 与 PWM、/etc 配置，且 mount/clock_settime/SG_IO 不可被 seccomp 阻断。
+ProtectKernelModules=true
+ProtectKernelLogs=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=~CAP_SYS_MODULE CAP_SYS_BOOT
+
+MemoryHigh=256M
+MemoryMax=512M
+OOMPolicy=kill
+OOMScoreAdjust=-500
 
 [Install]
 WantedBy=multi-user.target

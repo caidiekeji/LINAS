@@ -1,7 +1,10 @@
 [Unit]
-Description=LINAS Media Applications Resource Slice
+Description=LINAS interactive media services (cinema, photos, music)
 
 [Slice]
-CPUWeight=50
-IOWeight=50
-TasksMax=1024
+CPUWeight=80
+IOWeight=80
+MemoryHigh=3G
+MemoryMax=6G
+TasksMax=8192
+OOMPolicy=continue

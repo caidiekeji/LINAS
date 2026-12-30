@@ -33,7 +33,11 @@ async fn boot() -> TestApp {
     let dir = tempfile::tempdir().unwrap();
     let data_dir: PathBuf = dir.path().join("data");
     let (app, state) = init_app(Config::for_test(data_dir)).await.unwrap();
-    TestApp { _dir: dir, app, state }
+    TestApp {
+        _dir: dir,
+        app,
+        state,
+    }
 }
 
 async fn request(
@@ -79,10 +83,21 @@ async fn request(
     } else {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
-    Resp { status, body, cookie, etag }
+    Resp {
+        status,
+        body,
+        cookie,
+        etag,
+    }
 }
 
-async fn send(app: &Router, method: Method, uri: &str, cookie: Option<&str>, body: Option<Value>) -> Resp {
+async fn send(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> Resp {
     request(app, method, uri, cookie, &[], body).await
 }
 
@@ -98,7 +113,14 @@ async fn login_as(t: &TestApp, username: &str, password: &str) -> Resp {
 }
 
 async fn enroll_totp(t: &TestApp, cookie: &str) {
-    let setup = send(&t.app, Method::POST, "/api/v1/auth/mfa/totp/setup", Some(cookie), None).await;
+    let setup = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/mfa/totp/setup",
+        Some(cookie),
+        None,
+    )
+    .await;
     assert_eq!(setup.status, StatusCode::OK, "{}", setup.body);
     let secret = setup.body["secret"].as_str().unwrap().to_string();
     let step = (Utc::now().timestamp() as u64) / 30;
@@ -169,16 +191,36 @@ async fn system_locale_device_name_and_identity() {
     let owner = setup_owner(&t).await;
     let _bob_id = insert_user(&t, "bob", "user", "Bob-Strong-Pass-2026").await;
     let _dave_id = insert_user(&t, "dave", "operator", "Dave-Strong-Pass-2026").await;
-    let bob = login_as(&t, "bob", "Bob-Strong-Pass-2026").await.cookie.unwrap();
-    let dave = login_as(&t, "dave", "Dave-Strong-Pass-2026").await.cookie.unwrap();
+    let bob = login_as(&t, "bob", "Bob-Strong-Pass-2026")
+        .await
+        .cookie
+        .unwrap();
+    let dave = login_as(&t, "dave", "Dave-Strong-Pass-2026")
+        .await
+        .cookie
+        .unwrap();
 
     // Locale: Operator read-only, Owner/Admin write, optimistic concurrency and validation.
-    let locale = send(&t.app, Method::GET, "/api/v1/settings/locale", Some(&dave), None).await;
+    let locale = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/settings/locale",
+        Some(&dave),
+        None,
+    )
+    .await;
     assert_eq!(locale.status, StatusCode::OK, "{}", locale.body);
     assert_eq!(locale.body["locale"], "zh-CN");
     assert_eq!(locale.body["version"], 1);
     assert_eq!(locale.etag.as_deref(), Some("\"1\""));
-    let bob_locale = send(&t.app, Method::GET, "/api/v1/settings/locale", Some(&bob), None).await;
+    let bob_locale = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/settings/locale",
+        Some(&bob),
+        None,
+    )
+    .await;
     assert_eq!(bob_locale.status, StatusCode::FORBIDDEN);
     let op_write = request(
         &t.app,
@@ -237,7 +279,14 @@ async fn system_locale_device_name_and_identity() {
     assert_eq!(conflict.body["current"]["value"], "en-US");
 
     // Users without an explicit personal locale follow the updated system default.
-    let bob_profile = send(&t.app, Method::GET, "/api/v1/account/profile", Some(&bob), None).await;
+    let bob_profile = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/account/profile",
+        Some(&bob),
+        None,
+    )
+    .await;
     assert_eq!(bob_profile.status, StatusCode::OK, "{}", bob_profile.body);
     assert_eq!(bob_profile.body["preferences"]["locale"], "en-US");
     let explicit = send(
@@ -249,14 +298,35 @@ async fn system_locale_device_name_and_identity() {
     )
     .await;
     assert_eq!(explicit.status, StatusCode::OK, "{}", explicit.body);
-    let bob_override = send(&t.app, Method::GET, "/api/v1/account/profile", Some(&bob), None).await;
+    let bob_override = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/account/profile",
+        Some(&bob),
+        None,
+    )
+    .await;
     assert_eq!(bob_override.body["preferences"]["locale"], "zh-CN");
-    let dave_follow = send(&t.app, Method::GET, "/api/v1/account/profile", Some(&dave), None).await;
+    let dave_follow = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/account/profile",
+        Some(&dave),
+        None,
+    )
+    .await;
     assert_eq!(dave_follow.status, StatusCode::OK, "{}", dave_follow.body);
     assert_eq!(dave_follow.body["preferences"]["locale"], "en-US");
 
     // Device name: validation, permission, optimistic lock and audit.
-    let device = send(&t.app, Method::GET, "/api/v1/settings/device-name", Some(&dave), None).await;
+    let device = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/settings/device-name",
+        Some(&dave),
+        None,
+    )
+    .await;
     assert_eq!(device.status, StatusCode::OK, "{}", device.body);
     assert_eq!(device.body["device_name"], "LINAS");
     assert_eq!(device.body["version"], 1);
@@ -270,7 +340,12 @@ async fn system_locale_device_name_and_identity() {
             Some(json!({"device_name": bad})),
         )
         .await;
-        assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", resp.body);
+        assert_eq!(
+            resp.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            resp.body
+        );
     }
     let op_device_write = request(
         &t.app,
@@ -291,7 +366,12 @@ async fn system_locale_device_name_and_identity() {
         Some(json!({"device_name": "Living Room NAS"})),
     )
     .await;
-    assert_eq!(device_changed.status, StatusCode::OK, "{}", device_changed.body);
+    assert_eq!(
+        device_changed.status,
+        StatusCode::OK,
+        "{}",
+        device_changed.body
+    );
     assert_eq!(device_changed.body["device_name"], "Living Room NAS");
     assert_eq!(device_changed.body["version"], 2);
     let stale_device = request(
@@ -308,14 +388,32 @@ async fn system_locale_device_name_and_identity() {
     assert_eq!(stale_device.body["current"]["value"], "Living Room NAS");
 
     // System identity is real read-only OS/build data plus a persisted installation UUID.
-    let bob_identity = send(&t.app, Method::GET, "/api/v1/system/identity", Some(&bob), None).await;
+    let bob_identity = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/system/identity",
+        Some(&bob),
+        None,
+    )
+    .await;
     assert_eq!(bob_identity.status, StatusCode::FORBIDDEN);
-    let identity = send(&t.app, Method::GET, "/api/v1/system/identity", Some(&dave), None).await;
+    let identity = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/system/identity",
+        Some(&dave),
+        None,
+    )
+    .await;
     assert_eq!(identity.status, StatusCode::OK, "{}", identity.body);
     assert_eq!(identity.body["product_name"], "LINAS");
     assert_eq!(identity.body["version"], env!("CARGO_PKG_VERSION"));
     let build_id = identity.body["build_id"].as_str().unwrap();
-    assert_eq!(build_id.len(), 12, "build id should be a 12-char binary digest prefix");
+    assert_eq!(
+        build_id.len(),
+        12,
+        "build id should be a 12-char binary digest prefix"
+    );
     assert!(build_id.chars().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(identity.body["device_name"], "Living Room NAS");
     assert_eq!(identity.body["hostname"], "linas-test");
@@ -340,14 +438,27 @@ async fn system_locale_device_name_and_identity() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    assert_eq!(identity.body["machine_id"].as_str().map(str::to_string), expected_machine);
+    assert_eq!(
+        identity.body["machine_id"].as_str().map(str::to_string),
+        expected_machine
+    );
     assert_eq!(
         identity.body["machine_id_available"].as_bool().unwrap(),
         expected_machine.is_some()
     );
-    let installation = identity.body["installation_uuid"].as_str().unwrap().to_string();
+    let installation = identity.body["installation_uuid"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(Uuid::parse_str(&installation).is_ok());
-    let identity_again = send(&t.app, Method::GET, "/api/v1/system/identity", Some(&dave), None).await;
+    let identity_again = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/system/identity",
+        Some(&dave),
+        None,
+    )
+    .await;
     assert_eq!(identity_again.status, StatusCode::OK);
     assert_eq!(identity_again.body["installation_uuid"], installation);
     let installation_rows: i64 = sqlx::query_scalar(

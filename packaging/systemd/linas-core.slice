@@ -1,0 +1,11 @@
+[Unit]
+Description=LINAS core control plane, storage and privileged services
+Documentation=https://linas.local
+
+[Slice]
+CPUWeight=500
+IOWeight=500
+MemoryMin=512M
+MemoryLow=512M
+TasksMax=16384
+OOMPolicy=continue

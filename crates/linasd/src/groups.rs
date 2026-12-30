@@ -1,3 +1,4 @@
+use crate::nas_common::require_cap;
 use std::collections::HashMap;
 
 use axum::{
@@ -53,17 +54,6 @@ fn require_read(ctx: &AuthContext, trace_id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn require_write(ctx: &AuthContext, trace_id: &str) -> ApiResult<()> {
-    ensure_enrolled(ctx, trace_id)?;
-    if !ctx.capabilities.contains(&"system.manage") {
-        return Err(ApiError::forbidden(
-            trace_id,
-            "LINAS-AUTHZ-001",
-            "缺少 system.manage 能力",
-        ));
-    }
-    Ok(())
-}
 
 fn validate_group_name(name: &str) -> Option<&'static str> {
     let chars: Vec<char> = name.chars().collect();
@@ -80,8 +70,8 @@ fn validate_group_name(name: &str) -> Option<&'static str> {
     {
         return Some("组名只能包含 ASCII 字母、数字、下划线、连字符和点");
     }
-    if name == "." || name == ".." {
-        return Some("组名不能为 . 或 ..");
+    if name == "." || name == ".." || name == "linas-users" || name.starts_with("ug-") {
+        return Some("该组名为系统保留名");
     }
     None
 }
@@ -427,7 +417,7 @@ pub async fn create_group(
     let Json(body) = payload.map_err(|_| {
         ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
     })?;
-    require_write(&ctx, trace_id)?;
+    require_cap(&ctx, trace_id, "system.manage")?;
 
     let mut errors = Vec::new();
     if let Some(reason) = validate_group_name(&body.name) {
@@ -448,7 +438,7 @@ pub async fn create_group(
         ));
     }
 
-    let _guard = state.audit_lock.lock().await;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin create group failed");
         ApiError::internal(trace_id)
@@ -505,13 +495,14 @@ pub async fn create_group(
             }
         }
     }
-    let max_gid: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(gid), 19999) FROM groups")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "allocate gid failed");
-            ApiError::internal(trace_id)
-        })?;
+    let max_gid: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(gid), 19999) FROM groups WHERE gid < 61000")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "allocate gid failed");
+                ApiError::internal(trace_id)
+            })?;
     let gid = max_gid + 1;
     if gid > 59999 {
         return Err(ApiError::conflict(
@@ -550,6 +541,7 @@ pub async fn create_group(
             })?;
     }
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -573,6 +565,10 @@ pub async fn create_group(
         tracing::error!(error = %e, "commit create group failed");
         ApiError::internal(trace_id)
     })?;
+    drop(_guard);
+    if let Err(e) = crate::posix_sync::sync_posix_groups(&state).await {
+        tracing::error!(error = %e, "创建组后 POSIX 组同步失败");
+    }
     let group = load_group(&state.pool, &group_id)
         .await
         .map_err(|e| {
@@ -608,7 +604,7 @@ pub async fn update_group(
     let Json(body) = payload.map_err(|_| {
         ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
     })?;
-    require_write(&ctx, trace_id)?;
+    require_cap(&ctx, trace_id, "system.manage")?;
     let expected_version = parse_if_match(&headers, trace_id)?;
     if let Some(name) = &body.name
         && let Some(reason) = validate_group_name(name)
@@ -624,7 +620,7 @@ pub async fn update_group(
             "描述最多 128 个字符",
         ));
     }
-    let _guard = state.audit_lock.lock().await;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin update group failed");
         ApiError::internal(trace_id)
@@ -700,6 +696,7 @@ pub async fn update_group(
         return Err(ApiError::conflict(trace_id, "用户组已被其他操作修改"));
     }
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -728,6 +725,12 @@ pub async fn update_group(
         tracing::error!(error = %e, "commit update group failed");
         ApiError::internal(trace_id)
     })?;
+    drop(_guard);
+    if let Err(e) =
+        crate::posix_sync::sync_posix_groups_renaming(&state, &group.name, &new_name).await
+    {
+        tracing::error!(error = %e, "更新组后 POSIX 组同步失败");
+    }
     let group = load_group(&state.pool, &id)
         .await
         .map_err(|e| {
@@ -788,7 +791,7 @@ pub async fn bind_group_role(
     let Json(body) = payload.map_err(|_| {
         ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
     })?;
-    require_write(&ctx, trace_id)?;
+    require_cap(&ctx, trace_id, "system.manage")?;
     if !matches!(body.role.as_str(), "admin" | "operator") {
         return Err(ApiError::field(
             trace_id,
@@ -797,7 +800,7 @@ pub async fn bind_group_role(
         ));
     }
     let expected_version = parse_if_match(&headers, trace_id)?;
-    let _guard = state.audit_lock.lock().await;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin bind group role failed");
         ApiError::internal(trace_id)
@@ -873,6 +876,7 @@ pub async fn bind_group_role(
         ApiError::internal(trace_id)
     })?;
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -896,6 +900,7 @@ pub async fn bind_group_role(
         tracing::error!(error = %e, "commit bind group role failed");
         ApiError::internal(trace_id)
     })?;
+    drop(_guard);
     let group = load_group(&state.pool, &id)
         .await
         .map_err(|e| {
@@ -919,9 +924,9 @@ pub async fn unbind_group_role(
     ctx: AuthContext,
 ) -> ApiResult<Json<Value>> {
     let trace_id = &req_id.0;
-    require_write(&ctx, trace_id)?;
+    require_cap(&ctx, trace_id, "system.manage")?;
     let expected_version = parse_if_match(&headers, trace_id)?;
-    let _guard = state.audit_lock.lock().await;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin unbind group role failed");
         ApiError::internal(trace_id)
@@ -989,6 +994,7 @@ pub async fn unbind_group_role(
         ApiError::internal(trace_id)
     })?;
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -1012,6 +1018,7 @@ pub async fn unbind_group_role(
         tracing::error!(error = %e, "commit unbind group role failed");
         ApiError::internal(trace_id)
     })?;
+    drop(_guard);
     let group = load_group(&state.pool, &id)
         .await
         .map_err(|e| {
@@ -1070,8 +1077,8 @@ pub async fn add_group_member(
     let Json(body) = payload.map_err(|_| {
         ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
     })?;
-    require_write(&ctx, trace_id)?;
-    let _guard = state.audit_lock.lock().await;
+    require_cap(&ctx, trace_id, "system.manage")?;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin add group member failed");
         ApiError::internal(trace_id)
@@ -1141,6 +1148,7 @@ pub async fn add_group_member(
             ApiError::internal(trace_id)
         })?;
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -1164,6 +1172,10 @@ pub async fn add_group_member(
         tracing::error!(error = %e, "commit add group member failed");
         ApiError::internal(trace_id)
     })?;
+    drop(_guard);
+    if let Err(e) = crate::posix_sync::sync_posix_groups(&state).await {
+        tracing::error!(error = %e, "添加组成员后 POSIX 组同步失败");
+    }
     let group = load_group(&state.pool, &id)
         .await
         .map_err(|e| {
@@ -1187,8 +1199,8 @@ pub async fn remove_group_member(
     ctx: AuthContext,
 ) -> ApiResult<Json<Value>> {
     let trace_id = &req_id.0;
-    require_write(&ctx, trace_id)?;
-    let _guard = state.audit_lock.lock().await;
+    require_cap(&ctx, trace_id, "system.manage")?;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin remove group member failed");
         ApiError::internal(trace_id)
@@ -1234,7 +1246,7 @@ pub async fn remove_group_member(
             "不能移除用户的主组；请先调整用户主组后再移除",
         ));
     }
-    if member_count <= 1 {
+    if member_count <= 1 && user_gid < crate::posix_sync::PRIVATE_GID_MIN {
         return Err(ApiError::new(
             trace_id,
             StatusCode::CONFLICT,
@@ -1266,6 +1278,7 @@ pub async fn remove_group_member(
             ApiError::internal(trace_id)
         })?;
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -1289,6 +1302,10 @@ pub async fn remove_group_member(
         tracing::error!(error = %e, "commit remove group member failed");
         ApiError::internal(trace_id)
     })?;
+    drop(_guard);
+    if let Err(e) = crate::posix_sync::sync_posix_groups(&state).await {
+        tracing::error!(error = %e, "移除组成员后 POSIX 组同步失败");
+    }
     let group = load_group(&state.pool, &id)
         .await
         .map_err(|e| {
@@ -1322,8 +1339,8 @@ pub async fn delete_group(
     let Json(body) = payload.map_err(|_| {
         ApiError::bad_request(trace_id, "请求体不是合法 JSON、缺少必填字段或包含未知字段")
     })?;
-    require_write(&ctx, trace_id)?;
-    let _guard = state.audit_lock.lock().await;
+    require_cap(&ctx, trace_id, "system.manage")?;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin delete group failed");
         ApiError::internal(trace_id)
@@ -1391,6 +1408,7 @@ pub async fn delete_group(
             ApiError::internal(trace_id)
         })?;
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -1414,5 +1432,14 @@ pub async fn delete_group(
         tracing::error!(error = %e, "commit delete group failed");
         ApiError::internal(trace_id)
     })?;
+    drop(_guard);
+    if let Err(e) =
+        crate::posix_sync::delete_posix_group_identity(&state, &group.name, group.gid).await
+    {
+        tracing::error!(error = %e, "删除 OS 组失败");
+    }
+    if let Err(e) = crate::posix_sync::sync_posix_groups(&state).await {
+        tracing::error!(error = %e, "删除组后 POSIX 组收敛失败");
+    }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1,6 +1,6 @@
 use chrono::{SecondsFormat, Utc};
-use serde_json::Value;
 use hmac::{Hmac, Mac};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use tokio::sync::Mutex;
@@ -9,11 +9,16 @@ use uuid::Uuid;
 type HmacSha256 = Hmac<Sha256>;
 
 async fn hmac_key(tx: &mut Transaction<'_, Sqlite>) -> Result<String, sqlx::Error> {
-    let current: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'security.audit_hmac_key'")
-        .fetch_optional(&mut **tx).await?;
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM system_settings WHERE key = 'security.audit_hmac_key'",
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
     if let Some(raw) = current {
         if let Ok(Value::String(key)) = serde_json::from_str::<Value>(&raw) {
-            if key.len() >= 32 { return Ok(key); }
+            if key.len() >= 32 {
+                return Ok(key);
+            }
         }
     }
     // 每个数据库独立生成审计 HMAC 密钥；密钥与哈希链分离存储，篡改事件行无法重算 HMAC。
@@ -76,7 +81,32 @@ fn compute_hash(
     format!("{:x}", hasher.finalize())
 }
 
+/// 审计链写锁的编译期凭证：只有持有 `AuditLockGuard` 才能调用 `append_tx`，杜绝无锁追加造成哈希链分叉。
+pub struct AuditLockGuard<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> AuditLockGuard<'a> {
+    pub async fn acquire(lock: &'a Mutex<()>) -> Self {
+        Self {
+            _guard: lock.lock().await,
+        }
+    }
+}
+
+async fn chain_floor(tx: &mut Transaction<'_, Sqlite>) -> Result<Option<String>, sqlx::Error> {
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM system_settings WHERE key = 'security.audit_chain_floor'",
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(raw
+        .and_then(|v| serde_json::from_str::<String>(&v).ok().or(Some(v)))
+        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())))
+}
+
 pub async fn append_tx(
+    _lock: &AuditLockGuard<'_>,
     tx: &mut Transaction<'_, Sqlite>,
     entry: AuditEntry<'_>,
 ) -> Result<(), sqlx::Error> {
@@ -84,7 +114,11 @@ pub async fn append_tx(
         sqlx::query_scalar("SELECT hash FROM audit_events ORDER BY rowid DESC LIMIT 1")
             .fetch_optional(&mut **tx)
             .await?;
-    let prev_hash = prev_hash.unwrap_or_else(|| "0".repeat(64));
+    // 在线保留清理删空表后，下一条事件必须从链锚点 floor 接续，而不是从全零重新开始。
+    let prev_hash = match prev_hash {
+        Some(h) => h,
+        None => chain_floor(tx).await?.unwrap_or_else(|| "0".repeat(64)),
+    };
     let id = Uuid::now_v7().to_string();
     let ts = now_iso();
     let metadata = serde_json::to_string(&entry.metadata).unwrap_or_else(|_| "{}".into());
@@ -122,11 +156,21 @@ pub async fn record(
     entry: AuditEntry<'_>,
 ) -> Result<(), sqlx::Error> {
     let forward = entry.clone();
-    let _guard = lock.lock().await;
+    let guard = AuditLockGuard::acquire(lock).await;
     let mut tx = pool.begin().await?;
-    append_tx(&mut tx, entry).await?;
+    append_tx(&guard, &mut tx, entry).await?;
     tx.commit().await?;
-    drop(_guard);
-    crate::syslog::forward_event(pool, forward.action, forward.actor_id, forward.source_ip, forward.outcome, forward.resource_type, forward.resource_id, &forward.metadata).await;
+    drop(guard);
+    crate::syslog::forward_event(
+        pool,
+        forward.action,
+        forward.actor_id,
+        forward.source_ip,
+        forward.outcome,
+        forward.resource_type,
+        forward.resource_id,
+        &forward.metadata,
+    )
+    .await;
     Ok(())
 }

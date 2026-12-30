@@ -31,7 +31,11 @@ async fn boot() -> TestApp {
     let dir = tempfile::tempdir().unwrap();
     let data_dir: PathBuf = dir.path().join("data");
     let (app, state) = init_app(Config::for_test(data_dir)).await.unwrap();
-    TestApp { _dir: dir, app, state }
+    TestApp {
+        _dir: dir,
+        app,
+        state,
+    }
 }
 
 async fn request(
@@ -73,10 +77,20 @@ async fn request(
     } else {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
-    Resp { status, body, cookie }
+    Resp {
+        status,
+        body,
+        cookie,
+    }
 }
 
-async fn send(app: &Router, method: Method, uri: &str, cookie: Option<&str>, body: Option<Value>) -> Resp {
+async fn send(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> Resp {
     request(app, method, uri, cookie, &[], body).await
 }
 
@@ -92,7 +106,14 @@ async fn login_as(t: &TestApp, username: &str, password: &str) -> Resp {
 }
 
 async fn enroll_totp(t: &TestApp, cookie: &str) -> (String, u64) {
-    let setup = send(&t.app, Method::POST, "/api/v1/auth/mfa/totp/setup", Some(cookie), None).await;
+    let setup = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/mfa/totp/setup",
+        Some(cookie),
+        None,
+    )
+    .await;
     assert_eq!(setup.status, StatusCode::OK, "{}", setup.body);
     let secret = setup.body["secret"].as_str().unwrap().to_string();
     let step = (Utc::now().timestamp() as u64) / 30;
@@ -126,7 +147,13 @@ async fn setup_owner(t: &TestApp) -> String {
     cookie
 }
 
-async fn insert_user(t: &TestApp, username: &str, display_name: &str, role: &str, password: &str) -> String {
+async fn insert_user(
+    t: &TestApp,
+    username: &str,
+    display_name: &str,
+    role: &str,
+    password: &str,
+) -> String {
     let id = uuid::Uuid::now_v7().to_string();
     let uid = NEXT_UID.fetch_add(1, Ordering::SeqCst);
     let hash = hash_password(password).unwrap();
@@ -158,7 +185,11 @@ async fn insert_user(t: &TestApp, username: &str, display_name: &str, role: &str
     id
 }
 
-async fn login_with_enrollment(t: &TestApp, username: &str, password: &str) -> (String, String, u64) {
+async fn login_with_enrollment(
+    t: &TestApp,
+    username: &str,
+    password: &str,
+) -> (String, String, u64) {
     let login = login_as(t, username, password).await;
     assert_eq!(login.status, StatusCode::OK, "{}", login.body);
     let cookie = login.cookie.unwrap();
@@ -170,18 +201,50 @@ async fn login_with_enrollment(t: &TestApp, username: &str, password: &str) -> (
 async fn user_management_permissions_lifecycle_and_audit() {
     let t = boot().await;
     let owner = setup_owner(&t).await;
-    let carol_id = insert_user(&t, "carol", "Carol Admin", "admin", "Carol-Strong-Pass-2026").await;
-    let dave_id = insert_user(&t, "dave", "Dave Operator", "operator", "Dave-Strong-Pass-2026").await;
+    let carol_id = insert_user(
+        &t,
+        "carol",
+        "Carol Admin",
+        "admin",
+        "Carol-Strong-Pass-2026",
+    )
+    .await;
+    let dave_id = insert_user(
+        &t,
+        "dave",
+        "Dave Operator",
+        "operator",
+        "Dave-Strong-Pass-2026",
+    )
+    .await;
     let bob_id = insert_user(&t, "bob", "Bob User", "user", "Bob-Strong-Pass-2026").await;
     let (carol, _, _) = login_with_enrollment(&t, "carol", "Carol-Strong-Pass-2026").await;
-    let (dave, dave_secret, dave_enroll_step) = login_with_enrollment(&t, "dave", "Dave-Strong-Pass-2026").await;
-    let bob = login_as(&t, "bob", "Bob-Strong-Pass-2026").await.cookie.unwrap();
+    let (dave, dave_secret, dave_enroll_step) =
+        login_with_enrollment(&t, "dave", "Dave-Strong-Pass-2026").await;
+    let bob = login_as(&t, "bob", "Bob-Strong-Pass-2026")
+        .await
+        .cookie
+        .unwrap();
 
     // List filters, cursor pagination, and read permission boundaries.
-    let list = send(&t.app, Method::GET, "/api/v1/users?role=admin,bogus", Some(&owner), None).await;
+    let list = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/users?role=admin,bogus",
+        Some(&owner),
+        None,
+    )
+    .await;
     assert_eq!(list.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(list.body["code"], "LINAS-VALID-001");
-    let admins = send(&t.app, Method::GET, "/api/v1/users?role=admin", Some(&owner), None).await;
+    let admins = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/users?role=admin",
+        Some(&owner),
+        None,
+    )
+    .await;
     assert_eq!(admins.status, StatusCode::OK, "{}", admins.body);
     assert_eq!(admins.body["total"], 1);
     assert_eq!(admins.body["items"][0]["username"], "carol");
@@ -235,12 +298,31 @@ async fn user_management_permissions_lifecycle_and_audit() {
     assert_eq!(op_write.status, StatusCode::FORBIDDEN);
 
     // Detail exposes effective role, capabilities, groups and version.
-    let detail = send(&t.app, Method::GET, &format!("/api/v1/users/{bob_id}"), Some(&owner), None).await;
+    let detail = send(
+        &t.app,
+        Method::GET,
+        &format!("/api/v1/users/{bob_id}"),
+        Some(&owner),
+        None,
+    )
+    .await;
     assert_eq!(detail.status, StatusCode::OK, "{}", detail.body);
     assert_eq!(detail.body["effective_role"], "user");
     assert_eq!(detail.body["version"], 1);
-    assert!(detail.body["capabilities"].as_array().unwrap().iter().any(|c| c == "files.use"));
-    assert!(detail.body["groups"].as_array().unwrap().iter().any(|g| g["name"] == "users"));
+    assert!(
+        detail.body["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "files.use")
+    );
+    assert!(
+        detail.body["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "users")
+    );
     assert_eq!(detail.body["role_sources"]["direct"], "user");
 
     // Admin can edit plain operator/user profile with If-Match, but not Admin/Owner.
@@ -301,7 +383,14 @@ async fn user_management_permissions_lifecycle_and_audit() {
         .execute(&t.state.pool)
         .await
         .unwrap();
-    let elevated = send(&t.app, Method::GET, &format!("/api/v1/users/{bob_id}"), Some(&carol), None).await;
+    let elevated = send(
+        &t.app,
+        Method::GET,
+        &format!("/api/v1/users/{bob_id}"),
+        Some(&carol),
+        None,
+    )
+    .await;
     assert_eq!(elevated.status, StatusCode::OK);
     assert_eq!(elevated.body["effective_role"], "admin");
     let admin_edit_elevated = request(
@@ -378,7 +467,10 @@ async fn user_management_permissions_lifecycle_and_audit() {
     )
     .await;
     assert_eq!(reset_dave.status, StatusCode::OK, "{}", reset_dave.body);
-    let temp = reset_dave.body["temporary_password"].as_str().unwrap().to_string();
+    let temp = reset_dave.body["temporary_password"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(temp.chars().count(), 20);
     assert_eq!(reset_dave.body["must_change_password"], true);
     assert!(reset_dave.body["revoked_sessions"].as_i64().unwrap() >= 1);
@@ -404,7 +496,14 @@ async fn user_management_permissions_lifecycle_and_audit() {
     assert_eq!(temp_verify.status, StatusCode::OK, "{}", temp_verify.body);
     assert_eq!(temp_verify.body["user"]["must_change_password"], true);
     let temp_cookie = temp_verify.cookie.unwrap();
-    let blocked_read = send(&t.app, Method::GET, "/api/v1/users", Some(&temp_cookie), None).await;
+    let blocked_read = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/users",
+        Some(&temp_cookie),
+        None,
+    )
+    .await;
     assert_eq!(blocked_read.status, StatusCode::FORBIDDEN);
     assert_eq!(blocked_read.body["code"], "LINAS-AUTHZ-001");
     let changed = send(
@@ -442,7 +541,12 @@ async fn user_management_permissions_lifecycle_and_audit() {
     let disabled_session = send(&t.app, Method::GET, "/api/v1/auth/me", Some(&dave2), None).await;
     assert_eq!(disabled_session.status, StatusCode::UNAUTHORIZED);
     let disabled_login = login_as(&t, "dave", "Dave-New-Strong-Pass-2026").await;
-    assert_eq!(disabled_login.status, StatusCode::FORBIDDEN, "{}", disabled_login.body);
+    assert_eq!(
+        disabled_login.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        disabled_login.body
+    );
     assert_eq!(disabled_login.body["code"], "LINAS-AUTH-DISABLED");
     let disable_again = send(
         &t.app,
@@ -504,7 +608,14 @@ async fn user_management_permissions_lifecycle_and_audit() {
     .await;
     assert_eq!(force_admin.status, StatusCode::OK, "{}", force_admin.body);
     assert!(force_admin.body["revoked"].as_i64().unwrap() >= 1);
-    let carol_after = send(&t.app, Method::GET, "/api/v1/auth/me", Some(&carol_cookie), None).await;
+    let carol_after = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&carol_cookie),
+        None,
+    )
+    .await;
     assert_eq!(carol_after.status, StatusCode::UNAUTHORIZED);
 
     // Removing a user's primary group is rejected by the group membership endpoint.
@@ -516,7 +627,12 @@ async fn user_management_permissions_lifecycle_and_audit() {
         None,
     )
     .await;
-    assert_eq!(users_group_remove.status, StatusCode::CONFLICT, "{}", users_group_remove.body);
+    assert_eq!(
+        users_group_remove.status,
+        StatusCode::CONFLICT,
+        "{}",
+        users_group_remove.body
+    );
     assert_eq!(users_group_remove.body["code"], "LINAS-STATE-001");
 
     // Audit chain records each user-management action.
@@ -534,7 +650,10 @@ async fn user_management_permissions_lifecycle_and_audit() {
         "user.enabled",
         "user.sessions.revoked",
     ] {
-        assert!(actions.iter().any(|a| a == expected), "missing audit action {expected}: {actions:?}");
+        assert!(
+            actions.iter().any(|a| a == expected),
+            "missing audit action {expected}: {actions:?}"
+        );
     }
     let reset_metadata: String = sqlx::query_scalar(
         "SELECT metadata FROM audit_events WHERE action = 'user.password.reset' LIMIT 1",
@@ -542,5 +661,8 @@ async fn user_management_permissions_lifecycle_and_audit() {
     .fetch_one(&t.state.pool)
     .await
     .unwrap();
-    assert!(!reset_metadata.contains(&temp), "temporary password must never be written to audit");
+    assert!(
+        !reset_metadata.contains(&temp),
+        "temporary password must never be written to audit"
+    );
 }

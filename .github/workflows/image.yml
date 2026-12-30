@@ -95,8 +95,11 @@ jobs:
       - name: Build signed offline runtime package repository
         run: python3 image/build_runtime_packages.py
 
-      - name: Test installer layout and target root restore logic
-        run: python3 -m unittest discover -s image/tests -p 'test_*.py' -v
+      - name: Test installer layout and gate verifier logic
+        run: |
+          python3 -m unittest discover -s image/tests -p 'test_*.py' -v
+          python3 scripts/verify_migrations.py
+          python3 scripts/verify_systemd_units.py --systemd-analyze
 
       - name: Build 16 GiB image, UEFI installer ISO, and signed online update bundle
         run: |

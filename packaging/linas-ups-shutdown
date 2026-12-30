@@ -1,0 +1,9 @@
+#!/bin/sh
+# Invoked by NUT upssched (CMDSCRIPT) when ONBATT timer expires or LOWBATT fires.
+# Runs independently of linasd so power protection survives Web control-plane failure.
+set -eu
+
+event="${1:-onbatt}"
+logger -p daemon.crit -t linas-ups "UPS safety shutdown triggered by NUT: ${event}" || true
+sync || true
+exec /usr/bin/systemctl poweroff

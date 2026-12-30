@@ -2,51 +2,39 @@
 Description=LINAS 相册 Independent Application Backend
 Documentation=file:/usr/share/doc/linas/README.md
 After=network-online.target dbus.service linasd-priv.service linasd.service
-Wants=network-online.target linasd-priv.service
+Wants=network-online.target linasd-priv.service linasd.service
 Requires=dbus.service
 
 [Service]
+Slice=linas-media.slice
 Type=simple
-User=linas-photos
-Group=linas-photos
-# 仅通过附加组只读主库（0640 group=linas），不与其它媒体服务共享可写身份。
-SupplementaryGroups=linas
+User=linas
+Group=linas
 Environment=LINAS_APP_KIND=photos
-Environment=LINAS_INTERNAL_SOCKET=/run/linas/internal.sock
 Environment=LINAS_APP_ADDR=127.0.0.1:8456
 Environment=LINAS_APP_DATA_DIR=/system-data/apps/photos
-Environment=LINAS_HOST_DB_PATH=/system-data/linas.db
+Environment=LINASD_API_ADDR=127.0.0.1:8443
+Environment=LINAS_INTERNAL_TOKEN_FILE=/run/linas/internal-api.token
 Environment=LINAS_COOKIE_SECURE=true
 Environment=LINAS_TRUST_PROXY=true
 Environment=LINAS_HOSTNAME=linas
-Environment=HOME=/system-data/apps/photos
-Environment=XDG_CACHE_HOME=/system-data/apps/photos/.cache
+Environment=HOME=/system-data
 Environment=RUST_LOG=info
-ExecStartPre=+/usr/bin/install -d -m 0755 -o root -g root /system-data/apps
-ExecStartPre=+/usr/bin/install -d -m 0750 -o linas-photos -g linas-photos /system-data/apps/photos
 ExecStart=/usr/lib/linas/linas-appsd
 Restart=on-failure
 RestartSec=3
 KillSignal=SIGTERM
-TimeoutStopSec=15
+TimeoutStopSec=30
 NoNewPrivileges=true
 RestrictSUIDSGID=true
-Slice=linas-media.slice
-PrivateTmp=true
-ProtectSystem=strict
-ReadWritePaths=/system-data/apps/photos
-ProtectKernelModules=true
-ProtectKernelTunables=true
-ProtectKernelLogs=true
-ProtectClock=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-# 扫描与转码故障/失控不得拖垮存储与鉴权管理面。
-MemoryHigh=1G
-MemoryMax=2G
-CPUWeight=50
-IOWeight=50
-TasksMax=512
-OOMScoreAdjust=300
 
+MemoryHigh=1536M
+MemoryMax=2G
+OOMPolicy=kill
+OOMScoreAdjust=300
+PrivateTmp=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 [Install]
 WantedBy=multi-user.target

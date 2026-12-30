@@ -25,25 +25,37 @@ pub async fn stream(
     let privileged = ctx.effective_role.rank() >= crate::auth::Role::Operator.rank();
     let uid = ctx.user.id.clone();
     let hello = json!({"type":"hello","actor_id":uid,"server_time":crate::nas_common::iso_now(),"privileged":privileged});
-    let first = stream::once(async move { Ok::<Event, Infallible>(Event::default().event("linas").data(event_payload(&hello))) });
+    let first = stream::once(async move {
+        Ok::<Event, Infallible>(Event::default().event("linas").data(event_payload(&hello)))
+    });
     let uid_inner = uid.clone();
     let rest = stream::unfold(rx, move |mut rx| {
         let uid = uid_inner.clone();
         async move {
-        let item = match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
-            Ok(Ok(v)) => {
-                let actor_ok = privileged || v.get("actor_id").and_then(Value::as_str) == Some(uid.as_str());
-                if actor_ok { Some(Ok(Event::default().event("linas").data(event_payload(&v)))) }
-                else { Some(Ok(Event::default().comment(""))) }
-            }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => Some(Ok(Event::default().comment("lagged"))),
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
-            Err(_) => Some(Ok(Event::default().comment("ping"))),
-        };
-        item.map(|ev| (ev, rx))
+            let item = match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                Ok(Ok(v)) => {
+                    let actor_ok = privileged
+                        || v.get("actor_id").and_then(Value::as_str) == Some(uid.as_str());
+                    if actor_ok {
+                        Some(Ok(Event::default().event("linas").data(event_payload(&v))))
+                    } else {
+                        Some(Ok(Event::default().comment("")))
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    Some(Ok(Event::default().comment("lagged")))
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
+                Err(_) => Some(Ok(Event::default().comment("ping"))),
+            };
+            item.map(|ev| (ev, rx))
         }
     });
-    Ok(Sse::new(stream::select(first, rest)).keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(10)).text("keepalive")))
+    Ok(Sse::new(stream::select(first, rest)).keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(Duration::from_secs(10))
+            .text("keepalive"),
+    ))
 }
 
 /// 最近事件快照（重连补偿，不含敏感 metadata）。
@@ -60,7 +72,9 @@ pub async fn recent(
     for r in rows {
         use sqlx::Row;
         let actor_id: Option<String> = r.try_get("actor_id").ok().flatten();
-        if !privileged && actor_id.as_deref() != Some(ctx.user.id.as_str()) { continue; }
+        if !privileged && actor_id.as_deref() != Some(ctx.user.id.as_str()) {
+            continue;
+        }
         items.push(json!({
             "type":"audit", "ts": r.try_get::<String, _>("ts").unwrap_or_default(), "actor_id": actor_id,
             "action": r.try_get::<String, _>("action").unwrap_or_default(), "resource_type": r.try_get::<String, _>("resource_type").unwrap_or_default(),

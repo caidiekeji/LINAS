@@ -81,38 +81,6 @@
 - 无头 Chromium 冒烟（API 使用 Mock）：20 个新表单弹窗全部可打开并提交，校验了 29 个写请求的请求体字段；`uiPrompt` 提交/取消与 `uiConfirm` 确认/取消均正确 resolve；83 个已注册页面全部渲染无模板异常。
 - 未执行：真实后端联调与硬件/Libvirt 外设验收（当前云主机未运行完整 LINAS 服务与真实存储/UPS/虚拟机环境）。
 
-## 6.2 本轮补充验证（特权边界、媒体隔离、防火墙与资源安全基线）
-
-- 详细设计与未决边界见 `docs/architecture-service-boundaries.md` 与根目录 `SECURITY.md`。
-- **已实测通过**：
-  - `cargo test -p linasd-priv --locked`：7 项全部通过（含 `DlnaConfig` D-Bus 签名一致性、DLNA 路径/数量/类型校验与媒体 UID 作用域隔离、防父目录符号链接写公钥）。
-  - `cargo clippy -p linasd-priv --all-targets --locked -- -D warnings`：exit 0。注意 `linasd` 主 crate 基线仍有约 1,478 条 clippy 风格告警与 86 条 rustc 告警，本轮未做全仓格式化或全量 clippy `-D warnings`（避免上万行无关格式化改动掩盖安全修复）；CI 仅在 `linasd-priv` 开启 `-D warnings`。
-  - `linasd` 集成测试（2 核 4 GiB 无 Swap VM，低内存单线程链接参数）：`task_security` 1 通过（Admin 对 shell 增改复制运行删查日志 403、危险 env 422、列表脱敏、Owner root 运行密码再认证与错误密码拒绝）、`media_apps` 3 通过、`nas_api` 1 通过（含既有 `render_firewall` 断言）、`firewall_nft` 1 通过（4 种配置组合经真实 Debian 12 nftables 1.0.6 在隔离 network namespace 中 `nft -c` 语法检查与连续两次 `nft -f` 加载）；`system_ntp`/`system_timezone` 与 `--bin linasd` 均编译通过（`EXIT=0`）。
-  - 本轮真实 nft 验证抓到并修复了一个真实缺陷：`table inet` 下 DNAT 裸写 `dnat to <ip>` 被 nftables 拒绝（`ip or ip6 must be specified`），已改为 `dnat ip to` 并对 `internal_ip` 做 IPv4 解析后输出；`destroy table` 在 nftables 1.0.6 不支持，已改为单事务 `add table`+`delete table` 兼容写法。
-  - `image/tests` Python 测试 12 项通过（新增 3 项：ZFS ARC 上限计算边界、媒体 UID 固定分配与冲突报错、媒体 unit 沙箱/D-Bus 策略/update.pub 路径）；`packaging/tests` DNS 测试 7 项通过；`web/*.js` 全部 `node --check` 通过；`scripts/check_code_quality.py` 本地输出 `QUALITY_GUARDRAILS_OK`。
-  - systemd 4 个 service 与 2 个 slice 经 `systemd-analyze verify` 解析无指令错误；Nginx 配置（含共享安全响应头 include）经本地 `nginx -t` 验证通过（本地 nginx 1.18 测试副本临时将 `http2 on` 转写为旧 listen 语法，仓库目标配置仍为 Debian 13 指令）；无头 Chromium 实测 `linasRunShellTask` 密码掩码、403 重输与取消不发请求（`UI_SHELL_FLOW_OK`）。
-  - 静态默认配置 `packaging/nftables.conf` 在命名空间内通过 `nft -c -f` 与两次连续 `nft -f` 实际加载（`STATIC_NFT_IDEMPOTENT_APPLY_OK`）。
-- **明确未执行/未完成（不得当作已验收）**：
-  - 未构建新 ISO/镜像、未做 UEFI/QEMU 真机或虚拟机端到端验收（按用户要求先完成代码层闭环）。
-  - `scripts/zfs_resilience_drill.sh` 仅做 `bash -n` 与权限跳过测试：当前非 root 无 ZFS 模块环境实测返回 `77` 跳过，未执行真实池快照回滚/崩溃注入演练。
-  - MiniDLNA 仍为共享单实例配置（`minidlna@<app>` 多实例未实现）；跨进程 GPU 转码租约主控 API 仲裁未实现（已修复伪租约与吞错）；未一次性拆 6 个领域守护进程；严格 CSP（`script-src 'unsafe-inline'`/`onclick` 收敛）未上线。
-  - `cargo fmt --all` 未全仓执行；`cargo audit` 未接入 CI。
-
-## 6.3 本轮补充验证（跨进程租约仲裁、DLNA 多实例、危险操作确认与 CI 门禁）
-
-- **GPU 转码租约主控仲裁**：新增迁移 `0047_transcode_leases.sql`、`crates/linasd/src/internal_api.rs`、媒体侧 Unix HTTP 客户端 `media_app/internal.rs`；`gpu.rs` 删除进程内 `CPU_ACTIVE`，CPU 并发/GPU 占用从 `transcode_leases` 统一判定；`security.rs` 30 秒循环回收过期租约；三个媒体 unit 增加 `LINAS_INTERNAL_SOCKET=/run/linas/internal.sock`。
-- **MiniDLNA 实例隔离**：新增 `packaging/systemd/linas-dlna@.service`；`linasd-priv` 的 `PrivConfig` 改为 `media_apps: Vec<(String,u32)>`，`ApplyDlna`/`GetDlnaStatus` 增加实例名并按 UID 限定媒体服务只能操作自身实例；镜像生成 4 个 `/etc/minidlna-*.conf`、缓存/日志目录并 mask 自带 `minidlna.service`；主控 `media.rs` 校验全局端口冲突并在失败时回滚 MiniDLNA 配置；媒体应用保存后经内部 API 同步端口并重渲染防火墙（`network.rs` 同时放行启用实例的 1900/端口）；任一失败按旧配置回滚。
-- **危险存储操作收口**：核查 `start_erase`（序列号 + 密码）、`retire_pool_member`/`format_external`/`replace_pool_device`（确认文本）、`delete_pool`/`delete_dataset`/`rollback_snapshot`/`release`（确认文本 + 保护检查）；补齐 `delete_snapshot` 确认文本校验（`confirm == 快照名`）并更新前端 `uiPrompt` 与 `prd_backend` 测试。
-- **CI 门禁**：`.github/workflows/ci.yml` 新增 `cargo-audit`（漏洞门禁）与 `zfs-drill`（`ubuntu-24.04` 安装 ZFS 模块后以 `LINAS_ZFS_DRILL_REQUIRED=1` 运行 `scripts/zfs_resilience_drill.sh`，任何跳过都判失败）。
-- **本轮实测**：
-  - `cargo test -p linasd-priv --locked` 7 项通过；`cargo clippy -p linasd-priv --all-targets --locked -- -D warnings` 通过（含 D-Bus 六元组签名、实例隔离、跨实例/跨 UID 拒绝、实例配置互不覆盖与 systemctl 调用断言）。
-  - 新增 `crates/linasd/tests/gpu_lease.rs` 3 项通过：双 UID 共享全局 CPU 配额与 429、跨应用续期/释放拒绝、重复释放幂等、过期租约 sweep 回收、DLNA 端口冲突 409 与多实例防火墙渲染、真实 Unix 套接字内核 `SO_PEERCRED` 识别与 0660 权限。
-  - `scripts/check_code_quality.py` 输出 `QUALITY_GUARDRAILS_OK`；`image/tests` 13 项通过（新增 DLNA 实例 unit/镜像配置/mask 断言）；`packaging/tests` 7 项通过；`web/*.js` 全部 `node --check` 通过。
-  - `scripts/zfs_resilience_drill.sh`：非 root 默认返回 77；`LINAS_ZFS_DRILL_REQUIRED=1` 时返回 1（门禁不可跳过）。GitHub 托管 runner 上真实 ZFS 演练结果以 Actions `zfs-drill` job 为准，本地无特权环境未执行真实池创建。
-  - `cargo check --workspace --all-targets --locked` 最终 exit 0（lib 既有告警未清理）；受影响集成测试全部通过：`firewall_nft` 1、`gpu_lease` 3、`media_apps` 3、`nas_api` 1、`prd_backend` 2（含删除快照缺少确认 400、确认文本错误 422、确认正确后不再被确认校验拦截、保护快照 409）。
-  - `cargo audit` 与 `zfs-drill` 的 CI 结果需推送后由 GitHub Actions 实测确认；本轮未在本地执行 `cargo audit`（需联网拉取 advisory DB）。
-- **仍未完成/不宣称的项**：未拆分六领域进程；主 crate clippy 基线告警未全量清理；前端 `innerHTML`/内联 `onclick` 未收敛故未启用严格 CSP；未重建镜像、未做 UEFI/QEMU/真机 systemd 多实例与真实 GPU 转码演练。
-
 ## 7. 维护规则
 
 1. 任何 PRD 外新增能力必须先在 `00-index.md` 编号反查表中登记或明确标“实验/范围外”；禁止只写代码不更新 PRD。

@@ -70,15 +70,7 @@ def faces(img, w, h):
             continue
     return out
 
-HOST_DB = os.environ.get("LINAS_HOST_DB_PATH", "")
-def index_paused():
-    if not HOST_DB or sqlite3 is None: return False
-    try:
-        with sqlite3.connect(f"file:{HOST_DB}?mode=ro", uri=True, timeout=1) as con:
-            row = con.execute("SELECT value FROM system_settings WHERE key = 'ai.index_paused'").fetchone()
-            return bool(row and json.loads(row[0]) is True)
-    except Exception:
-        return False
+# Pause control belongs to the caller: it stops writing to stdin and closes the pipe early.
 
 for line in sys.stdin:
     path = line.rstrip("\n")
@@ -94,5 +86,3 @@ for line in sys.stdin:
         result["error"] = str(e)[:300]
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
     sys.stdout.flush()
-    if index_paused():
-        break

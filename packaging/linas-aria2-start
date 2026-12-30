@@ -1,0 +1,100 @@
+#!/usr/bin/python3
+"""启动 aria2 守护进程：从 0600 文件读取/创建设备随机 RPC 密钥，写入私有运行时目录配置后 exec。
+
+避免在 systemd unit、环境变量或 /proc/<pid>/cmdline 中暴露明文 rpc-secret。
+"""
+from __future__ import annotations
+
+import os
+import secrets
+import sys
+from pathlib import Path
+
+SECRET_PATH = Path(os.environ.get("LINAS_ARIA2_SECRET_FILE", "/system-data/keys/aria2-rpc-secret"))
+DEFAULT_DIR_FILE = Path(os.environ.get("LINAS_ARIA2_DEFAULT_DIR_FILE", "/system-data/aria2-default-dir"))
+RUNTIME_DIR = Path(os.environ.get("RUNTIME_DIRECTORY", "/run/linas-aria2"))
+ARIA2_BIN = "/usr/bin/aria2c"
+
+
+def load_or_create_secret() -> str:
+    if SECRET_PATH.is_symlink():
+        raise RuntimeError(f"拒绝使用符号链接形式的 aria2 密钥文件: {SECRET_PATH}")
+    SECRET_PATH.parent.mkdir(parents=True, exist_ok=True)
+    flags_ro = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(SECRET_PATH), flags_ro)
+    except FileNotFoundError:
+        token = secrets.token_hex(32)
+        fd_new = os.open(str(SECRET_PATH), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.write(fd_new, token.encode("ascii"))
+            os.fsync(fd_new)
+        finally:
+            os.close(fd_new)
+        return token
+    with os.fdopen(fd, "r", encoding="ascii") as f:
+        value = f.read().strip()
+    if len(value) < 32 or any(c.isspace() for c in value):
+        raise RuntimeError("已有 aria2 密钥文件内容非法（长度需 >=32 且不含空白字符）")
+    return value
+
+
+def valid_download_dir(raw: str) -> str | None:
+    if not raw.startswith("/") or raw.endswith("/") or "//" in raw or "\x00" in raw:
+        return None
+    parts = raw.split("/")
+    if any(seg in ("", ".", "..") for seg in parts[1:]):
+        return None
+    if not (raw.startswith("/mnt/") or raw.startswith("/system-data/")):
+        return None
+    path = Path(raw)
+    if path.is_symlink() or not path.is_dir() or not os.access(path, os.W_OK):
+        return None
+    return raw
+
+
+def resolve_download_dir() -> str:
+    try:
+        raw = DEFAULT_DIR_FILE.read_text(encoding="utf-8").strip().splitlines()[0]
+    except (OSError, IndexError):
+        raw = ""
+    resolved = valid_download_dir(raw)
+    if resolved is not None:
+        return resolved
+    fallback = Path("/system-data/downloads")
+    fallback.mkdir(parents=True, mode=0o750, exist_ok=True)
+    return str(fallback)
+
+
+def main() -> int:
+    secret = load_or_create_secret()
+    download_dir = resolve_download_dir()
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(RUNTIME_DIR, 0o700)
+    conf_path = RUNTIME_DIR / "aria2.conf"
+    conf = (
+        f"rpc-secret={secret}\n"
+        f"dir={download_dir}\n"
+        "enable-rpc=true\n"
+        "rpc-listen-all=false\n"
+        "rpc-listen-port=6800\n"
+        "continue=true\n"
+        "max-concurrent-downloads=5\n"
+        "file-allocation=none\n"
+        "summary-interval=0\n"
+        "quiet=true\n"
+    )
+    tmp = conf_path.with_suffix(".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(conf)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, conf_path)
+    sys.stdout.flush()
+    os.execv(ARIA2_BIN, ["aria2c", f"--conf-path={conf_path}"])
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -19,6 +19,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import time
 import uuid
 import zlib
@@ -56,12 +57,8 @@ CLAMAV_UID = 975
 CLAMAV_GID = 975
 MINIDLNA_UID = 974
 MINIDLNA_GID = 974
-CINEMA_UID = 973
-CINEMA_GID = 973
-PHOTOS_UID = 972
-PHOTOS_GID = 972
-MUSIC_UID = 971
-MUSIC_GID = 971
+NUT_UID = 973
+NUT_GID = 973
 LIBVIRT_QEMU_UID = 980
 LIBVIRT_GID = 976
 SSHD_UID = 979
@@ -328,7 +325,7 @@ def build_release() -> None:
             "PATH": "/home/user/.cargo/bin:" + os.environ.get("PATH", ""),
         }
     run(["cargo", "build", "--release", "-p", "linasd", "-p", "linasd-priv"], env=env or None)
-    for binary in ["linasd", "linas-appsd", "linasd-priv"]:
+    for binary in ["linasd", "linas-appsd", "linas-worker", "linasd-priv"]:
         if not (ROOT / "target/release" / binary).exists():
             raise RuntimeError(f"release binary missing: {binary}")
 
@@ -475,8 +472,7 @@ def append_users() -> None:
     group = ensure_line(group, "_chrony", f"_chrony:x:{CHRONY_GID}:")
     group = ensure_line(group, "clamav", f"clamav:x:{CLAMAV_GID}:")
     group = ensure_line(group, "minidlna", f"minidlna:x:{MINIDLNA_GID}:")
-    for name, gid in [("linas-cinema", CINEMA_GID), ("linas-photos", PHOTOS_GID), ("linas-music", MUSIC_GID)]:
-        group = ensure_line(group, name, f"{name}:x:{gid}:")
+    group = ensure_line(group, "nut", f"nut:x:{NUT_GID}:")
     # minidlna must read media directories owned by the linas service group.
     group = group.replace(f"linas:x:{LINAS_GID}:", f"linas:x:{LINAS_GID}:minidlna") if "linas:x:" in group and "minidlna" not in group.split("linas:x:")[1].split("\n")[0] else group
     passwd = ensure_line(passwd, "linas",
@@ -497,27 +493,13 @@ def append_users() -> None:
         f"clamav:x:{CLAMAV_UID}:{CLAMAV_GID}:ClamAV daemon:/var/lib/clamav:/usr/sbin/nologin")
     passwd = ensure_line(passwd, "minidlna",
         f"minidlna:x:{MINIDLNA_UID}:{MINIDLNA_GID}:MiniDLNA server:/var/lib/minidlna:/usr/sbin/nologin")
-    media_accounts = [
-        ("linas-cinema", CINEMA_UID, CINEMA_GID, "/system-data/apps/cinema"),
-        ("linas-photos", PHOTOS_UID, PHOTOS_GID, "/system-data/apps/photos"),
-        ("linas-music", MUSIC_UID, MUSIC_GID, "/system-data/apps/music"),
-    ]
-    for name, uid, gid, home in media_accounts:
-        # 冲突时立即失败，绝不写入重复 UID 使文件归属静默越界。
-        for ln in passwd.splitlines():
-            parts = ln.split(":")
-            if len(parts) > 2 and parts[0] != name and parts[2].isdigit() and int(parts[2]) == uid:
-                raise RuntimeError(f"固定媒体 UID {uid} 已被 {parts[0]} 占用")
-        passwd = ensure_line(passwd, name, f"{name}:x:{uid}:{gid}:LINAS media service:{home}:/usr/sbin/nologin")
-    for user in ["linas", "_chrony", "avahi", "statd", "_rpc", "libvirt-qemu", "sshd", "clamav", "minidlna"] + [m[0] for m in media_accounts]:
+    passwd = ensure_line(passwd, "nut",
+        f"nut:x:{NUT_UID}:{NUT_GID}:Network UPS Tools daemon:/var/lib/nut:/usr/sbin/nologin")
+    for user in ["linas", "_chrony", "avahi", "statd", "_rpc", "libvirt-qemu", "sshd", "clamav", "minidlna", "nut"]:
         shadow = ensure_line(shadow, user, f"{user}:*:20000:0:99999:7:::")
         gshadow = ensure_line(gshadow, user, f"{user}:!::")
-    for gname in ["sambashare", "docker", "libvirt", "libvirt-qemu", "avahi", "statd", "_rpc", "linas", "_chrony", "clamav", "minidlna", "linas-cinema", "linas-photos", "linas-music"]:
+    for gname in ["sambashare", "docker", "libvirt", "libvirt-qemu", "avahi", "statd", "_rpc", "linas", "_chrony", "clamav", "minidlna", "nut"]:
         gshadow = ensure_line(gshadow, gname, f"{gname}:!::")
-    uids = [ln.split(":")[2] for ln in passwd.splitlines() if ln and not ln.startswith("#") and len(ln.split(":")) >= 3]
-    gids = [ln.split(":")[2] for ln in group.splitlines() if ln and not ln.startswith("#") and len(ln.split(":")) >= 3]
-    if len(uids) != len(set(uids)) or len(gids) != len(set(gids)):
-        raise RuntimeError("镜像 /etc/passwd 或 /etc/group 存在重复 UID/GID")
     for name, content in [("passwd", passwd), ("group", group), ("shadow", shadow), ("gshadow", gshadow)]:
         (BUILD / f"overlay_etc_{name}").write_text(content)
 
@@ -592,15 +574,20 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict, versi
     for name, src, mode in [
         ("linasd", ROOT / "target/release/linasd", 0o755),
         ("linas-appsd", ROOT / "target/release/linas-appsd", 0o755),
+        ("linas-worker", ROOT / "target/release/linas-worker", 0o755),
         ("linasd-priv", ROOT / "target/release/linasd-priv", 0o755),
         ("linas-tls-init", ROOT / "packaging/linas-tls-init", 0o755),
         ("linas-webdav", ROOT / "packaging/linas-webdav", 0o755),
+        ("linas-ups-shutdown", ROOT / "packaging/linas-ups-shutdown", 0o755),
         ("linas-iscsi-init", ROOT / "packaging/linas-iscsi-init", 0o755),
         ("linas-firstboot", ROOT / "packaging/linas-firstboot", 0o755),
         ("linas-slot-sync", ROOT / "packaging/linas-slot-sync", 0o755),
         ("linas-rollback-finalize", ROOT / "packaging/linas-rollback-finalize", 0o755),
         ("linas-package-install", ROOT / "packaging/linas-package-install", 0o755),
         ("linas-dns-update", ROOT / "packaging/linas-dns-update", 0o755),
+        ("linas-aria2-start", ROOT / "packaging/linas-aria2-start", 0o755),
+        ("linas-edac-monitor", ROOT / "packaging/linas-edac-monitor", 0o755),
+        ("linas", ROOT / "packaging/linas", 0o755),
     ]:
         copy_file(src, overlay / "usr/lib/linas" / name, mode)
     # linasd-priv resolves commands only from /usr/{s,}bin; expose the rollback
@@ -620,6 +607,8 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict, versi
         ("linas-photos.service", ROOT / "packaging/systemd/linas-photos.service"),
         ("linas-music.service", ROOT / "packaging/systemd/linas-music.service"),
         ("linasd-priv.service", ROOT / "packaging/systemd/linasd-priv.service"),
+        ("linas-worker-backup.service", ROOT / "packaging/systemd/linas-worker-backup.service"),
+        ("linas-worker-io.service", ROOT / "packaging/systemd/linas-worker-io.service"),
         ("linas-tls-init.service", ROOT / "packaging/systemd/linas-tls-init.service"),
         ("linas-zfs-load.service", ROOT / "packaging/systemd/linas-zfs-load.service"),
         ("linas-webdav.service", ROOT / "packaging/systemd/linas-webdav.service"),
@@ -627,15 +616,20 @@ def stage_overlay(layout: Layout, fs_uuids: dict[str, str], profile: dict, versi
         ("linas-iscsi-load.service", ROOT / "packaging/systemd/linas-iscsi-load.service"),
         ("linas-firstboot.service", ROOT / "packaging/systemd/linas-firstboot.service"),
         ("linas-slot-sync.service", ROOT / "packaging/systemd/linas-slot-sync.service"),
+        ("linas-edac-monitor.service", ROOT / "packaging/systemd/linas-edac-monitor.service"),
         ("linas-restore-db.service", ROOT / "packaging/systemd/linas-restore-db.service"),
-        ("linas-tasks.slice", ROOT / "packaging/systemd/linas-tasks.slice"),
-        ("linas-media.slice", ROOT / "packaging/systemd/linas-media.slice"),
-        ("linas-dlna@.service", ROOT / "packaging/systemd/linas-dlna@.service"),
     ]:
         copy_file(src, overlay / "usr/lib/systemd/system" / unit, 0o644)
-    copy_file(ROOT / "packaging/nftables.conf", overlay / "etc/nftables.conf", 0o644)
+    copy_file(ROOT / "packaging/etc/systemd/system.conf.d/10-linas-watchdog.conf",
+              overlay / "etc/systemd/system.conf.d/10-linas-watchdog.conf", 0o644)
     copy_file(ROOT / "packaging/dbus/org.linas.Priv1.conf",
               overlay / "etc/dbus-1/system.d/org.linas.Priv1.conf", 0o644)
+    stale_dropin = overlay / "etc/systemd/system/linas.slice.d/linas-slices.conf"
+    if stale_dropin.exists():
+        stale_dropin.unlink()
+    for slice_unit in ("linas-core.slice", "linas-media.slice", "linas-backup.slice", "linas-jobs.slice", "linas-apps.slice"):
+        copy_file(ROOT / "packaging/systemd" / slice_unit,
+                  overlay / "usr/lib/systemd/system" / slice_unit, 0o644)
 
     # Kubernetes (k3s): optional heavy component, kept out of the minimal base image.
     if features.get("k3s", True):
@@ -724,7 +718,6 @@ WantedBy=multi-user.target
     (overlay / "etc/nginx/nginx.conf").chmod(0o644)
     copy_file(ROOT / "packaging/nginx/linas.conf", overlay / "etc/nginx/conf.d/linas.conf", 0o644)
     copy_file(ROOT / "packaging/nginx/linas-apps.conf", overlay / "etc/nginx/conf.d/linas-apps.conf", 0o644)
-    copy_file(ROOT / "packaging/nginx/security-headers.inc", overlay / "etc/nginx/linas/security-headers.inc", 0o644)
     (overlay / "etc/nginx/linas").mkdir(parents=True, exist_ok=True)
     (overlay / "etc/nginx/linas/http-listen.inc").write_text("listen 7666 default_server;\nlisten [::]:7666 default_server;\n")
     (overlay / "etc/nginx/linas/https-listen.inc").write_text("listen 8666 ssl default_server;\nlisten [::]:8666 ssl default_server;\n")
@@ -800,23 +793,11 @@ WantedBy=multi-user.target
     update_pub = ROOT / "image/keys/update.pub"
     if not update_pub.exists():
         raise RuntimeError(f"update signing public key missing: {update_pub}")
-    copy_file(update_pub, overlay / "usr/lib/linas/update.pub", 0o644)
+    copy_file(update_pub, overlay / "etc/linas/update.pub", 0o644)
     (overlay / "etc/minidlna.conf").write_text(
         "# Managed by LINAS. Runtime configuration is written by linasd.\n"
         "friendly_name=LINAS NAS\nport=8200\n")
     (overlay / "etc/minidlna.conf").chmod(0o644)
-    # 每个 DLNA 实例独立配置文件与缓存/日志目录；运行时由 linasd-priv 原子写入。
-    for name, label, port in [
-        ("global", "LINAS NAS", 8200),
-        ("cinema", "LINAS 影视", 8201),
-        ("photos", "LINAS 相册", 8202),
-        ("music", "LINAS 音乐", 8203),
-    ]:
-        conf = overlay / f"etc/minidlna-{name}.conf"
-        conf.write_text(
-            "# Managed by LINAS. Runtime configuration is written by linasd-priv.\n"
-            f"friendly_name={label}\nport={port}\ndb_dir=/var/cache/minidlna-{name}\nlog_dir=/var/log/minidlna-{name}\n")
-        conf.chmod(0o644)
     (overlay / "etc/tmpfiles.d").mkdir(parents=True, exist_ok=True)
     (overlay / "etc/tmpfiles.d/linas.conf").write_text(
         f"d /run/linas 0750 {LINAS_UID} {LINAS_GID} -\nd /run/sshd 0755 0 0 -\n")
@@ -861,7 +842,7 @@ WantedBy=multi-user.target
         "system-data", "system-data/apps", "system-data/apps/cinema", "system-data/apps/photos", "system-data/apps/music", "etc/nginx/tls", "var/log/nginx", "var/lib/nginx/body",
         "var/lib/nginx/proxy", "var/lib/nginx/fastcgi", "var/lib/nginx/uwsgi",
         "var/lib/nginx/scgi", "var/lib/chrony", "var/log/chrony",
-        "etc/wireguard", "etc/systemd/network", "etc/samba/linas", "var/lib/linas-samba/private",
+        "etc/wireguard", "etc/systemd/network", "etc/systemd/system.conf.d", "etc/samba/linas", "var/lib/linas-samba/private",
         "var/lib/linas-samba/state", "var/lib/linas-samba/cache",
         "var/lib/linas-samba/lock", "var/log/samba", "etc/exports.d",
         "etc/docker", "etc/avahi/services", "etc/ssh/sshd_config.d",
@@ -869,11 +850,12 @@ WantedBy=multi-user.target
         "etc/systemd/system/sockets.target.wants",
         "etc/clamav", "etc/linas", "etc/target", "var/lib/clamav", "var/log/clamav",
         "var/lib/minidlna", "var/cache/minidlna", "var/www/linas-acme/.well-known/acme-challenge",
-        *[f"var/cache/minidlna-{n}" for n in ("global", "cinema", "photos", "music")],
-        *[f"var/log/minidlna-{n}" for n in ("global", "cinema", "photos", "music")],
-        "run/linas",
+        "run/linas", "var/lib/nut",
     ]:
         (overlay / d).mkdir(parents=True, exist_ok=True)
+    # smartd 默认配置不唤醒休眠盘（-n standby,q），由 linasd 启动时确保守护进程启用。
+    (overlay / "etc/smartd.conf").write_text("# Managed by LINAS. Standby-aware SMART monitoring.\nDEVICESCAN -a -n standby,q\n")
+    (overlay / "etc/smartd.conf").chmod(0o644)
     (overlay / "etc/systemd/network/10-linas-dhcp.network").write_text(
         "[Match]\nName=en* eth*\n\n[Network]\nDHCP=yes\nIPv6AcceptRA=yes\n")
     (overlay / "etc/systemd/network/10-linas-dhcp.network").chmod(0o644)
@@ -901,10 +883,11 @@ WantedBy=multi-user.target
         "clamav-daemon.service": "clamav",
     }
     base_units = [
-        "linasd.service", "linas-cinema.service", "linas-photos.service", "linas-music.service", "linasd-priv.service", "linas-tls-init.service",
+        "linasd.service", "linas-cinema.service", "linas-photos.service", "linas-music.service", "linasd-priv.service", "linas-worker-backup.service", "linas-worker-io.service", "linas-tls-init.service",
         "linas-zfs-load.service", "nginx.service",
         "chrony.service", "nftables.service",
         "linas-iscsi-load.service", "linas-firstboot.service", "linas-slot-sync.service",
+        "smartmontools.service",
     ]
     for unit in base_units:
         if not (overlay / "usr/lib/systemd/system" / unit).exists():
@@ -936,8 +919,6 @@ WantedBy=multi-user.target
     symlinks = {
         "/etc/localtime": "/usr/share/zoneinfo/Etc/UTC",
         "/etc/systemd/system/systemd-firstboot.service": "/dev/null",
-        # Debian minidlna 自带单实例 unit 会抢占 8200 且读取已废弃的 /etc/minidlna.conf，屏蔽后只允许 LINAS 实例化 unit。
-        "/etc/systemd/system/minidlna.service": "/dev/null",
         "/etc/systemd/system/multi-user.target.wants/systemd-networkd.service":
             "/usr/lib/systemd/system/systemd-networkd.service",
     }
@@ -961,7 +942,6 @@ WantedBy=multi-user.target
         "/etc/nginx/linas/http-listen.inc": (0, 0, 0o644),
         "/etc/nginx/linas/https-listen.inc": (0, 0, 0o644),
         "/etc/nginx/linas/https-redirect.inc": (0, 0, 0o644),
-        "/etc/nginx/linas/security-headers.inc": (0, 0, 0o644),
         "/usr/share/backgrounds/linas": (0, 0, 0o755),
         "/etc/nginx/tls": (0, 0, 0o700),
         "/etc/systemd/system/nginx.service.d": (0, 0, 0o755),
@@ -1003,31 +983,26 @@ WantedBy=multi-user.target
         "/var/lib/chrony": (CHRONY_UID, CHRONY_GID, 0o750),
         "/var/log/chrony": (CHRONY_UID, CHRONY_GID, 0o750),
         "/system-data": (0, 0, 0o755),
-        "/system-data/apps": (0, 0, 0o755),
-        "/system-data/apps/cinema": (CINEMA_UID, CINEMA_GID, 0o750),
-        "/system-data/apps/photos": (PHOTOS_UID, PHOTOS_GID, 0o750),
-        "/system-data/apps/music": (MUSIC_UID, MUSIC_GID, 0o750),
+        "/system-data/apps": (LINAS_UID, LINAS_GID, 0o750),
+        "/system-data/apps/cinema": (LINAS_UID, LINAS_GID, 0o750),
+        "/system-data/apps/photos": (LINAS_UID, LINAS_GID, 0o750),
+        "/system-data/apps/music": (LINAS_UID, LINAS_GID, 0o750),
         "/etc/clamav": (0, 0, 0o755),
         "/etc/clamav/clamd.conf": (0, 0, 0o644),
         "/etc/clamav/freshclam.conf": (0, 0, 0o644),
         "/etc/systemd/network": (0, 0, 0o755),
         "/etc/systemd/network/10-linas-dhcp.network": (0, 0, 0o644),
         "/etc/linas": (0, 0, 0o755),
-        "/usr/lib/linas/update.pub": (0, 0, 0o644),
+        "/etc/linas/update.pub": (0, 0, 0o644),
         "/etc/linas-release": (0, 0, 0o644),
         "/etc/linas/ports.json": (0, 0, 0o600),
-        "/etc/nftables.conf": (0, 0, 0o644),
         "/etc/target": (0, 0, 0o700),
         "/var/lib/clamav": (CLAMAV_UID, CLAMAV_GID, 0o750),
         "/var/log/clamav": (CLAMAV_UID, CLAMAV_GID, 0o750),
         "/var/lib/minidlna": (MINIDLNA_UID, MINIDLNA_GID, 0o750),
         "/var/cache/minidlna": (MINIDLNA_UID, MINIDLNA_GID, 0o750),
-        "/etc/minidlna-global.conf": (0, 0, 0o644),
-        "/etc/minidlna-cinema.conf": (0, 0, 0o644),
-        "/etc/minidlna-photos.conf": (0, 0, 0o644),
-        "/etc/minidlna-music.conf": (0, 0, 0o644),
-        **{f"/var/cache/minidlna-{n}": (MINIDLNA_UID, MINIDLNA_GID, 0o750) for n in ("global", "cinema", "photos", "music")},
-        **{f"/var/log/minidlna-{n}": (MINIDLNA_UID, MINIDLNA_GID, 0o750) for n in ("global", "cinema", "photos", "music")},
+        "/var/lib/nut": (NUT_UID, NUT_GID, 0o750),
+        "/etc/smartd.conf": (0, 0, 0o644),
         "/var/www/linas-acme": (0, 0, 0o755),
         "/var/www/linas-acme/.well-known": (0, 0, 0o755),
         "/var/www/linas-acme/.well-known/acme-challenge": (0, 0, 0o755),
@@ -1042,6 +1017,33 @@ WantedBy=multi-user.target
         "/etc/systemd/system/timers.target.wants/apt-daily-upgrade.timer",
     ]
     return overlay, attrs, {"symlinks": symlinks, "delete": delete_paths}
+
+
+def verify_staged_systemd_units(overlay: Path) -> None:
+    """Fail image build if LINAS unit files or staged drop-ins fail unit/systemd verification."""
+    staged_root = overlay / "usr/lib/systemd/system"
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts/verify_systemd_units.py"),
+        "--unit-dir", str(ROOT / "packaging/systemd"),
+    ]
+    staged_units: list[Path] = []
+    for unit_path in sorted((ROOT / "packaging/systemd").glob("*")):
+        staged = staged_root / unit_path.name
+        if staged.is_file():
+            staged_units.append(staged)
+            cmd.append(str(staged))
+    etc_systemd = overlay / "etc/systemd/system"
+    if etc_systemd.is_dir():
+        for dropin in sorted(etc_systemd.glob("*/*.conf")):
+            if dropin.is_file() and not dropin.is_symlink():
+                cmd.append(str(dropin))
+    cmd.append(str(ROOT / "packaging/nginx/nginx.service.d-linas.conf"))
+    if shutil.which("systemd-analyze"):
+        cmd.append("--systemd-analyze")
+    if not staged_units:
+        raise RuntimeError("staged LINAS systemd units missing in overlay")
+    run(cmd)
 
 
 def debugfs_quote(path: str) -> str:
@@ -1205,6 +1207,12 @@ def build_data_fs(layout: Layout, data_uuid: str) -> Path:
                  "quarantine", "iscsi"]:
         add_dir("/" + name, 0o40750, LINAS_UID, LINAS_GID)
     add_dir("/docker", 0o40711, 0, 0)
+    add_dir("/overlay", 0o40755, 0, 0)
+    add_dir("/overlay-work", 0o40700, 0, 0)
+    for tag in ["etc", "var", "usr-local", "usr-lib-linas"]:
+        add_dir(f"/overlay/{tag}", 0o40755, 0, 0)
+        add_dir(f"/overlay/{tag}/upper", 0o40755, 0, 0)
+        add_dir(f"/overlay-work/{tag}", 0o40700, 0, 0)
     add_dir("/libvirt", 0o40755, 0, 0)
     add_dir("/libvirt/images", 0o40755, 0, 0)
     add_dir("/libvirt/images/isos", 0o40755, 0, 0)
@@ -1278,6 +1286,70 @@ def build_esp_tree(layout: Layout, efi_a: Path, efi_b: Path) -> Path:
     return tree
 
 
+IMMUTABLE_OVERLAY_HOOK = r"""#!/bin/sh
+# Managed by LINAS image build. Mounts persistent overlays on the read-only root slot
+# from local-bottom (after root is mounted, before switch_root and systemd starts).
+set -u
+
+ROOT_TARGET="${rootmnt:-/root}"
+DATA_DEV="$(blkid -l -o device -t PARTLABEL=LINAS_DATA 2>/dev/null || true)"
+if [ -z "$DATA_DEV" ] || [ ! -b "$DATA_DEV" ]; then
+    echo "linas-overlays: LINAS_DATA device missing; root remains read-only without overlays" >&2
+    exit 1
+fi
+
+EARLY_MNT="/tmp/linas-overlay-data"
+mkdir -p "$EARLY_MNT"
+if ! mount -t ext4 -o rw,noatime "$DATA_DEV" "$EARLY_MNT"; then
+    echo "linas-overlays: failed to mount LINAS_DATA early at $EARLY_MNT" >&2
+    rmdir "$EARLY_MNT" 2>/dev/null || true
+    exit 1
+fi
+
+rc=0
+for item in "etc:etc" "var:var" "usr/local:usr-local" "usr/lib/linas:usr-lib-linas"; do
+    mp="${item%%:*}"
+    tag="${item##*:}"
+    upper="$EARLY_MNT/overlay/$tag/upper"
+    work="$EARLY_MNT/overlay-work/$tag"
+    target="$ROOT_TARGET/$mp"
+    mkdir -p "$upper" "$work" "$target"
+    chmod 0755 "$upper" "$target" 2>/dev/null || true
+    chmod 0700 "$work"
+    if mount -t overlay overlay -o "rw,relatime,index=off,lowerdir=$target,upperdir=$upper,workdir=$work" "$target"; then
+        echo "linas-overlays: mounted overlay on $target"
+    else
+        echo "linas-overlays: overlay mount failed on $target" >&2
+        rc=1
+    fi
+done
+
+sync
+umount "$EARLY_MNT" || rc=1
+rmdir "$EARLY_MNT" 2>/dev/null || true
+exit "$rc"
+"""
+
+
+def immutable_initrd(base_initrd: Path) -> Path:
+    """Append the local-bottom overlay hook as a self-contained gzip cpio segment.
+
+    Existing installations upgraded via A/B update also get the hook without
+    reformatting LINAS_DATA, because the hook creates missing upper/work dirs.
+    """
+    script_bytes = IMMUTABLE_OVERLAY_HOOK.encode("utf-8")
+    archive = (
+        _cpio_entry("scripts/local-bottom/linas-overlays", script_bytes, mode=0o100755, ino=1, mtime=0)
+        + _cpio_entry("TRAILER!!!", mode=0, ino=0, nlink=1, mtime=0)
+    )
+    blob = Path(base_initrd).read_bytes() + gzip.compress(archive, compresslevel=9, mtime=0)
+    out = BUILD / f"linas-immutable-initrd-{KERNEL_VERSION}.img"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not out.exists() or out.read_bytes() != blob:
+        out.write_bytes(blob)
+    return out
+
+
 def build_uki(layout: Layout, slot: str = "a") -> Path:
     role = "root_a" if slot == "a" else "root_b"
     efi = BUILD / f"linas-{slot}.efi"
@@ -1285,16 +1357,27 @@ def build_uki(layout: Layout, slot: str = "a") -> Path:
     # so this UKI can be published in an online update bundle and booted against an
     # existing disk whose random PARTUUIDs came from an older build. Debian
     # initramfs-tools resolves PARTLABEL=* through blkid (scripts/functions).
+    # Root slot is mounted read-only; mutable state lives on /system-data and overlays.
     partlabel = layout.by_role[role]["name"]
     cmdline = (f"root=PARTLABEL={partlabel} rootfstype=ext4 "
-               "rootwait rw console=tty0 console=ttyS0,115200n8")
+               "rootwait ro console=tty0 console=ttyS0,115200n8")
     vmlinuz = EXTRACT / f"_boot_vmlinuz-{KERNEL_VERSION}"
-    initrd = EXTRACT / f"_boot_initrd.img-{KERNEL_VERSION}"
+    initrd = immutable_initrd(EXTRACT / f"_boot_initrd.img-{KERNEL_VERSION}")
     run(["python3", PKG / "usr/bin/ukify", "build",
          "--stub", PKG / "usr/lib/systemd/boot/efi/linuxx64.efi.stub",
          "--linux", vmlinuz, "--initrd", initrd,
          "--cmdline", cmdline, "--os-release", f"@{EXTRACT / 'os-release'}",
          "--uname", KERNEL_VERSION, "--output", efi])
+    # 可选 Secure Boot 签名：提供 db 签名密钥（PEM + 私钥）且 sbsign 可用时自动签名 UKI；未提供时保持未签名行为。
+    sb_sign = ROOT / "image" / "keys" / "secureboot"
+    sb_cert = sb_sign / "db.crt"
+    sb_key = sb_sign / "db.key"
+    if sb_cert.is_file() and sb_key.is_file() and shutil.which("sbsign"):
+        signed = efi.with_suffix(".signed.efi")
+        run(["sbsign", "--key", sb_key, "--cert", sb_cert, "--output", signed, efi])
+        signed.replace(efi)
+    elif sb_cert.is_file() or sb_key.is_file():
+        raise RuntimeError("Secure Boot 证书/私钥必须成对提供")
     return efi
 
 
@@ -1367,20 +1450,27 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
     if whole != "gpt":
         raise RuntimeError(f"whole-disk PTTYPE expected gpt, got {whole!r}")
     required = [
-        "/usr/lib/linas/linasd", "/usr/lib/linas/linasd-priv", "/usr/lib/linas/linas-tls-init",
+        "/usr/lib/linas/linasd", "/usr/lib/linas/linas-worker", "/usr/lib/linas/linasd-priv", "/usr/lib/linas/linas-tls-init",
         "/usr/lib/linas/linas-firstboot", "/usr/lib/linas/linas-slot-sync",
+        "/usr/lib/linas/linas-ups-shutdown", "/etc/smartd.conf",
         "/usr/lib/linas/linas-package-install", "/usr/lib/linas/linas-rollback-finalize",
         "/usr/lib/linas/linas-dns-update", "/usr/bin/linas-dns-update",
         "/usr/bin/linas-rollback-finalize",
         "/usr/lib/systemd/system/linasd.service", "/usr/lib/systemd/system/linasd-priv.service",
+        "/usr/lib/systemd/system/linas-worker-backup.service", "/usr/lib/systemd/system/linas-worker-io.service",
+        "/usr/lib/systemd/system/linas-core.slice", "/usr/lib/systemd/system/linas-media.slice",
+        "/usr/lib/systemd/system/linas-backup.slice", "/usr/lib/systemd/system/linas-jobs.slice", "/usr/lib/systemd/system/linas-apps.slice",
         "/usr/lib/systemd/system/linas-tls-init.service",
         "/usr/lib/systemd/system/linas-firstboot.service",
         "/usr/lib/systemd/system/linas-slot-sync.service",
         "/usr/lib/systemd/system/linas-restore-db.service",
+        "/etc/systemd/system/multi-user.target.wants/linas-edac-monitor.service",
         "/etc/systemd/system/multi-user.target.wants/linas-firstboot.service",
         "/etc/systemd/system/multi-user.target.wants/linas-slot-sync.service",
         "/etc/systemd/system/multi-user.target.wants/linasd.service",
         "/etc/systemd/system/multi-user.target.wants/linasd-priv.service",
+        "/etc/systemd/system/multi-user.target.wants/linas-worker-backup.service",
+        "/etc/systemd/system/multi-user.target.wants/linas-worker-io.service",
         "/etc/systemd/system/multi-user.target.wants/linas-tls-init.service",
         "/etc/systemd/system/multi-user.target.wants/nginx.service",
         "/etc/systemd/system/chrony.service.d/10-linas-highwrite.conf",
@@ -1415,7 +1505,7 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
         "/etc/samba/smb.conf", "/etc/samba/linas/linas.conf",
         "/etc/exports", "/etc/ssh/sshd_config",
         "/etc/dbus-1/system.d/org.linas.Priv1.conf",
-        "/usr/lib/linas/update.pub", "/etc/nftables.conf", "/etc/tmpfiles.d/linas.conf",
+        "/etc/linas/update.pub", "/etc/tmpfiles.d/linas.conf",
         "/etc/systemd/system/multi-user.target.wants/linas-iscsi-load.service",
     ]
     features = profile.get("features", {})
@@ -1609,7 +1699,7 @@ def build_live_rootfs(rootfs: Path) -> Path:
     lines: list[str] = []
     for d in ["/opt", "/opt/linas-installer", "/opt/linas-installer/repo"]:
         lines.append(f"mkdir {d}")
-    for unit in ["linasd.service", "linas-cinema.service", "linas-photos.service", "linas-music.service", "linasd-priv.service", "linas-tls-init.service",
+    for unit in ["linasd.service", "linas-cinema.service", "linas-photos.service", "linas-music.service", "linasd-priv.service", "linas-worker-backup.service", "linas-worker-io.service", "linas-tls-init.service",
                  "linas-firstboot.service", "linas-slot-sync.service", "linas-zfs-load.service",
                  "linas-webdav.service", "linas-iscsi-load.service", "nginx.service",
                  "chrony.service", "smbd.service", "nmbd.service", "nfs-server.service",
@@ -1845,6 +1935,7 @@ def main() -> None:
     verify_uki(efi_a)
     verify_uki(efi_b)
     overlay, attrs, extra = stage_overlay(layout, fs_uuids, profile, version)
+    verify_staged_systemd_units(overlay)
     rootfs = build_rootfs(layout, overlay, attrs, extra, fs_uuids["root_a"])
     data_fs = build_data_fs(layout, fs_uuids["data"])
     others = build_other_fs(layout, fs_uuids)

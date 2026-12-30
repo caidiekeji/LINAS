@@ -1,0 +1,19 @@
+[Unit]
+Description=LINAS ECC/EDAC memory error monitor
+After=local-fs.target
+Before=linasd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/lib/linas/linas-edac-monitor
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/run/linas-edac
+ProtectHome=true
+ProtectKernelTunables=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

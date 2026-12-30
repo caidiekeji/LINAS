@@ -71,6 +71,7 @@ imagemagick-7-common_8%3a7.1.1.43+dfsg1-1+deb13u15_all.deb
 initramfs-tools-bin_0.148.4_amd64.deb
 initramfs-tools-core_0.148.4_all.deb
 initramfs-tools_0.148.4_all.deb
+ipmitool_1.8.19-7+deb13u1_amd64.deb
 ipxe-qemu_1.21.1+git20250501.dad20602+dfsg-1_all.deb
 iso-codes_4.18.0-1_all.deb
 keyutils_1.6.3-6_amd64.deb
@@ -480,6 +481,7 @@ linux-headers-6.12.117+deb13-common_6.12.117-1_all.deb
 linux-image-6.12.117+deb13-amd64_6.12.117-1_amd64.deb
 linux-kbuild-6.12.117+deb13_6.12.117-1_amd64.deb
 linux-libc-dev_6.12.117-1_all.deb
+lm-sensors_1%3a3.6.2-2_amd64.deb
 logrotate_3.22.0-1_amd64.deb
 logsave_1.47.2-3+b12_amd64.deb
 lsb-base_11.6_all.deb
@@ -555,6 +557,7 @@ python3-six_1.17.0-1_all.deb
 python3-typing-extensions_4.13.2-1_all.deb
 python3-websockify_0.12.0+dfsg1-4+b1_amd64.deb
 python3-wrapt_1.15.0-4+b1_amd64.deb
+qemu-guest-agent_1%3a10.0.13+ds-0+deb13u1_amd64.deb
 qemu-system-common_1%3a10.0.13+ds-0+deb13u1_amd64.deb
 qemu-system-data_1%3a10.0.13+ds-0+deb13u1_all.deb
 qemu-system-x86_1%3a10.0.13+ds-0+deb13u1_amd64.deb
@@ -576,6 +579,7 @@ seabios_1.16.3-2_all.deb
 sed_4.9-2+deb13u1_amd64.deb
 shared-mime-info_2.4-5+b2_amd64.deb
 smartmontools_7.4-3_amd64.deb
+snmpd_5.9.4+dfsg-2+deb13u1_amd64.deb
 systemd-container_257.13-1~deb13u1_amd64.deb
 systemd_257.13-1~deb13u1_amd64.deb
 tar_1.35+dfsg-3.1_amd64.deb

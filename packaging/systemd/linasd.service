@@ -6,6 +6,7 @@ Wants=network-online.target linasd-priv.service linas-firstboot.service linas-re
 Requires=dbus.service linasd-priv.service
 
 [Service]
+Slice=linas-core.slice
 Type=simple
 User=linas
 Group=linas
@@ -24,10 +25,10 @@ KillSignal=SIGTERM
 TimeoutStopSec=15
 NoNewPrivileges=true
 RestrictSUIDSGID=true
-# 存储与鉴权管理面在 CPU/IO 争用与全局 OOM 时优先于媒体转码和后台扫描。
-CPUWeight=200
-IOWeight=200
-OOMScoreAdjust=-500
 
+MemoryHigh=1G
+MemoryMax=2G
+OOMPolicy=kill
+OOMScoreAdjust=-500
 [Install]
 WantedBy=multi-user.target

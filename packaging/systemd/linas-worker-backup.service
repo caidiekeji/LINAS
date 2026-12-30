@@ -1,0 +1,37 @@
+[Unit]
+Description=LINAS backup and restore durable task worker
+After=network-online.target dbus.service linasd-priv.service linasd.service
+Wants=network-online.target linasd-priv.service
+Requires=dbus.service
+
+[Service]
+Slice=linas-backup.slice
+Type=simple
+User=linas
+Group=linas
+Environment=LINAS_DATA_DIR=/system-data
+Environment=HOME=/system-data
+Environment=LINAS_HOSTNAME=linas
+Environment=LINAS_WEBAUTHN_RP_ID=linas.local
+Environment=LINAS_WEBAUTHN_ORIGINS=https://linas.local
+Environment=GOGC=25
+Environment=RUST_LOG=info
+ExecStart=/usr/lib/linas/linas-worker --kind backup_run --kind restore_job --kind backup_verify --kind cloud_sync
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+PrivateTmp=true
+ProtectHome=false
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+MemoryHigh=2G
+MemoryMax=4G
+OOMPolicy=kill
+OOMScoreAdjust=400
+[Install]
+WantedBy=multi-user.target

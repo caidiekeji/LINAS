@@ -4,7 +4,7 @@ Documentation=file:/usr/share/doc/linas/README.md
 DefaultDependencies=no
 After=local-fs.target systemd-remount-fs.service linas-zfs-load.service
 RequiresMountsFor=/system-data
-Before=linasd.service nginx.service smbd.service nfs-server.service chrony.service
+Before=linasd.service nginx.service smbd.service nfs-server.service chrony.service docker.service aria2-linas.service
 ConditionPathExists=/system-data
 
 [Service]

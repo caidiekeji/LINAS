@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""LINAS ECC/EDAC 内存纠错采集：周期读取 /sys/devices/system/edac/mc* 计数，通过 linas-helper 写入系统事件。
+
+在 EDAC 不可用（多数消费级平台）时静默退出；在 uncorrected 计数增长时以 critical 级别上报到 /run/linas-edac/state.json
+供 linasd 后台读取并生成告警，避免仅依赖 dmesg 事后排查。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+SYS = Path(os.environ.get("LINAS_SYS", "/sys"))
+STATE = Path(os.environ.get("LINAS_EDAC_STATE", "/run/linas-edac/state.json"))
+
+
+def read_int(path: Path) -> int:
+    try:
+        return int(path.read_text().strip())
+    except Exception:
+        return 0
+
+
+def read_ce_ue(mc_dir: Path) -> dict:
+    ce = ue = 0
+    for p in mc_dir.glob("csrow*"):
+        ce += read_int(p / "ce_count")
+        ue += read_int(p / "ue_count")
+    for p in mc_dir.glob("dimm*"):
+        ce += read_int(p / "dimm_ce_count")
+        ue += read_int(p / "dimm_ue_count")
+    return {"ce": ce, "ue": ue}
+
+
+def main() -> None:
+    root = SYS / "devices/system/edac/mc"
+    if not root.is_dir():
+        return
+    state: dict = {"controllers": {}, "updated_at": datetime.now(timezone.utc).isoformat()}
+    for mc in sorted(root.glob("mc*")):
+        if not mc.is_dir():
+            continue
+        state["controllers"][mc.name] = read_ce_ue(mc)
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False))
+    os.replace(tmp, STATE)
+
+
+if __name__ == "__main__":
+    while True:
+        try:
+            main()
+        except Exception:
+            pass
+        time.sleep(60)

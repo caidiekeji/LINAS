@@ -10,7 +10,6 @@ pub struct Config {
     pub priv_bus_address: Option<String>,
     pub webauthn_rp_id: String,
     pub webauthn_origins: Vec<String>,
-    pub internal_socket: PathBuf,
 }
 
 impl Config {
@@ -53,12 +52,6 @@ impl Config {
             })
             .filter(|values| !values.is_empty())
             .unwrap_or_else(|| vec![format!("https://{webauthn_rp_id}")]);
-        let internal_socket = std::env::var("LINAS_INTERNAL_SOCKET")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/run/linas/internal.sock"));
         Self {
             addr,
             data_dir,
@@ -68,12 +61,10 @@ impl Config {
             priv_bus_address,
             webauthn_rp_id,
             webauthn_origins,
-            internal_socket,
         }
     }
 
     pub fn for_test(data_dir: PathBuf) -> Self {
-        let internal_socket = data_dir.join("internal.sock");
         Self {
             addr: "127.0.0.1:0".parse().expect("valid test address"),
             data_dir,
@@ -83,7 +74,6 @@ impl Config {
             priv_bus_address: None,
             webauthn_rp_id: "linas.test".into(),
             webauthn_origins: vec!["https://linas.test".into()],
-            internal_socket,
         }
     }
 

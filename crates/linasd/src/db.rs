@@ -8,13 +8,33 @@ use sqlx::{
 use crate::config::Config;
 
 pub async fn connect(config: &Config) -> Result<SqlitePool, sqlx::Error> {
-    fs::create_dir_all(&config.data_dir).map_err(|e| sqlx::Error::Io(e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // 目录 0750 允许 linas 补充组（独立影音服务）只读遍历，但 keys/ 子目录保持 0700 隔离。
-        fs::set_permissions(&config.data_dir, fs::Permissions::from_mode(0o750))
-            .map_err(sqlx::Error::Io)?;
+    connect_inner(config, true).await
+}
+
+/// 打开一个已经由 `linasd` 初始化过的数据库（worker 专用）。
+/// 不创建数据目录、不收紧目录权限、也不运行迁移：`/system-data` 的权限和 schema 由
+/// 控制面（linasd）负责，后台 worker 不应在控制面之外改写它们。
+pub async fn connect_existing(config: &Config) -> Result<SqlitePool, sqlx::Error> {
+    connect_inner(config, false).await
+}
+
+async fn connect_inner(config: &Config, owner_bootstrap: bool) -> Result<SqlitePool, sqlx::Error> {
+    if owner_bootstrap {
+        fs::create_dir_all(&config.data_dir).map_err(sqlx::Error::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config.data_dir, fs::Permissions::from_mode(0o700))
+                .map_err(sqlx::Error::Io)?;
+        }
+    } else if !config.db_path().is_file() {
+        return Err(sqlx::Error::Configuration(
+            format!(
+                "worker 启动时数据库尚未初始化: {}",
+                config.db_path().display()
+            )
+            .into(),
+        ));
     }
     let options =
         SqliteConnectOptions::from_str(&format!("sqlite://{}", config.db_path().display()))
@@ -28,17 +48,29 @@ pub async fn connect(config: &Config) -> Result<SqlitePool, sqlx::Error> {
         .max_connections(5)
         .connect_with(options)
         .await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // 主库与 WAL/SHM 显式设为 0640，防止默认 umask 022 产生 0644，同时保证补充组可读。
-        for suffix in ["linas.db", "linas.db-wal", "linas.db-shm"] {
-            let path = config.data_dir.join(suffix);
-            if path.exists() {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).map_err(sqlx::Error::Io)?;
-            }
-        }
+    if owner_bootstrap {
+        sqlx::migrate!("./migrations").run(&pool).await?;
     }
     Ok(pool)
+}
+
+/// 构造 worker 自己的 `AppState`：打开已经由 linasd 初始化过的数据库。
+/// 不创建数据目录、不修改目录权限、不运行迁移、不读取 master.key
+/// （这些都由控制面 linasd 负责）；webauthn 仅用于填充结构体字段，worker 不会发起
+/// WebAuthn 流程。
+pub async fn connect_worker_state(
+    config: &Config,
+) -> Result<crate::AppState, Box<dyn std::error::Error + Send + Sync>> {
+    let pool = connect_existing(config).await?;
+    let (event_tx, _) = tokio::sync::broadcast::channel(64);
+    let webauthn = crate::passkeys::build_webauthn(config)?;
+    Ok(crate::AppState {
+        pool,
+        config: std::sync::Arc::new(config.clone()),
+        // worker 只执行排队任务，不调用 seal/open；master.key 只由 linasd 加载。
+        master_key: std::sync::Arc::new(crate::crypto::MasterKey::from_bytes([0u8; 32])),
+        audit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        event_tx,
+        webauthn: std::sync::Arc::new(webauthn),
+    })
 }

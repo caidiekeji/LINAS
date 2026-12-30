@@ -1,474 +1,416 @@
-//! App-local accounts and sessions. Each app database has its own users,
-//! password hashes, session cookies and role assignments.
+//! 影音子应用认证：唯一身份源为主 NAS `linasd` 会话（`linas_session` Cookie 或 Bearer Token）。
+//! 本模块不读写应用本地 `users` / `sessions` 表，也不创建应用独立 Owner。
+//! 登录、MFA、退出与修改密码透明代理到主 NAS loopback API；会话鉴权经内部桥
+//! `/api/v1/internal/media/context` 由 `linasd` 的 `AuthContext` 裁决（含 MFA pending 拦截、
+//! 空闲过期、账户停用与 RBAC 能力）。
 
-use std::sync::OnceLock;
-
-use axum::{extract::{FromRequestParts, Path, Query, State}, http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts}, response::{IntoResponse, Response}};
-use chrono::{Duration, Utc};
-use serde::{Deserialize, Serialize};
+use axum::{
+    Json,
+    extract::{FromRequestParts, Path as AxPath, State},
+    http::{HeaderMap, Method, StatusCode, request::Parts},
+    response::Response,
+};
 use serde_json::{Value, json};
-use sqlx::Row;
 
-use crate::{crypto::{hash_password, random_token, sha256, validate_display_name, validate_password, validate_username, verify_password}, error::{ApiError, ApiResult}, nas_common::{NasJson, iso_now, new_id}, request_id::RequestId};
+use crate::{
+    error::{ApiError, ApiResult},
+    request_id::RequestId,
+};
 
-use super::{AppKind, AppState, client_ip, user_agent};
+use super::{AppState, nas_client::build_proxy_headers};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppRole { Owner, Member }
-impl AppRole {
-    pub fn as_str(self) -> &'static str { match self { Self::Owner => "owner", Self::Member => "member" } }
-}
+pub const NAS_SESSION_COOKIE: &str = "linas_session";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct AppUser {
-    pub id: String,
-    pub username: String,
-    pub display_name: String,
-    pub role: AppRole,
-    pub status: String,
-    pub last_login_at: Option<String>,
-    pub created_at: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct AuthContext {
-    pub user: AppUser,
-    pub session_id: String,
-    pub capabilities: Vec<&'static str>,
-}
-
-fn capabilities(role: AppRole) -> Vec<&'static str> {
-    match role {
-        AppRole::Owner => vec!["files.use", "media.use", "account.self", "app.users.manage"],
-        AppRole::Member => vec!["files.use", "media.use", "account.self"],
-    }
-}
-
-fn parse_role(raw: &str) -> AppRole {
-    if raw == "owner" { AppRole::Owner } else { AppRole::Member }
-}
-
-fn row_user(row: &sqlx::sqlite::SqliteRow) -> AppUser {
-    AppUser {
-        id: row.get("id"),
-        username: row.get("username"),
-        display_name: row.get("display_name"),
-        role: parse_role(row.get::<String, _>("role").as_str()),
-        status: row.get("status"),
-        last_login_at: row.get("last_login_at"),
-        created_at: row.get("created_at"),
-    }
-}
-
-#[derive(Serialize)]
-pub struct UserPublic {
     pub id: String,
     pub username: String,
     pub display_name: String,
     pub role: String,
     pub status: String,
-    pub auth_source: &'static str,
+    pub auth_source: String,
     pub mfa_required: bool,
-    pub mfa_methods: Vec<String>,
     pub must_change_password: bool,
     pub last_login_at: Option<String>,
-    pub created_at: String,
 }
 
-impl From<&AppUser> for UserPublic {
-    fn from(user: &AppUser) -> Self {
-        Self {
-            id: user.id.clone(), username: user.username.clone(), display_name: user.display_name.clone(),
-            role: user.role.as_str().into(), status: user.status.clone(), auth_source: "local",
-            mfa_required: false, mfa_methods: Vec::new(), must_change_password: false,
-            last_login_at: user.last_login_at.clone(), created_at: user.created_at.clone(),
-        }
-    }
+#[derive(Clone, Debug)]
+pub struct AuthContext {
+    pub user: AppUser,
+    pub is_admin: bool,
+    pub group_ids: Vec<String>,
+    pub session_id: String,
+    pub capabilities: Vec<String>,
+    pub mfa_enrollment_required: bool,
 }
 
 pub fn require_cap(ctx: &AuthContext, trace: &str, cap: &str) -> ApiResult<()> {
-    if !ctx.capabilities.contains(&cap) {
-        return Err(ApiError::forbidden(trace, "LINAS-APP-AUTHZ-001", format!("当前应用账户缺少 {cap} 能力")));
+    if ctx.mfa_enrollment_required {
+        return Err(ApiError::forbidden(
+            trace,
+            "LINAS-AUTH-MFA-ENROLL",
+            "请先在主 NAS 完成双因素认证配置后再使用媒体功能",
+        ));
+    }
+    if !ctx.capabilities.iter().any(|c| c == cap) {
+        return Err(ApiError::forbidden(
+            trace,
+            "LINAS-APP-AUTHZ-001",
+            format!("当前账户缺少 {cap} 能力"),
+        ));
     }
     Ok(())
 }
 
-fn session_cookie_name(kind: AppKind) -> &'static str { kind.cookie_name() }
-
-fn extract_session_token(headers: &HeaderMap, kind: AppKind) -> Option<String> {
-    if let Some(value) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if let Some(token) = value.strip_prefix("Bearer ") {
-            let token = token.trim();
-            if !token.is_empty() { return Some(token.to_string()); }
-        }
+fn context_from_json(v: &Value) -> Result<AuthContext, String> {
+    let u = &v["user"];
+    let user = AppUser {
+        id: u["id"].as_str().unwrap_or("").to_string(),
+        username: u["username"].as_str().unwrap_or("").to_string(),
+        display_name: u["display_name"].as_str().unwrap_or("").to_string(),
+        role: v["role"]
+            .as_str()
+            .or_else(|| u["role"].as_str())
+            .unwrap_or("user")
+            .to_string(),
+        status: u["status"].as_str().unwrap_or("active").to_string(),
+        auth_source: u["auth_source"].as_str().unwrap_or("local").to_string(),
+        mfa_required: u["mfa_required"].as_bool().unwrap_or(false),
+        must_change_password: v["must_change_password"]
+            .as_bool()
+            .or_else(|| u["must_change_password"].as_bool())
+            .unwrap_or(false),
+        last_login_at: u["last_login_at"].as_str().map(str::to_string),
+    };
+    if user.id.is_empty() || user.username.is_empty() {
+        return Err("会话上下文缺少用户标识".into());
     }
-    let name = session_cookie_name(kind);
-    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
-    for part in cookies.split(';') {
-        let mut pair = part.trim().splitn(2, '=');
-        if pair.next()? == name {
-            let value = pair.next()?.trim();
-            if !value.is_empty() { return Some(value.to_string()); }
-        }
-    }
-    None
-}
-
-fn is_expired(expires_at: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(expires_at)
-        .map(|dt| Utc::now() >= dt.with_timezone(&Utc))
-        .unwrap_or(true)
+    let group_ids = v["group_ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let capabilities = v["capabilities"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(AuthContext {
+        user,
+        is_admin: v["is_admin"].as_bool().unwrap_or(false),
+        group_ids,
+        session_id: v["session_id"].as_str().unwrap_or("").to_string(),
+        capabilities,
+        mfa_enrollment_required: v["mfa_enrollment_required"].as_bool().unwrap_or(false),
+    })
 }
 
 impl FromRequestParts<AppState> for AuthContext {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let trace = parts.extensions.get::<RequestId>().map(|r| r.0.clone()).unwrap_or_default();
-        let token = extract_session_token(&parts.headers, state.config.kind)
-            .ok_or_else(|| ApiError::unauthorized(&trace, "请先登录该应用账户"))?;
-        let token_hash = sha256(token.as_bytes()).to_vec();
-        let row = sqlx::query(
-            "SELECT s.id AS session_id, s.expires_at AS session_expires_at, s.state AS session_state, \
-                    u.id, u.username, u.display_name, u.role, u.status, u.last_login_at, u.created_at \
-             FROM sessions s JOIN users u ON u.id = s.user_id \
-             WHERE s.token_hash = ? AND s.state = 'active' LIMIT 1"
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let trace = parts
+            .extensions
+            .get::<RequestId>()
+            .map(|r| r.0.clone())
+            .unwrap_or_else(|| "media-auth".into());
+        let v = state
+            .nas_client
+            .context(&parts.headers)
+            .await
+            .map_err(|msg| ApiError::unauthorized(&trace, msg))?;
+        context_from_json(&v).map_err(|e| {
+            tracing::error!(error = %e, "invalid media context payload");
+            ApiError::internal(&trace)
+        })
+    }
+}
+
+async fn proxy_to_nas(
+    state: &AppState,
+    trace: &str,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: Vec<u8>,
+) -> ApiResult<Response> {
+    let mut fwd = build_proxy_headers(headers, state.config.trust_proxy);
+    if !body.is_empty() {
+        fwd.push(("content-type".into(), "application/json".into()));
+    }
+    let reply = state
+        .nas_client
+        .send(
+            &method,
+            path,
+            &fwd,
+            if body.is_empty() { None } else { Some(body) },
         )
-        .bind(&token_hash)
-        .fetch_optional(&state.pool)
         .await
-        .map_err(|error| { tracing::error!(error = %error, "load app session failed"); ApiError::internal(&trace) })?
-        .ok_or_else(|| ApiError::unauthorized(&trace, "应用登录会话无效或已退出，请重新登录"))?;
-        let session_id: String = row.get("session_id");
-        let expires_at: String = row.get("session_expires_at");
-        if is_expired(&expires_at) {
-            let _ = sqlx::query("UPDATE sessions SET state = 'revoked' WHERE id = ?").bind(&session_id).execute(&state.pool).await;
-            return Err(ApiError::unauthorized(&trace, "应用登录会话已过期，请重新登录"));
-        }
-        let user = row_user(&row);
-        if user.status != "active" {
-            return Err(ApiError::forbidden(&trace, "LINAS-APP-AUTH-003", "该应用账户已被停用"));
-        }
-        let _ = sqlx::query("UPDATE sessions SET last_seen_at = ? WHERE id = ? AND last_seen_at < ?")
-            .bind(iso_now()).bind(&session_id).bind(Utc::now().checked_sub_signed(Duration::minutes(1)).map(|d| d.to_rfc3339()).unwrap_or_default())
-            .execute(&state.pool).await;
-        let caps = capabilities(user.role);
-        Ok(Self { user, session_id, capabilities: caps })
+        .map_err(|e| {
+            tracing::warn!(trace, error = %e, path, "linasd proxy request failed");
+            ApiError::new(
+                trace,
+                StatusCode::BAD_GATEWAY,
+                "LINAS-APP-DEP-002",
+                "主 NAS 服务暂时不可达",
+                e,
+            )
+        })?;
+    if reply.status.is_server_error() {
+        tracing::error!(
+            app = state.config.kind.key(),
+            path,
+            status = reply.status.as_u16(),
+            "proxy to linasd returned server error"
+        );
     }
+    Ok(reply.into_response())
 }
 
-fn cookie_header(kind: AppKind, token: &str, max_age: i64, secure: bool) -> String {
-    let mut value = format!("{}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}", session_cookie_name(kind));
-    if max_age <= 0 { value.push_str("; Expires=Thu, 01 Jan 1970 00:00:00 GMT"); }
-    if secure { value.push_str("; Secure"); }
-    value
-}
-
-fn with_cookie(mut response: Response, cookie: String) -> Response {
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        response.headers_mut().append(header::SET_COOKIE, value);
+fn json_body_checked(body: axum::body::Bytes, trace: &str) -> ApiResult<Vec<u8>> {
+    if body.len() > 256 * 1024 {
+        return Err(ApiError::bad_request(trace, "请求体过大"));
     }
-    response
-}
-
-async fn hash_blocking(password: String) -> Result<String, String> {
-    match tokio::task::spawn_blocking(move || hash_password(&password)).await {
-        Ok(result) => result,
-        Err(error) => {
-            tracing::error!(error = %error, "hash app password task failed");
-            Err("password hashing task failed".to_string())
-        }
+    if body.is_empty() {
+        return Ok(b"{}".to_vec());
     }
+    serde_json::from_slice::<Value>(&body)
+        .map_err(|_| ApiError::bad_request(trace, "请求体必须是合法 JSON"))?;
+    Ok(body.to_vec())
 }
 
-async fn verify_blocking(password: String, hash: String) -> bool {
-    tokio::task::spawn_blocking(move || verify_password(&password, &hash)).await.unwrap_or(false)
-}
-
-fn dummy_hash() -> &'static str {
-    static DUMMY: OnceLock<String> = OnceLock::new();
-    DUMMY.get_or_init(|| hash_password("linas-app-dummy-password-for-timing").unwrap_or_default())
-}
-
-fn validate_account_fields(username: &str, display_name: &str, password: &str, hostname: &str, trace: &str) -> ApiResult<()> {
-    validate_username(username).map_err(|e| ApiError::field(trace, "username", e))?;
-    validate_display_name(display_name).map_err(|e| ApiError::field(trace, "display_name", e))?;
-    validate_password(password, username, display_name, hostname).map_err(|e| ApiError::field(trace, "password", e))?;
-    Ok(())
-}
-
-// ---------- Handlers ----------
-
-pub async fn setup_status(State(state): State<AppState>) -> ApiResult<axum::Json<Value>> {
-    let owner_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'owner'")
-        .fetch_one(&state.pool).await.map_err(|error| { tracing::error!(error = %error, "query app owner count failed"); ApiError::internal("") })?;
-    let kind = state.config.kind;
-    Ok(axum::Json(json!({
-        "app_mode": true,
-        "app": kind.key(),
-        "app_label": kind.label(),
-        "owner_exists": owner_exists > 0,
-        "storage_ready": true,
-        "version": env!("CARGO_PKG_VERSION"),
-        "hostname": state.config.hostname,
-    })))
-}
-
-#[derive(Deserialize)]
-pub struct SetupOwnerReq {
-    username: String,
-    #[serde(default)]
-    display_name: String,
-    password: String,
-}
-
-pub async fn setup_owner(State(state): State<AppState>, headers: HeaderMap, ExtensionReq(trace): ExtensionReq, NasJson(req): NasJson<SetupOwnerReq>) -> ApiResult<Response> {
-    let username = req.username.trim().to_string();
-    let display_name = if req.display_name.trim().is_empty() { username.clone() } else { req.display_name.trim().to_string() };
-    validate_account_fields(&username, &display_name, &req.password, &state.config.hostname, &trace)?;
-    let password_hash = hash_blocking(req.password).await.map_err(|error| { tracing::error!(error = %error, "hash app password failed"); ApiError::internal(&trace) })?;
-    let id = new_id();
-    let now = iso_now();
-    let result = sqlx::query(
-        "INSERT INTO users (id, username, display_name, password_hash, role, status, created_at, updated_at) \
-         SELECT ?, ?, ?, ?, 'owner', 'active', ?, ? \
-         WHERE NOT EXISTS (SELECT 1 FROM users WHERE role = 'owner')"
+pub async fn setup_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    proxy_to_nas(
+        &state,
+        "media-setup-status",
+        Method::GET,
+        "/api/v1/setup/status",
+        &headers,
+        Vec::new(),
     )
-    .bind(&id).bind(&username).bind(&display_name).bind(&password_hash).bind(&now).bind(&now)
-    .execute(&state.pool).await;
-    match result {
-        Ok(done) if done.rows_affected() == 1 => {
-            tracing::info!(app = state.config.kind.key(), username = %username, ip = %client_ip(&headers, state.config.trust_proxy), "app owner created");
-            Ok((StatusCode::CREATED, axum::Json(json!({"id": id, "username": username, "display_name": display_name, "role": "owner"}))).into_response())
-        }
-        Ok(_) => Err(ApiError::conflict(&trace, "该应用已初始化所有者账户")),
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Err(ApiError::conflict(&trace, "用户名已被使用")),
-        Err(error) => { tracing::error!(error = %error, "create app owner failed"); Err(ApiError::internal(&trace)) }
-    }
+    .await
 }
 
-#[derive(Deserialize)]
-pub struct LoginReq {
-    username: String,
-    password: String,
-    #[serde(default)]
-    device_name: Option<String>,
-    #[serde(default)]
-    remember_device: Option<bool>,
+/// 禁止在影音子应用内创建独立 Owner：统一使用主 NAS 初始化与登录。
+pub async fn setup_owner(
+    axum::Extension(req_id): axum::Extension<RequestId>,
+) -> ApiResult<Json<Value>> {
+    Err(ApiError::new(
+        &req_id.0,
+        StatusCode::CONFLICT,
+        "LINAS-APP-NAS-SETUP",
+        "请使用主 NAS 账户",
+        "影音应用已与主 NAS 统一账户体系，不能单独创建应用所有者。请在主 NAS 管理界面完成初始化并使用 NAS 账户登录",
+    ))
 }
 
-pub async fn login(State(state): State<AppState>, headers: HeaderMap, ExtensionReq(trace): ExtensionReq, NasJson(req): NasJson<LoginReq>) -> ApiResult<Response> {
-    let username = req.username.trim().to_string();
-    let row = sqlx::query("SELECT id, username, display_name, password_hash, role, status, failed_login_count, locked_until, last_login_at, created_at FROM users WHERE username = ? LIMIT 1")
-        .bind(&username).fetch_optional(&state.pool).await.map_err(|error| { tracing::error!(error = %error, "load app login user failed"); ApiError::internal(&trace) })?;
-    let Some(row) = row else {
-        let _ = verify_blocking(req.password.clone(), dummy_hash().to_string()).await;
-        return Err(ApiError::unauthorized(&trace, "用户名或密码错误"));
-    };
-    let user = row_user(&row);
-    if user.status != "active" {
-        return Err(ApiError::forbidden(&trace, "LINAS-APP-AUTH-003", "该应用账户已被停用，请联系应用管理员"));
-    }
-    if let Some(locked_until) = row.get::<Option<String>, _>("locked_until") {
-        if !is_expired(&locked_until) {
-            return Err(ApiError::new(&trace, StatusCode::TOO_MANY_REQUESTS, "LINAS-APP-AUTH-004", "登录尝试过多", "密码错误次数过多，请稍后再试"));
-        }
-    }
-    let hash: String = row.get("password_hash");
-    let valid = verify_blocking(req.password, hash).await;
-    if !valid {
-        let failed = row.get::<i64, _>("failed_login_count") + 1;
-        let locked_until = if failed >= 5 { Some((Utc::now() + Duration::minutes(15)).to_rfc3339()) } else { None };
-        let _ = sqlx::query("UPDATE users SET failed_login_count = ?, locked_until = ?, updated_at = ? WHERE id = ?")
-            .bind(failed).bind(&locked_until).bind(iso_now()).bind(&user.id).execute(&state.pool).await;
-        tracing::warn!(app = state.config.kind.key(), username = %username, failed_attempts = failed, "app login failed");
-        return Err(ApiError::unauthorized(&trace, "用户名或密码错误"));
-    }
-    let now = iso_now();
-    let token = random_token(32);
-    let token_hash = sha256(token.as_bytes()).to_vec();
-    let remember = req.remember_device.unwrap_or(false);
-    let max_age = if remember { 30 * 24 * 3600 } else { 7 * 24 * 3600 };
-    let expires_at = (Utc::now() + Duration::seconds(max_age)).to_rfc3339();
-    let session_id = new_id();
-    let device = req.device_name.unwrap_or_default().chars().take(120).collect::<String>();
-    let ip = client_ip(&headers, state.config.trust_proxy);
-    let ua = user_agent(&headers);
-    let mut tx = state.pool.begin().await.map_err(|error| { tracing::error!(error = %error, "begin app login tx failed"); ApiError::internal(&trace) })?;
-    sqlx::query("INSERT INTO sessions (id, user_id, token_hash, device_name, ip, user_agent, created_at, last_seen_at, expires_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')")
-        .bind(&session_id).bind(&user.id).bind(&token_hash).bind(&device).bind(&ip).bind(&ua).bind(&now).bind(&now).bind(&expires_at)
-        .execute(&mut *tx).await.map_err(|error| { tracing::error!(error = %error, "insert app session failed"); ApiError::internal(&trace) })?;
-    sqlx::query("UPDATE users SET failed_login_count = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?")
-        .bind(&now).bind(&now).bind(&user.id).execute(&mut *tx).await.map_err(|error| { tracing::error!(error = %error, "update app login user failed"); ApiError::internal(&trace) })?;
-    let _ = sqlx::query("DELETE FROM sessions WHERE expires_at < ? OR state = 'revoked'").bind(&now).execute(&mut *tx).await;
-    tx.commit().await.map_err(|error| { tracing::error!(error = %error, "commit app login tx failed"); ApiError::internal(&trace) })?;
-    let mut refreshed = user.clone();
-    refreshed.last_login_at = Some(now);
-    let caps = capabilities(refreshed.role);
-    let body = json!({
-        "status": "active",
-        "user": UserPublic::from(&refreshed),
-        "effective_role": refreshed.role.as_str(),
-        "capabilities": caps,
-        "mfa_methods": [],
-        "mfa_enrollment_required": false,
-        "must_change_password": false,
-        "expires_at": expires_at,
-    });
-    tracing::info!(app = state.config.kind.key(), username = %username, ip = %ip, "app login success");
-    Ok(with_cookie((StatusCode::OK, axum::Json(body)).into_response(), cookie_header(state.config.kind, &token, max_age, state.config.cookie_secure)))
+pub async fn login(
+    State(state): State<AppState>,
+    axum::Extension(req_id): axum::Extension<RequestId>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    let body = json_body_checked(body, &req_id.0)?;
+    proxy_to_nas(
+        &state,
+        &req_id.0,
+        Method::POST,
+        "/api/v1/auth/login",
+        &headers,
+        body,
+    )
+    .await
 }
 
-pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(token) = extract_session_token(&headers, state.config.kind) {
-        let hash = sha256(token.as_bytes()).to_vec();
-        let _ = sqlx::query("UPDATE sessions SET state = 'revoked' WHERE token_hash = ?").bind(&hash).execute(&state.pool).await;
-    }
-    with_cookie((StatusCode::OK, axum::Json(json!({"ok": true}))).into_response(), cookie_header(state.config.kind, "", 0, state.config.cookie_secure))
+pub async fn logout(
+    State(state): State<AppState>,
+    axum::Extension(req_id): axum::Extension<RequestId>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    proxy_to_nas(
+        &state,
+        &req_id.0,
+        Method::POST,
+        "/api/v1/auth/logout",
+        &headers,
+        body.to_vec(),
+    )
+    .await
 }
 
-pub async fn me(State(_state): State<AppState>, ctx: AuthContext) -> ApiResult<axum::Json<Value>> {
-    Ok(axum::Json(json!({
-        "user": UserPublic::from(&ctx.user),
-        "session": { "id": ctx.session_id, "current": true },
-        "effective_role": ctx.user.role.as_str(),
+pub async fn me(
+    axum::Extension(req_id): axum::Extension<RequestId>,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({
+        "user": ctx.user,
+        "session": {"id": ctx.session_id, "current": true},
+        "effective_role": ctx.user.role,
         "capabilities": ctx.capabilities,
-        "mfa_enrollment_required": false,
-        "must_change_password": false,
-        "recovery_codes_remaining": 0,
+        "mfa_enrollment_required": ctx.mfa_enrollment_required,
+        "must_change_password": ctx.user.must_change_password,
+        "app_context": {"is_admin": ctx.is_admin, "group_ids": ctx.group_ids, "via": "nas-bridge", "trace_id": req_id.0}
     })))
 }
 
-pub async fn sso_providers(State(state): State<AppState>) -> axum::Json<Value> {
-    let Some(pool) = &state.host_pool else { return axum::Json(json!({"items": []})); };
-    let rows = sqlx::query("SELECT id, name FROM sso_providers WHERE enabled = 1 ORDER BY created_at ASC")
-        .fetch_all(pool).await.unwrap_or_default();
-    let items: Vec<Value> = rows.iter().map(|r| {
-        let id = r.get::<String, _>("id");
-        json!({"id": id, "name": r.get::<String, _>("name"), "start_url": format!("/api/v1/auth/sso/{id}/start")})
-    }).collect();
-    axum::Json(json!({"items": items}))
+pub async fn sso_providers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    proxy_to_nas(
+        &state,
+        "media-sso-providers",
+        Method::GET,
+        "/api/v1/auth/sso/providers",
+        &headers,
+        Vec::new(),
+    )
+    .await
 }
 
-#[derive(Deserialize)]
-pub struct ChangePasswordReq { current_password: String, new_password: String }
-
-pub async fn change_password(State(state): State<AppState>, ctx: AuthContext, ExtensionReq(trace): ExtensionReq, NasJson(req): NasJson<ChangePasswordReq>) -> ApiResult<axum::Json<Value>> {
-    let row = sqlx::query("SELECT password_hash FROM users WHERE id = ?").bind(&ctx.user.id).fetch_one(&state.pool).await
-        .map_err(|error| { tracing::error!(error = %error, "load app user password failed"); ApiError::internal(&trace) })?;
-    let hash: String = row.get("password_hash");
-    if !verify_blocking(req.current_password, hash).await {
-        return Err(ApiError::field(&trace, "current_password", "当前密码不正确"));
+pub async fn sso_start(
+    State(state): State<AppState>,
+    axum::Extension(req_id): axum::Extension<RequestId>,
+    AxPath(id): AxPath<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ApiError::bad_request(&req_id.0, "无效的 SSO 提供方 ID"));
     }
-    validate_password(&req.new_password, &ctx.user.username, &ctx.user.display_name, &state.config.hostname).map_err(|e| ApiError::field(&trace, "new_password", e))?;
-    let new_hash = hash_blocking(req.new_password).await.map_err(|error| { tracing::error!(error = %error, "hash app password failed"); ApiError::internal(&trace) })?;
-    let mut tx = state.pool.begin().await.map_err(|error| { tracing::error!(error = %error, "begin password tx failed"); ApiError::internal(&trace) })?;
-    sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?").bind(&new_hash).bind(iso_now()).bind(&ctx.user.id)
-        .execute(&mut *tx).await.map_err(|error| { tracing::error!(error = %error, "update app password failed"); ApiError::internal(&trace) })?;
-    sqlx::query("UPDATE sessions SET state = 'revoked' WHERE user_id = ? AND id != ?").bind(&ctx.user.id).bind(&ctx.session_id)
-        .execute(&mut *tx).await.map_err(|error| { tracing::error!(error = %error, "revoke app sessions failed"); ApiError::internal(&trace) })?;
-    tx.commit().await.map_err(|error| { tracing::error!(error = %error, "commit password tx failed"); ApiError::internal(&trace) })?;
-    Ok(axum::Json(json!({"ok": true})))
+    proxy_to_nas(
+        &state,
+        &req_id.0,
+        Method::GET,
+        &format!("/api/v1/auth/sso/{id}/start"),
+        &headers,
+        Vec::new(),
+    )
+    .await
 }
 
-#[derive(Deserialize)]
-pub struct ListUsersQuery { #[serde(default)] page_size: Option<u32>, #[serde(default)] sort: Option<String> }
-
-pub async fn list_users(State(state): State<AppState>, ctx: AuthContext, ExtensionReq(trace): ExtensionReq, Query(q): Query<ListUsersQuery>) -> ApiResult<axum::Json<Value>> {
-    require_cap(&ctx, &trace, "app.users.manage")?;
-    let limit = q.page_size.unwrap_or(100).clamp(1, 500) as i64;
-    let order = if q.sort.as_deref().unwrap_or("").starts_with("display_name") { "display_name COLLATE NOCASE" } else { "username COLLATE NOCASE" };
-    let rows = sqlx::query(&format!("SELECT id, username, display_name, role, status, last_login_at, created_at FROM users ORDER BY {order} LIMIT ?"))
-        .bind(limit).fetch_all(&state.pool).await.map_err(|error| { tracing::error!(error = %error, "list app users failed"); ApiError::internal("") })?;
-    let items: Vec<UserPublic> = rows.iter().map(|r| UserPublic::from(&row_user(r))).collect();
-    Ok(axum::Json(json!({"items": items, "total": items.len()})))
+macro_rules! proxy_post_handler {
+    ($fn_name:ident, $upstream:expr) => {
+        pub async fn $fn_name(
+            State(state): State<AppState>,
+            axum::Extension(req_id): axum::Extension<RequestId>,
+            headers: HeaderMap,
+            body: axum::body::Bytes,
+        ) -> ApiResult<Response> {
+            let body = json_body_checked(body, &req_id.0)?;
+            proxy_to_nas(&state, &req_id.0, Method::POST, $upstream, &headers, body).await
+        }
+    };
 }
 
-#[derive(Deserialize)]
-pub struct CreateUserReq { username: String, #[serde(default)] display_name: String, password: String }
+proxy_post_handler!(mfa_verify, "/api/v1/auth/mfa/verify");
+proxy_post_handler!(mfa_recovery, "/api/v1/auth/mfa/recovery");
+proxy_post_handler!(totp_setup, "/api/v1/auth/mfa/totp/setup");
+proxy_post_handler!(totp_enable, "/api/v1/auth/mfa/totp/enable");
+proxy_post_handler!(passkey_start, "/api/v1/auth/mfa/passkey/start");
+proxy_post_handler!(passkey_finish, "/api/v1/auth/mfa/passkey/finish");
+proxy_post_handler!(change_password, "/api/v1/account/password");
 
-pub async fn create_user(State(state): State<AppState>, ctx: AuthContext, ExtensionReq(trace): ExtensionReq, NasJson(req): NasJson<CreateUserReq>) -> ApiResult<Response> {
-    require_cap(&ctx, &trace, "app.users.manage")?;
-    let username = req.username.trim().to_string();
-    let display_name = if req.display_name.trim().is_empty() { username.clone() } else { req.display_name.trim().to_string() };
-    validate_account_fields(&username, &display_name, &req.password, &state.config.hostname, &trace)?;
-    let hash = hash_blocking(req.password).await.map_err(|error| { tracing::error!(error = %error, "hash app password failed"); ApiError::internal(&trace) })?;
-    let id = new_id(); let now = iso_now();
-    let result = sqlx::query("INSERT INTO users (id, username, display_name, password_hash, role, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'member', 'active', ?, ?)")
-        .bind(&id).bind(&username).bind(&display_name).bind(&hash).bind(&now).bind(&now).execute(&state.pool).await;
-    match result {
-        Ok(_) => Ok((StatusCode::CREATED, axum::Json(json!({"id": id, "username": username, "display_name": display_name, "role": "member", "status": "active", "auth_source": "local"}))).into_response()),
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Err(ApiError::conflict(&trace, "用户名已被使用")),
-        Err(error) => { tracing::error!(error = %error, "create app user failed"); Err(ApiError::internal(&trace)) }
-    }
+pub async fn get_preferences(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    proxy_to_nas(
+        &state,
+        "media-pref-get",
+        Method::GET,
+        "/api/v1/account/preferences",
+        &headers,
+        Vec::new(),
+    )
+    .await
 }
 
-async fn set_user_status(state: AppState, ctx: AuthContext, id: String, trace: String, status: &'static str) -> ApiResult<axum::Json<Value>> {
-    require_cap(&ctx, &trace, "app.users.manage")?;
-    if id == ctx.user.id { return Err(ApiError::bad_request(&trace, "不能修改当前登录账户的状态")); }
-    let mut tx = state.pool.begin().await.map_err(|error| { tracing::error!(error = %error, "begin app user status tx failed"); ApiError::internal(&trace) })?;
-    let done = sqlx::query("UPDATE users SET status = ?, updated_at = ? WHERE id = ?").bind(status).bind(iso_now()).bind(&id)
-        .execute(&mut *tx).await.map_err(|error| { tracing::error!(error = %error, "update app user status failed"); ApiError::internal(&trace) })?;
-    if done.rows_affected() == 0 { return Err(ApiError::not_found(&trace)); }
-    if status == "disabled" {
-        sqlx::query("UPDATE sessions SET state = 'revoked' WHERE user_id = ?").bind(&id).execute(&mut *tx).await
-            .map_err(|error| { tracing::error!(error = %error, "revoke disabled user sessions failed"); ApiError::internal(&trace) })?;
-    }
-    tx.commit().await.map_err(|error| { tracing::error!(error = %error, "commit app user status tx failed"); ApiError::internal(&trace) })?;
-    Ok(axum::Json(json!({"ok": true})))
+pub async fn put_preferences(
+    State(state): State<AppState>,
+    axum::Extension(req_id): axum::Extension<RequestId>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    let body = json_body_checked(body, &req_id.0)?;
+    proxy_to_nas(
+        &state,
+        &req_id.0,
+        Method::PUT,
+        "/api/v1/account/preferences",
+        &headers,
+        body,
+    )
+    .await
 }
 
-pub async fn enable_user(State(state): State<AppState>, ctx: AuthContext, Path(id): Path<String>, ExtensionReq(trace): ExtensionReq) -> ApiResult<axum::Json<Value>> {
-    set_user_status(state, ctx, id, trace, "active").await
-}
-pub async fn disable_user(State(state): State<AppState>, ctx: AuthContext, Path(id): Path<String>, ExtensionReq(trace): ExtensionReq) -> ApiResult<axum::Json<Value>> {
-    set_user_status(state, ctx, id, trace, "disabled").await
-}
-
-#[derive(Deserialize)]
-pub struct ResetPasswordReq { new_password: String }
-
-pub async fn reset_user_password(State(state): State<AppState>, ctx: AuthContext, Path(id): Path<String>, ExtensionReq(trace): ExtensionReq, NasJson(req): NasJson<ResetPasswordReq>) -> ApiResult<axum::Json<Value>> {
-    require_cap(&ctx, &trace, "app.users.manage")?;
-    let row = sqlx::query("SELECT username, display_name FROM users WHERE id = ?").bind(&id).fetch_optional(&state.pool).await
-        .map_err(|error| { tracing::error!(error = %error, "load app user for reset failed"); ApiError::internal(&trace) })?
-        .ok_or_else(|| ApiError::not_found(&trace))?;
-    let username: String = row.get("username"); let display_name: String = row.get("display_name");
-    validate_password(&req.new_password, &username, &display_name, &state.config.hostname).map_err(|e| ApiError::field(&trace, "new_password", e))?;
-    let hash = hash_blocking(req.new_password).await.map_err(|error| { tracing::error!(error = %error, "hash app password failed"); ApiError::internal(&trace) })?;
-    let mut tx = state.pool.begin().await.map_err(|error| { tracing::error!(error = %error, "begin app reset password tx failed"); ApiError::internal(&trace) })?;
-    sqlx::query("UPDATE users SET password_hash = ?, failed_login_count = 0, locked_until = NULL, updated_at = ? WHERE id = ?")
-        .bind(&hash).bind(iso_now()).bind(&id).execute(&mut *tx).await.map_err(|error| { tracing::error!(error = %error, "reset app password failed"); ApiError::internal(&trace) })?;
-    sqlx::query("UPDATE sessions SET state = 'revoked' WHERE user_id = ? AND id != ?").bind(&id).bind(&ctx.session_id).execute(&mut *tx).await
-        .map_err(|error| { tracing::error!(error = %error, "revoke reset user sessions failed"); ApiError::internal(&trace) })?;
-    tx.commit().await.map_err(|error| { tracing::error!(error = %error, "commit app reset password tx failed"); ApiError::internal(&trace) })?;
-    Ok(axum::Json(json!({"ok": true})))
+/// 主 NAS 活跃用户目录只读投影，供相册“共享给…”选择器使用。
+pub async fn list_users(
+    State(state): State<AppState>,
+    axum::Extension(req_id): axum::Extension<RequestId>,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    require_cap(&ctx, &req_id.0, "media.use")?;
+    let dir = state.nas_client.directory(&req_id.0, false).await?;
+    let items: Vec<&Value> = dir["users"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let count = items.len();
+    Ok(Json(json!({"items": items, "total": count})))
 }
 
-pub async fn delete_user(State(state): State<AppState>, ctx: AuthContext, Path(id): Path<String>, ExtensionReq(trace): ExtensionReq) -> ApiResult<axum::Json<Value>> {
-    require_cap(&ctx, &trace, "app.users.manage")?;
-    if id == ctx.user.id { return Err(ApiError::bad_request(&trace, "不能删除当前登录账户")); }
-    let row = sqlx::query("SELECT role FROM users WHERE id = ?").bind(&id).fetch_optional(&state.pool).await
-        .map_err(|error| { tracing::error!(error = %error, "load app user before delete failed"); ApiError::internal(&trace) })?
-        .ok_or_else(|| ApiError::not_found(&trace))?;
-    if row.get::<String, _>("role") == "owner" { return Err(ApiError::bad_request(&trace, "不能删除应用所有者账户")); }
-    sqlx::query("DELETE FROM users WHERE id = ?").bind(&id).execute(&state.pool).await
-        .map_err(|error| { tracing::error!(error = %error, "delete app user failed"); ApiError::internal(&trace) })?;
-    Ok(axum::Json(json!({"ok": true})))
+/// 主 NAS 用户组目录只读投影（替代原伪造的“全部应用账号”组）。
+pub async fn list_groups(
+    State(state): State<AppState>,
+    axum::Extension(req_id): axum::Extension<RequestId>,
+    ctx: AuthContext,
+) -> ApiResult<Json<Value>> {
+    require_cap(&ctx, &req_id.0, "media.use")?;
+    let dir = state.nas_client.directory(&req_id.0, false).await?;
+    let items: Vec<&Value> = dir["groups"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let count = items.len();
+    Ok(Json(json!({"items": items, "total": count})))
 }
 
-pub async fn list_groups(State(state): State<AppState>, _ctx: AuthContext) -> ApiResult<axum::Json<Value>> {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE status = 'active'").fetch_one(&state.pool).await
-        .map_err(|error| { tracing::error!(error = %error, "count app users for group failed"); ApiError::internal("") })?;
-    Ok(axum::Json(json!({"items": [{"id": "all", "name": "全部应用账号", "description": "该应用内的全部启用账户", "member_count": count}], "total": 1})))
-}
-
-#[derive(Clone, Debug)]
-pub struct ExtensionReq(pub String);
-
-impl<S> FromRequestParts<S> for ExtensionReq where S: Send + Sync {
-    type Rejection = ApiError;
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(parts.extensions.get::<RequestId>().map(|r| r.0.clone()).unwrap_or_default()))
+/// 将目录中的 NAS 用户/组解析为规范 ID，供相册共享校验使用。
+pub fn resolve_share_subject(dir: &Value, subject_type: &str, subject_id: &str) -> Option<String> {
+    match subject_type {
+        "user" => dir["users"]
+            .as_array()?
+            .iter()
+            .find(|u| {
+                u["id"].as_str() == Some(subject_id) && u["status"].as_str() == Some("active")
+            })
+            .and_then(|u| u["id"].as_str().map(str::to_string)),
+        "group" => dir["groups"]
+            .as_array()?
+            .iter()
+            .find(|g| {
+                g["id"].as_str() == Some(subject_id) || g["name"].as_str() == Some(subject_id)
+            })
+            .and_then(|g| g["id"].as_str().map(str::to_string)),
+        _ => None,
     }
 }

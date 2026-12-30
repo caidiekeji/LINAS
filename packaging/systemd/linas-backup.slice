@@ -1,0 +1,10 @@
+[Unit]
+Description=LINAS backup, restore and cloud sync worker pool
+
+[Slice]
+CPUWeight=100
+IOWeight=100
+MemoryHigh=3G
+MemoryMax=6G
+TasksMax=8192
+OOMPolicy=continue

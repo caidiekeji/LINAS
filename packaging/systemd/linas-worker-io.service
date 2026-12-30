@@ -1,0 +1,36 @@
+[Unit]
+Description=LINAS archive and security scan durable task worker
+After=network-online.target dbus.service linasd-priv.service linasd.service
+Wants=network-online.target linasd-priv.service
+Requires=dbus.service
+
+[Service]
+Slice=linas-jobs.slice
+Type=simple
+User=linas
+Group=linas
+Environment=LINAS_DATA_DIR=/system-data
+Environment=HOME=/system-data
+Environment=LINAS_HOSTNAME=linas
+Environment=LINAS_WEBAUTHN_RP_ID=linas.local
+Environment=LINAS_WEBAUTHN_ORIGINS=https://linas.local
+Environment=RUST_LOG=info
+ExecStart=/usr/lib/linas/linas-worker --kind compress --kind extract --kind security_scan
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+PrivateTmp=true
+ProtectHome=false
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+MemoryHigh=1G
+MemoryMax=3G
+OOMPolicy=kill
+OOMScoreAdjust=400
+[Install]
+WantedBy=multi-user.target

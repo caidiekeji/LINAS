@@ -1,0 +1,10 @@
+[Unit]
+Description=LINAS third-party applications and virtual machines
+
+[Slice]
+CPUWeight=100
+IOWeight=100
+MemoryHigh=4G
+MemoryMax=8G
+TasksMax=16384
+OOMPolicy=continue

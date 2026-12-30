@@ -1,9 +1,23 @@
 #!/bin/sh
-# Loopback-only WebDAV backend. nginx performs HTTP Basic authentication and
-# share authorization via linasd before proxying requests here.
+# Loopback-only WebDAV backend. Authentication uses an htpasswd file managed by
+# linasd so no password is exposed on the command line or process environment.
 set -eu
 
-mkdir -p /run/linas/webdav /system-data/cache/rclone
-: > /system-data/cache/rclone.conf
-exec /usr/bin/rclone --config /system-data/cache/rclone.conf --cache-dir /system-data/cache/rclone \
-    serve webdav /run/linas/webdav --addr 127.0.0.1:8098 --log-level INFO
+if [ ! -d /run/linas/webdav ] || [ ! -s /run/linas/webdav-htpasswd ]; then
+    echo "WebDAV view or htpasswd file is missing" >&2
+    exit 1
+fi
+
+mkdir -p /var/lib/linas-webdav/cache
+exec /usr/bin/rclone serve webdav /run/linas/webdav \
+    --config /dev/null \
+    --cache-dir /var/lib/linas-webdav/cache \
+    --htpasswd /run/linas/webdav-htpasswd \
+    --realm "LINAS-WebDAV-Backend" \
+    --addr 127.0.0.1:8098 \
+    --server-read-timeout 1h \
+    --server-write-timeout 1h \
+    --vfs-cache-mode off \
+    --dir-cache-time 5s \
+    --poll-interval 5s \
+    --log-level NOTICE

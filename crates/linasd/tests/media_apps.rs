@@ -1,47 +1,158 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Once, OnceLock},
+    time::Duration,
+};
 
-use axum::{Router, body::Body, http::{Method, Request, StatusCode, header}};
+use axum::{
+    Router,
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use chrono::{SecondsFormat, Utc};
 use http_body_util::BodyExt;
-use linasd::media_app::{init_app, AppConfig, AppKind, AppState};
+use linasd::{
+    AppState,
+    config::Config,
+    crypto::hash_password,
+    media_app::{AppConfig, AppKind, AppState as MediaAppState, init_app as init_media_app, media},
+    media_bridge::INTERNAL_TOKEN_HEADER,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-struct Resp { status: StatusCode, body: Value, set_cookie: Option<String> }
+static TOKEN_FILE_INIT: Once = Once::new();
 
-async fn call(app: &Router, method: Method, uri: &str, cookie: Option<&str>, body: Option<Value>) -> Resp {
+fn shared_token_file() -> PathBuf {
+    static P: OnceLock<PathBuf> = OnceLock::new();
+    P.get_or_init(|| {
+        let p = std::env::temp_dir().join(format!(
+            "linas-media-test-internal-{}.token",
+            std::process::id()
+        ));
+        TOKEN_FILE_INIT.call_once(|| unsafe { std::env::set_var("LINAS_INTERNAL_TOKEN_FILE", &p) });
+        p
+    })
+    .clone()
+}
+
+struct NasHarness {
+    router: Router,
+    state: AppState,
+    base_url: String,
+    _temp: tempfile::TempDir,
+}
+
+async fn call_raw(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Vec<(String, String)>, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
-    if let Some(cookie) = cookie { builder = builder.header(header::COOKIE, cookie); }
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
     let req = match body {
-        Some(body) => builder.header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap(),
+        Some(body) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
         None => builder.body(Body::empty()).unwrap(),
     };
     let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status();
-    let set_cookie = res.headers().get(header::SET_COOKIE).and_then(|v| v.to_str().ok()).map(|v| v.split(';').next().unwrap_or("").to_string());
+    let resp_headers: Vec<(String, String)> = res
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    let body = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap_or(Value::Null) };
-    Resp { status, body, set_cookie }
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, resp_headers, body)
 }
 
-async fn get(app: &Router, uri: &str, cookie: &str) -> Resp { call(app, Method::GET, uri, Some(cookie), None).await }
-async fn post(app: &Router, uri: &str, cookie: Option<&str>, body: Value) -> Resp { call(app, Method::POST, uri, cookie, Some(body)).await }
+struct Resp {
+    status: StatusCode,
+    body: Value,
+    set_cookies: Vec<String>,
+}
 
-async fn write_host_db(path: &Path, dataset_id: &str, mount: &Path) {
-    {
-        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display())).await.unwrap();
-        sqlx::query("CREATE TABLE storage_pools (id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'online', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)").execute(&pool).await.unwrap();
-        sqlx::query("CREATE TABLE storage_datasets (id TEXT PRIMARY KEY, pool_id TEXT NOT NULL, name TEXT NOT NULL, mount_path TEXT NOT NULL, quota_bytes INTEGER, compression TEXT NOT NULL DEFAULT 'lz4', recordsize TEXT NOT NULL DEFAULT '128K', sync_mode TEXT NOT NULL DEFAULT 'standard', atime INTEGER NOT NULL DEFAULT 0, readonly INTEGER NOT NULL DEFAULT 0, comment TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)").execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO storage_pools (id, name, created_at, updated_at) VALUES ('pool-1', 'tank', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')").execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO storage_datasets (id, pool_id, name, mount_path, created_at, updated_at) VALUES (?, 'pool-1', 'media', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
-            .bind(dataset_id).bind(mount.to_string_lossy().to_string()).execute(&pool).await.unwrap();
-        pool.close().await;
+async fn call(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> Resp {
+    let mut hdrs = Vec::new();
+    if let Some(c) = cookie {
+        hdrs.push(("cookie", c));
     }
+    let (status, headers, body) = call_raw(app, method, uri, &hdrs, body).await;
+    let set_cookies = headers
+        .iter()
+        .filter(|(k, _)| k == "set-cookie")
+        .map(|(_, v)| v.clone())
+        .collect();
+    Resp {
+        status,
+        body,
+        set_cookies,
+    }
+}
+
+fn cookie_pair(resp: &Resp) -> String {
+    let raw = resp
+        .set_cookies
+        .first()
+        .expect("expected Set-Cookie in response");
+    raw.split(';').next().unwrap_or("").to_string()
+}
+
+async fn get(app: &Router, uri: &str, cookie: &str) -> Resp {
+    call(app, Method::GET, uri, Some(cookie), None).await
+}
+async fn post(app: &Router, uri: &str, cookie: Option<&str>, body: Value) -> Resp {
+    call(app, Method::POST, uri, cookie, Some(body)).await
+}
+
+async fn boot_nas() -> NasHarness {
+    let dir = tempfile::tempdir().unwrap();
+    let (router, state) = linasd::init_app(Config::for_test(dir.path().join("nas")))
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve_router = router.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    NasHarness {
+        router,
+        state,
+        base_url: format!("http://127.0.0.1:{port}"),
+        _temp: dir,
+    }
+}
+
+async fn boot_app(kind: AppKind, root: &Path, base_url: &str) -> (Router, MediaAppState) {
+    let data_dir = root.join(format!("apps/{}", kind.key()));
+    let cfg = AppConfig::for_test(kind, data_dir, base_url.to_string(), shared_token_file());
+    init_media_app(cfg).await.unwrap()
 }
 
 fn write_sample_media(dir: &Path) {
     std::fs::create_dir_all(dir.join("sub")).unwrap();
-    // Real PNG so the app indexer can read dimensions and compute a perceptual hash.
-    let img = image::RgbImage::from_fn(24, 16, |x, y| image::Rgb([(x * 9) as u8, (y * 13) as u8, ((x + y) * 5) as u8]));
+    let img = image::RgbImage::from_fn(24, 16, |x, y| {
+        image::Rgb([(x * 9) as u8, (y * 13) as u8, ((x + y) * 5) as u8])
+    });
     img.save(dir.join("holiday.png")).unwrap();
     img.save(dir.join("sub/family.png")).unwrap();
     std::fs::write(dir.join("movie.mp4"), b"linas test video placeholder").unwrap();
@@ -49,248 +160,741 @@ fn write_sample_media(dir: &Path) {
     std::fs::write(dir.join("notes.txt"), b"not media").unwrap();
 }
 
-async fn boot(kind: AppKind, root: &Path, host_db: Option<PathBuf>) -> (Router, AppState) {
-    let data_dir = root.join(format!("apps/{}", kind.key()));
-    init_app(AppConfig::for_test(kind, data_dir, host_db)).await.unwrap()
+async fn seed_dataset(state: &AppState, dataset_id: &str, mount: &Path) {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    sqlx::query("INSERT OR IGNORE INTO storage_pools (id, name, status, created_at, updated_at) VALUES ('pool-1', 'tank', 'online', ?, ?)")
+        .bind(&now).bind(&now).execute(&state.pool).await.unwrap();
+    sqlx::query("INSERT INTO storage_datasets (id, pool_id, name, mount_path, created_at, updated_at) VALUES (?, 'pool-1', 'media', ?, ?, ?)")
+        .bind(dataset_id).bind(mount.to_string_lossy().to_string()).bind(&now).bind(&now).execute(&state.pool).await.unwrap();
 }
 
-async fn setup_owner(app: &Router, username: &str, password: &str) -> String {
-    let st = call(app, Method::GET, "/api/v1/setup/status", None, None).await;
-    assert_eq!(st.status, StatusCode::OK, "{}", st.body);
-    assert_eq!(st.body["owner_exists"], json!(false), "{}", st.body);
-    let created = post(app, "/api/v1/setup/owner", None, json!({"username": username, "display_name": format!("{username} Owner"), "password": password})).await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    let login = post(app, "/api/v1/auth/login", None, json!({"username": username, "password": password})).await;
-    assert_eq!(login.status, StatusCode::OK, "{}", login.body);
-    let cookie = login.set_cookie.expect("login must set an app cookie");
-    assert!(cookie.starts_with("linas_"), "unexpected cookie name: {cookie}");
-    cookie
+async fn insert_nas_user(state: &AppState, username: &str, role: &str, password: &str) -> String {
+    static NEXT_UID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(31000);
+    let id = uuid::Uuid::now_v7().to_string();
+    let uid = NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let hash = hash_password(password).unwrap();
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    sqlx::query(
+        "INSERT INTO users (id, username, display_name, role, auth_source, status, uid, gid, quota_bytes, used_bytes, \
+         mfa_required, mfa_methods, password_hash, password_changed_at, must_change_password, failed_login_count, \
+         version, created_at, updated_at) VALUES (?, ?, ?, ?, 'local', 'active', ?, 20003, 0, 0, 0, '[]', ?, ?, 0, 0, 1, ?, ?)",
+    )
+    .bind(&id).bind(username).bind(format!("{username} Name")).bind(role).bind(uid).bind(&hash).bind(&now).bind(&now).bind(&now)
+    .execute(&state.pool).await.unwrap();
+    sqlx::query("INSERT INTO group_members (group_id, user_id, created_at) VALUES ('019a0000-0000-7000-8000-000000000004', ?, ?)")
+        .bind(&id).bind(&now).execute(&state.pool).await.unwrap();
+    id
+}
+
+async fn setup_nas_owner(nas: &NasHarness, username: &str, password: &str) -> String {
+    let (status, _, body) = call_raw(
+        &nas.router,
+        Method::POST,
+        "/api/v1/setup/owner",
+        &[],
+        Some(json!({"username": username, "display_name": "Owner", "password": password})),
+    )
+    .await;
+    assert!(
+        status == StatusCode::CREATED || status == StatusCode::OK,
+        "setup owner failed: {status} {body}"
+    );
+    let login = post(
+        &nas.router,
+        "/api/v1/auth/login",
+        None,
+        json!({"username": username, "password": password}),
+    )
+    .await;
+    assert_eq!(
+        login.status,
+        StatusCode::OK,
+        "nas login failed: {}",
+        login.body
+    );
+    cookie_pair(&login)
+}
+
+async fn login_app(app: &Router, username: &str, password: &str) -> String {
+    let login = post(
+        app,
+        "/api/v1/auth/login",
+        None,
+        json!({"username": username, "password": password}),
+    )
+    .await;
+    assert_eq!(
+        login.status,
+        StatusCode::OK,
+        "app login failed: {}",
+        login.body
+    );
+    cookie_pair(&login)
+}
+
+async fn drain_scans(state: &MediaAppState) {
+    for _ in 0..8 {
+        let claimed = media::claim_scan_job(&state.pool, "test-worker")
+            .await
+            .unwrap();
+        let Some((job_id, library_id, _kind)) = claimed else {
+            break;
+        };
+        let result = media::run_scan(state.clone(), &library_id).await;
+        let (ok, payload, error) = match result {
+            Ok(value) => (true, value, String::new()),
+            Err(error) => (false, json!({}), error),
+        };
+        let row = sqlx::query("SELECT attempts, max_attempts FROM media_scan_jobs WHERE id = ?")
+            .bind(&job_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap();
+        let (attempts, max_attempts) = match row {
+            Some(r) => {
+                use sqlx::Row;
+                (
+                    r.try_get::<i64, _>("attempts").unwrap_or(1),
+                    r.try_get::<i64, _>("max_attempts").unwrap_or(1),
+                )
+            }
+            None => (1, 1),
+        };
+        media::finish_scan_job(
+            &state.pool,
+            &job_id,
+            ok,
+            attempts,
+            max_attempts,
+            &payload,
+            &error,
+        )
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
-async fn independent_apps_separate_accounts_sessions_and_media_indexes() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let media = root.join("media");
-    write_sample_media(&media);
-    let host_db = root.join("linas.db");
-    write_host_db(&host_db, "ds-media", &media).await;
+async fn apps_share_nas_identity_sessions_and_keep_media_indexes_separate() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = root_dir.path();
+    let media_dir = root.join("media");
+    write_sample_media(&media_dir);
+    let nas = boot_nas().await;
+    seed_dataset(&nas.state, "ds-media", &media_dir).await;
 
-    let (cinema_app, _) = boot(AppKind::Cinema, root, Some(host_db.clone())).await;
-    let (photos_app, _) = boot(AppKind::Photos, root, Some(host_db.clone())).await;
-    let (music_app, _) = boot(AppKind::Music, root, Some(host_db.clone())).await;
+    let cinema = boot_app(AppKind::Cinema, root, &nas.base_url).await;
+    let photos = boot_app(AppKind::Photos, root, &nas.base_url).await;
+    let music = boot_app(AppKind::Music, root, &nas.base_url).await;
 
-    // Same dataset/directory, but each app owns its database file.
-    for (i, app) in [&cinema_app, &photos_app, &music_app].iter().enumerate() {
-        let st = call(app, Method::GET, "/api/v1/setup/status", None, None).await;
-        assert_eq!(st.body["app_mode"], json!(true));
-        assert_eq!(st.body["app"], json!(["cinema", "photos", "music"][i]));
-        assert_eq!(st.body["owner_exists"], json!(false));
+    let st = call(&cinema.0, Method::GET, "/api/v1/setup/status", None, None).await;
+    assert_eq!(st.status, StatusCode::OK);
+    assert_eq!(
+        st.body["owner_exists"],
+        json!(false),
+        "setup status proxy: {}",
+        st.body
+    );
+    assert_eq!(post(&cinema.0, "/api/v1/setup/owner", None, json!({"username": "local_owner", "display_name": "x", "password": "Local-Only-Pass-123"})).await.status, StatusCode::CONFLICT);
+
+    let _owner_nas_cookie = setup_nas_owner(&nas, "owner", "Nas-Owner-Pass-2026").await;
+
+    let shared_cookie = login_app(&cinema.0, "owner", "Nas-Owner-Pass-2026").await;
+    assert!(
+        shared_cookie.starts_with("linas_session="),
+        "must issue NAS session cookie, got {shared_cookie}"
+    );
+    for app in [&cinema.0, &photos.0, &music.0, &nas.router] {
+        let me = get(app, "/api/v1/auth/me", &shared_cookie).await;
+        assert_eq!(
+            me.status,
+            StatusCode::OK,
+            "shared session rejected: {}",
+            me.body
+        );
+        assert_eq!(me.body["user"]["username"], json!("owner"));
     }
 
-    let cinema_cookie = setup_owner(&cinema_app, "cinema_owner", "Cinema-Owner-Pass-2026").await;
-    let photos_cookie = setup_owner(&photos_app, "photos_owner", "Photos-Owner-Pass-2026").await;
-    let music_cookie = setup_owner(&music_app, "music_owner", "Music-Owner-Pass-2026").await;
-    assert!(cinema_cookie.starts_with("linas_cinema_session="), "{cinema_cookie}");
-    assert!(photos_cookie.starts_with("linas_photos_session="), "{photos_cookie}");
-    assert!(music_cookie.starts_with("linas_music_session="), "{music_cookie}");
+    let legacy_name = shared_cookie.replace("linas_session=", "linas_cinema_session=");
+    assert_eq!(
+        get(&cinema.0, "/api/v1/auth/me", &legacy_name).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(
+            &cinema.0,
+            "/api/v1/users",
+            Some(&shared_cookie),
+            json!({"username": "x", "password": "x"})
+        )
+        .await
+        .status,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
 
-    // Sessions are not accepted across apps and accounts are not shared.
-    let cross = get(&photos_app, "/api/v1/auth/me", &cinema_cookie).await;
-    assert_eq!(cross.status, StatusCode::UNAUTHORIZED, "{}", cross.body);
-    let cross_login = post(&photos_app, "/api/v1/auth/login", None, json!({"username": "cinema_owner", "password": "Cinema-Owner-Pass-2026"})).await;
-    assert_eq!(cross_login.status, StatusCode::UNAUTHORIZED, "{}", cross_login.body);
-    let wrong_app_owner = post(&cinema_app, "/api/v1/auth/login", None, json!({"username": "photos_owner", "password": "Photos-Owner-Pass-2026"})).await;
-    assert_eq!(wrong_app_owner.status, StatusCode::UNAUTHORIZED, "{}", wrong_app_owner.body);
+    let no_tok = call_raw(
+        &nas.router,
+        Method::GET,
+        "/api/v1/internal/media/directory",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(no_tok.0, StatusCode::UNAUTHORIZED);
+    let wrong = call_raw(
+        &nas.router,
+        Method::GET,
+        "/api/v1/internal/media/directory",
+        &[(INTERNAL_TOKEN_HEADER, "wrong-token-0000000000000000000000")],
+        None,
+    )
+    .await;
+    assert_eq!(wrong.0, StatusCode::UNAUTHORIZED);
+    let token_str = std::fs::read_to_string(shared_token_file())
+        .unwrap()
+        .trim()
+        .to_string();
+    let ok_dir = call_raw(
+        &nas.router,
+        Method::GET,
+        "/api/v1/internal/media/directory",
+        &[(INTERNAL_TOKEN_HEADER, &token_str)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        ok_dir.0,
+        StatusCode::OK,
+        "internal token should authorize: {}",
+        ok_dir.2
+    );
+    assert_eq!(ok_dir.2["datasets"][0]["id"], json!("ds-media"));
 
-    // Each app sees the same host dataset but creates and scans its own library index.
-    for (app, cookie, label, expected_count) in [(&cinema_app, &cinema_cookie, "cinema", 1), (&photos_app, &photos_cookie, "photos", 2), (&music_app, &music_cookie, "music", 1)] {
-        let ds = get(app, "/api/v1/files/datasets", cookie).await;
+    for (app, state, label, expected) in [
+        (&cinema.0, &cinema.1, "cinema", 1),
+        (&photos.0, &photos.1, "photos", 2),
+        (&music.0, &music.1, "music", 1),
+    ] {
+        let ds = get(app, "/api/v1/files/datasets", &shared_cookie).await;
         assert_eq!(ds.status, StatusCode::OK, "{}", ds.body);
         assert_eq!(ds.body["items"][0]["id"], json!("ds-media"));
-        let created = post(app, "/api/v1/media/libraries", Some(cookie), json!({"name": format!("{label} library"), "dataset_id": "ds-media", "subpath": ""})).await;
+        let created = post(
+            app,
+            "/api/v1/media/libraries",
+            Some(&shared_cookie),
+            json!({"name": format!("{label} lib"), "dataset_id": "ds-media", "subpath": ""}),
+        )
+        .await;
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
         let lib_id = created.body["id"].as_str().unwrap().to_string();
-        let scan = post(app, &format!("/api/v1/media/libraries/{lib_id}/scan"), Some(cookie), json!({})).await;
-        assert_eq!(scan.status, StatusCode::OK, "{}", scan.body);
-        let libs = get(app, "/api/v1/media/libraries", cookie).await;
-        assert_eq!(libs.body["items"][0]["photo_count"], json!(expected_count), "unexpected {label} library count: {}", libs.body);
+        assert_eq!(
+            post(
+                app,
+                &format!("/api/v1/media/libraries/{lib_id}/scan"),
+                Some(&shared_cookie),
+                json!({})
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        drain_scans(state).await;
+        let libs = get(app, "/api/v1/media/libraries", &shared_cookie).await;
+        assert_eq!(
+            libs.body["items"][0]["photo_count"],
+            json!(expected),
+            "{}",
+            libs.body
+        );
     }
 
-    let cinema_items = get(&cinema_app, "/api/v1/media/photos", &cinema_cookie).await;
-    let photos_items = get(&photos_app, "/api/v1/media/photos", &photos_cookie).await;
-    let music_items = get(&music_app, "/api/v1/media/photos", &music_cookie).await;
-    assert_eq!(cinema_items.body["total"], json!(1), "{}", cinema_items.body);
-    assert_eq!(cinema_items.body["items"][0]["filename"], json!("movie.mp4"));
-    assert_eq!(cinema_items.body["items"][0]["media_type"], json!("video"));
-    assert_eq!(photos_items.body["total"], json!(2), "{}", photos_items.body);
-    let photo_names: Vec<&str> = photos_items.body["items"].as_array().unwrap().iter().map(|x| x["filename"].as_str().unwrap()).collect();
-    assert!(photo_names.contains(&"holiday.png") && photo_names.contains(&"family.png"), "{photo_names:?}");
-    assert!(photos_items.body["items"].as_array().unwrap().iter().all(|x| x["media_type"] == json!("photo")));
-    assert_eq!(music_items.body["total"], json!(1), "{}", music_items.body);
-    assert_eq!(music_items.body["items"][0]["filename"], json!("song.mp3"));
-    assert_eq!(music_items.body["items"][0]["media_type"], json!("audio"));
+    let c_items = get(&cinema.0, "/api/v1/media/photos", &shared_cookie).await;
+    let p_items = get(&photos.0, "/api/v1/media/photos", &shared_cookie).await;
+    let m_items = get(&music.0, "/api/v1/media/photos", &shared_cookie).await;
+    assert_eq!(c_items.body["items"][0]["filename"], json!("movie.mp4"));
+    assert_eq!(p_items.body["total"], json!(2));
+    assert_eq!(m_items.body["items"][0]["filename"], json!("song.mp3"));
 
-    // A video ID in cinema cannot be streamed or favorited through photos.
-    let video_id = cinema_items.body["items"][0]["id"].as_str().unwrap();
-    let cross_stream = get(&photos_app, &format!("/api/v1/media/photos/{video_id}/stream"), &photos_cookie).await;
-    assert_eq!(cross_stream.status, StatusCode::NOT_FOUND, "{}", cross_stream.body);
-    let own_stream = get(&cinema_app, &format!("/api/v1/media/photos/{video_id}/stream"), &cinema_cookie).await;
-    assert_eq!(own_stream.status, StatusCode::OK);
-    let query_other_type = get(&photos_app, "/api/v1/media/photos?media_type=video", &photos_cookie).await;
-    assert_eq!(query_other_type.body["total"], json!(0), "{}", query_other_type.body);
-
-    // Separate SQLite files on disk, each with its own owner row.
-    for (key, expected_owner) in [("cinema", "cinema_owner"), ("photos", "photos_owner"), ("music", "music_owner")] {
-        let db = root.join(format!("apps/{key}/app.db"));
-        assert!(db.is_file(), "missing app db for {key}");
-        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", db.display())).await.unwrap();
-        let owners: Vec<String> = sqlx::query_scalar("SELECT username FROM users ORDER BY username").fetch_all(&pool).await.unwrap();
-        assert_eq!(owners, vec![expected_owner.to_string()], "app {key} must own its account database");
-        let libs: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM media_libraries").fetch_one(&pool).await.unwrap();
-        assert_eq!(libs, 1, "app {key} must own its library index");
+    for key in ["cinema", "photos", "music"] {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite://{}?mode=ro",
+            root.join(format!("apps/{key}/app.db")).display()
+        ))
+        .await
+        .unwrap();
+        let account_tables: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name IN ('users', 'sessions')").fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            account_tables, 0,
+            "{key} must not have local account tables"
+        );
         pool.close().await;
     }
-    let cinema_me = get(&cinema_app, "/api/v1/auth/me", &cinema_cookie).await;
-    let photos_me = get(&photos_app, "/api/v1/auth/me", &photos_cookie).await;
-    assert_eq!(cinema_me.body["user"]["username"], json!("cinema_owner"));
-    assert_eq!(photos_me.body["user"]["username"], json!("photos_owner"));
-    let cinema_login_photos_user = post(&cinema_app, "/api/v1/auth/login", None, json!({"username": "photos_owner", "password": "Photos-Owner-Pass-2026"})).await;
-    assert_eq!(cinema_login_photos_user.status, StatusCode::UNAUTHORIZED);
+
+    assert_eq!(
+        post(
+            &music.0,
+            "/api/v1/auth/logout",
+            Some(&shared_cookie),
+            json!({})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    for app in [&cinema.0, &photos.0, &music.0, &nas.router] {
+        assert_eq!(
+            get(app, "/api/v1/auth/me", &shared_cookie).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
 }
 
 #[tokio::test]
-async fn app_accounts_lifecycle_and_host_dependency() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let (app, _state) = boot(AppKind::Photos, root, None).await;
+async fn apps_enforce_nas_account_lifecycle_and_fail_closed_without_linasd() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = root_dir.path();
+    let nas = boot_nas().await;
+    let owner_cookie = setup_nas_owner(&nas, "owner", "Owner-Strong-Pass-2026").await;
+    let member_id = insert_nas_user(&nas.state, "viewer", "user", "Viewer-Strong-Pass-2026").await;
 
-    let owner_cookie = setup_owner(&app, "owner", "Owner-Strong-Pass-2026").await;
-    // Missing host DB must be a visible 503 dependency error, not an empty fake list.
-    let ds = get(&app, "/api/v1/files/datasets", &owner_cookie).await;
-    assert_eq!(ds.status, StatusCode::SERVICE_UNAVAILABLE, "{}", ds.body);
+    let photos = boot_app(AppKind::Photos, root, &nas.base_url).await;
+    let cinema = boot_app(AppKind::Cinema, root, &nas.base_url).await;
 
-    // Owner creates a member inside this app only.
-    let created = post(&app, "/api/v1/users", Some(&owner_cookie), json!({"username": "member1", "display_name": "Member One", "password": "Member-Strong-Pass-2026"})).await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    let member_id = created.body["id"].as_str().unwrap().to_string();
-    let member_login = post(&app, "/api/v1/auth/login", None, json!({"username": "member1", "password": "Member-Strong-Pass-2026"})).await;
-    assert_eq!(member_login.status, StatusCode::OK, "{}", member_login.body);
-    let member_cookie = member_login.set_cookie.unwrap();
-    let me = get(&app, "/api/v1/auth/me", &member_cookie).await;
-    assert_eq!(me.body["effective_role"], json!("member"), "{}", me.body);
-    assert!(!me.body["capabilities"].as_array().unwrap().iter().any(|x| x == "app.users.manage"));
-    let denied = post(&app, "/api/v1/users", Some(&member_cookie), json!({"username": "member2", "display_name": "Member Two", "password": "Member-Strong-Pass-2026"})).await;
-    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.body);
-    let groups = get(&app, "/api/v1/groups", &member_cookie).await;
-    assert_eq!(groups.body["items"][0]["id"], json!("all"));
+    let member_cookie = login_app(&photos.0, "viewer", "Viewer-Strong-Pass-2026").await;
+    let me = get(&photos.0, "/api/v1/auth/me", &member_cookie).await;
+    assert_eq!(me.body["effective_role"], json!("user"), "{}", me.body);
 
-    // Password change revokes the member's other session.
-    let second = post(&app, "/api/v1/auth/login", None, json!({"username": "member1", "password": "Member-Strong-Pass-2026"})).await;
-    let second_cookie = second.set_cookie.unwrap();
-    let changed = post(&app, "/api/v1/account/password", Some(&member_cookie), json!({"current_password": "Member-Strong-Pass-2026", "new_password": "Member-New-Pass-2026"})).await;
+    let users = get(&photos.0, "/api/v1/users?page_size=200", &member_cookie).await;
+    assert_eq!(users.status, StatusCode::OK);
+    assert!(
+        users.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["id"] == json!(member_id))
+    );
+    let groups = get(&photos.0, "/api/v1/groups", &member_cookie).await;
+    assert_eq!(groups.status, StatusCode::OK);
+    assert!(
+        groups.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "users")
+    );
+    assert!(
+        groups.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["id"] != json!("all"))
+    );
+    assert_eq!(
+        call(
+            &photos.0,
+            Method::DELETE,
+            &format!("/api/v1/users/{member_id}"),
+            Some(&owner_cookie),
+            None
+        )
+        .await
+        .status,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let dlna_put = call(
+        &cinema.0,
+        Method::PUT,
+        "/api/v1/media/dlna",
+        Some(&member_cookie),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(dlna_put.status, StatusCode::FORBIDDEN, "{}", dlna_put.body);
+    let dlna_get = get(&cinema.0, "/api/v1/media/dlna", &member_cookie).await;
+    assert_eq!(dlna_get.status, StatusCode::OK, "{}", dlna_get.body);
+
+    let other_cookie = login_app(&cinema.0, "viewer", "Viewer-Strong-Pass-2026").await;
+    let nas_direct = post(
+        &nas.router,
+        "/api/v1/auth/login",
+        None,
+        json!({"username": "viewer", "password": "Viewer-Strong-Pass-2026"}),
+    )
+    .await;
+    let nas_other_cookie = cookie_pair(&nas_direct);
+    let changed = post(&photos.0, "/api/v1/account/password", Some(&member_cookie), json!({"current_password": "Viewer-Strong-Pass-2026", "new_password": "Viewer-New-Pass-2026", "revoke_other_sessions": true})).await;
     assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
-    let second_me = get(&app, "/api/v1/auth/me", &second_cookie).await;
-    assert_eq!(second_me.status, StatusCode::UNAUTHORIZED, "{}", second_me.body);
-    let current_me = get(&app, "/api/v1/auth/me", &member_cookie).await;
-    assert_eq!(current_me.status, StatusCode::OK, "{}", current_me.body);
+    assert_eq!(
+        get(&photos.0, "/api/v1/auth/me", &member_cookie)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&cinema.0, "/api/v1/auth/me", &other_cookie)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&nas.router, "/api/v1/auth/me", &nas_other_cookie)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
 
-    // Logout invalidates the current token.
-    let logged_out = post(&app, "/api/v1/auth/logout", Some(&member_cookie), json!({})).await;
-    assert_eq!(logged_out.status, StatusCode::OK, "{}", logged_out.body);
-    assert_eq!(get(&app, "/api/v1/auth/me", &member_cookie).await.status, StatusCode::UNAUTHORIZED);
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = ?")
+        .bind(&member_id)
+        .execute(&nas.state.pool)
+        .await
+        .unwrap();
+    let disabled_me = get(&photos.0, "/api/v1/auth/me", &member_cookie).await;
+    assert!(
+        disabled_me.status == StatusCode::FORBIDDEN
+            || disabled_me.status == StatusCode::UNAUTHORIZED,
+        "disabled NAS user must be rejected by bridge: {}",
+        disabled_me.status
+    );
+    assert_ne!(
+        post(
+            &photos.0,
+            "/api/v1/auth/login",
+            None,
+            json!({"username": "viewer", "password": "Viewer-New-Pass-2026"})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
 
-    // Owner disables member: disabled accounts cannot login.
-    let disabled = post(&app, &format!("/api/v1/users/{member_id}/disable"), Some(&owner_cookie), json!({})).await;
-    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
-    let login_disabled = post(&app, "/api/v1/auth/login", None, json!({"username": "member1", "password": "Member-New-Pass-2026"})).await;
-    assert_eq!(login_disabled.status, StatusCode::FORBIDDEN, "{}", login_disabled.body);
-    let enabled = post(&app, &format!("/api/v1/users/{member_id}/enable"), Some(&owner_cookie), json!({})).await;
-    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.body);
-    let login_again = post(&app, "/api/v1/auth/login", None, json!({"username": "member1", "password": "Member-New-Pass-2026"})).await;
-    assert_eq!(login_again.status, StatusCode::OK, "{}", login_again.body);
-
-    // Owner resets member password and can delete the member.
-    let reset = post(&app, &format!("/api/v1/users/{member_id}/password"), Some(&owner_cookie), json!({"new_password": "Member-Reset-Pass-2026"})).await;
-    assert_eq!(reset.status, StatusCode::OK, "{}", reset.body);
-    assert_eq!(post(&app, "/api/v1/auth/login", None, json!({"username": "member1", "password": "Member-New-Pass-2026"})).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(post(&app, "/api/v1/auth/login", None, json!({"username": "member1", "password": "Member-Reset-Pass-2026"})).await.status, StatusCode::OK);
-    let deleted = call(&app, Method::DELETE, &format!("/api/v1/users/{member_id}"), Some(&owner_cookie), None).await;
-    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
-    assert_eq!(post(&app, "/api/v1/auth/login", None, json!({"username": "member1", "password": "Member-Reset-Pass-2026"})).await.status, StatusCode::UNAUTHORIZED);
-
-    // Second owner creation must be rejected, and wrong app cookie names are not accepted.
-    assert_eq!(post(&app, "/api/v1/setup/owner", None, json!({"username": "another", "display_name": "Another", "password": "Another-Strong-Pass-2026"})).await.status, StatusCode::CONFLICT);
-    let wrong_cookie = owner_cookie.replace("linas_photos_session=", "linas_cinema_session=");
-    assert_eq!(get(&app, "/api/v1/auth/me", &wrong_cookie).await.status, StatusCode::UNAUTHORIZED);
-    let sso = get(&app, "/api/v1/auth/sso/providers", "linas_photos_session=none").await;
-    assert_eq!(sso.status, StatusCode::OK);
-    assert_eq!(sso.body["items"], json!([]));
+    let isolated_root = tempfile::tempdir().unwrap();
+    let dead_cfg = AppConfig::for_test(
+        AppKind::Photos,
+        isolated_root.path().join("p"),
+        "http://127.0.0.1:1".into(),
+        shared_token_file(),
+    );
+    let (dead_app, _) = init_media_app(dead_cfg).await.unwrap();
+    let login_direct = post(
+        &dead_app,
+        "/api/v1/auth/login",
+        None,
+        json!({"username": "viewer", "password": "x"}),
+    )
+    .await;
+    assert_eq!(
+        login_direct.status,
+        StatusCode::BAD_GATEWAY,
+        "login with unreachable linasd must be 502: {}",
+        login_direct.body
+    );
+    let orphan_me = get(&dead_app, "/api/v1/auth/me", &owner_cookie).await;
+    assert_eq!(orphan_me.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
-async fn photos_albums_and_music_playlists_progress() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let media = root.join("media");
-    write_sample_media(&media);
-    let host_db = root.join("linas.db");
-    write_host_db(&host_db, "ds-media", &media).await;
+async fn photos_album_shares_use_real_nas_users_and_groups_and_music_playlists_work() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = root_dir.path();
+    let media_dir = root.join("media");
+    write_sample_media(&media_dir);
+    let nas = boot_nas().await;
+    seed_dataset(&nas.state, "ds-media", &media_dir).await;
 
-    let (photos_app, _) = boot(AppKind::Photos, root, Some(host_db.clone())).await;
-    let (music_app, _) = boot(AppKind::Music, root, Some(host_db)).await;
-    let photos_owner = setup_owner(&photos_app, "owner", "Photos-Owner-Pass-2026").await;
-    let music_owner = setup_owner(&music_app, "owner", "Music-Owner-Pass-2026").await;
+    let alice_id = insert_nas_user(&nas.state, "alice", "user", "Alice-Strong-Pass-2026").await;
+    let bob_id = insert_nas_user(&nas.state, "bob", "user", "Bob-Strong-Pass-2026").await;
+    insert_nas_user(&nas.state, "carol", "user", "Carol-Strong-Pass-2026").await;
+    assert!(!alice_id.is_empty());
 
-    // Photos: library, album, share to app member, progress on photo.
-    let lib = post(&photos_app, "/api/v1/media/libraries", Some(&photos_owner), json!({"name": "photos", "dataset_id": "ds-media", "subpath": ""})).await;
+    let group_id = uuid::Uuid::now_v7().to_string();
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    sqlx::query("INSERT INTO groups (id, name, description, kind, gid, created_at, updated_at) VALUES (?, 'family-album', '家庭相册组', 'custom', 29001, ?, ?)")
+        .bind(&group_id).bind(&now).bind(&now).execute(&nas.state.pool).await.unwrap();
+    sqlx::query("INSERT INTO group_members (group_id, user_id, created_at) VALUES (?, ?, ?)")
+        .bind(&group_id)
+        .bind(&bob_id)
+        .bind(&now)
+        .execute(&nas.state.pool)
+        .await
+        .unwrap();
+
+    let photos = boot_app(AppKind::Photos, root, &nas.base_url).await;
+    let music = boot_app(AppKind::Music, root, &nas.base_url).await;
+    let alice_cookie = login_app(&photos.0, "alice", "Alice-Strong-Pass-2026").await;
+    let bob_cookie = login_app(&photos.0, "bob", "Bob-Strong-Pass-2026").await;
+    let carol_cookie = login_app(&photos.0, "carol", "Carol-Strong-Pass-2026").await;
+
+    let lib = post(
+        &photos.0,
+        "/api/v1/media/libraries",
+        Some(&alice_cookie),
+        json!({"name": "photos", "dataset_id": "ds-media", "subpath": ""}),
+    )
+    .await;
     let lib_id = lib.body["id"].as_str().unwrap().to_string();
-    assert_eq!(post(&photos_app, &format!("/api/v1/media/libraries/{lib_id}/scan"), Some(&photos_owner), json!({})).await.status, StatusCode::OK);
-    let items = get(&photos_app, "/api/v1/media/photos", &photos_owner).await;
+    assert_eq!(
+        post(
+            &photos.0,
+            &format!("/api/v1/media/libraries/{lib_id}/scan"),
+            Some(&alice_cookie),
+            json!({})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    drain_scans(&photos.1).await;
+    let items = get(&photos.0, "/api/v1/media/photos", &alice_cookie).await;
     let photo_id = items.body["items"][0]["id"].as_str().unwrap().to_string();
 
-    let album = post(&photos_app, "/api/v1/media/albums", Some(&photos_owner), json!({"name": "Family", "description": "测试相册"})).await;
-    assert_eq!(album.status, StatusCode::CREATED, "{}", album.body);
+    let album = post(
+        &photos.0,
+        "/api/v1/media/albums",
+        Some(&alice_cookie),
+        json!({"name": "Family", "description": "测试相册"}),
+    )
+    .await;
     let album_id = album.body["id"].as_str().unwrap().to_string();
-    assert_eq!(post(&photos_app, &format!("/api/v1/media/albums/{album_id}/items"), Some(&photos_owner), json!({"photo_id": photo_id})).await.status, StatusCode::OK);
+    assert_eq!(
+        post(
+            &photos.0,
+            &format!("/api/v1/media/albums/{album_id}/items"),
+            Some(&alice_cookie),
+            json!({"photo_id": photo_id})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
 
-    let member = post(&photos_app, "/api/v1/users", Some(&photos_owner), json!({"username": "viewer", "display_name": "Viewer", "password": "Viewer-Strong-Pass-2026"})).await;
-    let member_id = member.body["id"].as_str().unwrap().to_string();
-    assert_eq!(post(&photos_app, &format!("/api/v1/media/albums/{album_id}/shares"), Some(&photos_owner), json!({"subject_type": "user", "subject_id": member_id, "permission": "view"})).await.status, StatusCode::CREATED);
-    let member_login = post(&photos_app, "/api/v1/auth/login", None, json!({"username": "viewer", "password": "Viewer-Strong-Pass-2026"})).await;
-    let member_cookie = member_login.set_cookie.unwrap();
-    let albums = get(&photos_app, "/api/v1/media/albums", &member_cookie).await;
-    assert_eq!(albums.body["items"].as_array().unwrap().len(), 1, "{}", albums.body);
-    let album_photos = get(&photos_app, &format!("/api/v1/media/photos?album_id={album_id}"), &member_cookie).await;
-    assert_eq!(album_photos.body["total"], json!(1), "{}", album_photos.body);
-    assert_eq!(post(&photos_app, &format!("/api/v1/media/albums/{album_id}/items"), Some(&member_cookie), json!({"photo_id": photo_id})).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        get(&photos.0, "/api/v1/media/albums", &bob_cookie)
+            .await
+            .body["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        get(
+            &photos.0,
+            &format!("/api/v1/media/photos?album_id={album_id}"),
+            &bob_cookie
+        )
+        .await
+        .body["total"],
+        json!(0)
+    );
 
-    let fav = post(&photos_app, &format!("/api/v1/media/photos/{photo_id}/favorite"), Some(&photos_owner), json!({"favorite": true})).await;
-    assert_eq!(fav.status, StatusCode::OK, "{}", fav.body);
-    let favs = get(&photos_app, "/api/v1/media/photos?favorite=1", &photos_owner).await;
-    assert_eq!(favs.body["total"], json!(1), "{}", favs.body);
-    let progress = call(&photos_app, Method::PUT, &format!("/api/v1/media/photos/{photo_id}/progress"), Some(&photos_owner), Some(json!({"position_seconds": 5, "duration_seconds": 100}))).await;
-    assert_eq!(progress.status, StatusCode::OK, "{}", progress.body);
+    assert_eq!(post(&photos.0, &format!("/api/v1/media/albums/{album_id}/shares"), Some(&alice_cookie), json!({"subject_type": "group", "subject_id": "nonexistent-group", "permission": "view"})).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        post(
+            &photos.0,
+            &format!("/api/v1/media/albums/{album_id}/shares"),
+            Some(&alice_cookie),
+            json!({"subject_type": "user", "subject_id": bob_id, "permission": "edit"})
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        get(&photos.0, "/api/v1/media/albums", &bob_cookie)
+            .await
+            .body["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get(
+            &photos.0,
+            &format!("/api/v1/media/photos?album_id={album_id}"),
+            &bob_cookie
+        )
+        .await
+        .body["total"],
+        json!(1)
+    );
+    assert_eq!(
+        post(
+            &photos.0,
+            &format!("/api/v1/media/albums/{album_id}/items"),
+            Some(&bob_cookie),
+            json!({"photo_id": photo_id})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&photos.0, "/api/v1/media/albums", &carol_cookie)
+            .await
+            .body["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 
-    // Music: library, playlist, progress continue.
-    let lib = post(&music_app, "/api/v1/media/libraries", Some(&music_owner), json!({"name": "music", "dataset_id": "ds-media", "subpath": ""})).await;
-    let lib_id = lib.body["id"].as_str().unwrap().to_string();
-    assert_eq!(post(&music_app, &format!("/api/v1/media/libraries/{lib_id}/scan"), Some(&music_owner), json!({})).await.status, StatusCode::OK);
-    let tracks = get(&music_app, "/api/v1/media/photos", &music_owner).await;
+    assert_eq!(
+        post(
+            &photos.0,
+            &format!("/api/v1/media/albums/{album_id}/shares"),
+            Some(&alice_cookie),
+            json!({"subject_type": "group", "subject_id": group_id, "permission": "view"})
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+    let shares = get(
+        &photos.0,
+        &format!("/api/v1/media/albums/{album_id}/shares"),
+        &alice_cookie,
+    )
+    .await;
+    assert!(
+        shares.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["subject_type"] == "group" && s["subject_id"] == group_id),
+        "shares: {}",
+        shares.body
+    );
+    assert!(
+        shares.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["subject_id"] != json!("all"))
+    );
+
+    let fav = post(
+        &photos.0,
+        &format!("/api/v1/media/photos/{photo_id}/favorite"),
+        Some(&alice_cookie),
+        json!({"favorite": true}),
+    )
+    .await;
+    assert_eq!(fav.status, StatusCode::OK);
+    assert_eq!(
+        get(&photos.0, "/api/v1/media/photos?favorite=1", &alice_cookie)
+            .await
+            .body["total"],
+        json!(1)
+    );
+
+    let music_cookie = login_app(&music.0, "alice", "Alice-Strong-Pass-2026").await;
+    let mlib = post(
+        &music.0,
+        "/api/v1/media/libraries",
+        Some(&music_cookie),
+        json!({"name": "music", "dataset_id": "ds-media", "subpath": ""}),
+    )
+    .await;
+    let mlib_id = mlib.body["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        post(
+            &music.0,
+            &format!("/api/v1/media/libraries/{mlib_id}/scan"),
+            Some(&music_cookie),
+            json!({})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    drain_scans(&music.1).await;
+    let tracks = get(&music.0, "/api/v1/media/photos", &music_cookie).await;
     let track_id = tracks.body["items"][0]["id"].as_str().unwrap().to_string();
-    let playlist = post(&music_app, "/api/v1/media/playlists", Some(&music_owner), json!({"name": "Evening", "is_public": true})).await;
-    assert_eq!(playlist.status, StatusCode::CREATED, "{}", playlist.body);
+    let playlist = post(
+        &music.0,
+        "/api/v1/media/playlists",
+        Some(&music_cookie),
+        json!({"name": "Evening", "is_public": true}),
+    )
+    .await;
+    assert_eq!(playlist.status, StatusCode::CREATED);
     let playlist_id = playlist.body["id"].as_str().unwrap().to_string();
-    assert_eq!(post(&music_app, &format!("/api/v1/media/playlists/{playlist_id}/items"), Some(&music_owner), json!({"photo_id": track_id})).await.status, StatusCode::OK);
-    let playlist_items = get(&music_app, &format!("/api/v1/media/playlists/{playlist_id}"), &music_owner).await;
-    assert_eq!(playlist_items.body["items"].as_array().unwrap().len(), 1, "{}", playlist_items.body);
-    let saved = call(&music_app, Method::PUT, &format!("/api/v1/media/photos/{track_id}/progress"), Some(&music_owner), Some(json!({"position_seconds": 12, "duration_seconds": 240}))).await;
-    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
-    let cont = get(&music_app, "/api/v1/media/progress?continue=1", &music_owner).await;
-    assert_eq!(cont.body["items"].as_array().unwrap().len(), 1, "{}", cont.body);
-    let cleared_wrong = post(&music_app, "/api/v1/media/progress", Some(&music_owner), json!({"confirm": "no"})).await;
-    assert_eq!(cleared_wrong.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let cleared = post(&music_app, "/api/v1/media/progress", Some(&music_owner), json!({"confirm": "CLEAR"})).await;
-    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
-    assert_eq!(get(&music_app, "/api/v1/media/progress?continue=1", &music_owner).await.body["items"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        post(
+            &music.0,
+            &format!("/api/v1/media/playlists/{playlist_id}/items"),
+            Some(&music_cookie),
+            json!({"photo_id": track_id})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(
+            &music.0,
+            &format!("/api/v1/media/playlists/{playlist_id}"),
+            &music_cookie
+        )
+        .await
+        .body["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        call(
+            &music.0,
+            Method::PUT,
+            &format!("/api/v1/media/photos/{track_id}/progress"),
+            Some(&music_cookie),
+            Some(json!({"position_seconds": 12, "duration_seconds": 240}))
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&music.0, "/api/v1/media/progress?continue=1", &music_cookie)
+            .await
+            .body["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        post(
+            &music.0,
+            "/api/v1/media/progress",
+            Some(&music_cookie),
+            json!({"confirm": "no"})
+        )
+        .await
+        .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        post(
+            &music.0,
+            "/api/v1/media/progress",
+            Some(&music_cookie),
+            json!({"confirm": "CLEAR"})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&music.0, "/api/v1/media/progress?continue=1", &music_cookie)
+            .await
+            .body["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 }

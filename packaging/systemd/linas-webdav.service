@@ -5,14 +5,24 @@ Wants=linasd.service
 
 [Service]
 Type=simple
-User=linas
-Group=linas
-RuntimeDirectory=linas
-RuntimeDirectoryMode=0755
+Slice=linas-core.slice
+User=root
+Group=root
 ExecStart=/usr/lib/linas/linas-webdav
 Restart=on-failure
 RestartSec=3
+StateDirectory=linas-webdav
 NoNewPrivileges=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=~CAP_SYS_MODULE CAP_SYS_BOOT
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryHigh=512M
+MemoryMax=1G
 
 [Install]
 WantedBy=multi-user.target

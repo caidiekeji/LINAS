@@ -1,0 +1,10 @@
+[Unit]
+Description=LINAS archive, extraction and security scan worker pool
+
+[Slice]
+CPUWeight=80
+IOWeight=80
+MemoryHigh=2G
+MemoryMax=4G
+TasksMax=8192
+OOMPolicy=continue

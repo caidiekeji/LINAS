@@ -218,7 +218,7 @@ pub async fn update_auth_policy(
         .with_extra("reverify_required", true));
     }
 
-    let _guard = state.audit_lock.lock().await;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin policy update failed");
         ApiError::internal(trace_id)
@@ -309,6 +309,7 @@ pub async fn update_auth_policy(
     }
     let changed_fields = changed_policy_fields(&current.policy, &policy);
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",

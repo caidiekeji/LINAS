@@ -28,11 +28,20 @@ impl PrivateBus {
             .args(["--session", "--fork", "--print-address=1", "--print-pid=1"])
             .output()
             .expect("dbus-daemon should be installed");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut lines = stdout.lines();
         let address = lines.next().expect("address line").trim().to_string();
-        let pid = lines.next().expect("pid line").trim().parse::<i32>().expect("pid");
+        let pid = lines
+            .next()
+            .expect("pid line")
+            .trim()
+            .parse::<i32>()
+            .expect("pid");
         Self { address, pid }
     }
 }
@@ -114,10 +123,21 @@ async fn request(
     } else {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
-    Resp { status, body, cookie, etag }
+    Resp {
+        status,
+        body,
+        cookie,
+        etag,
+    }
 }
 
-async fn send(app: &Router, method: Method, uri: &str, cookie: Option<&str>, body: Option<Value>) -> Resp {
+async fn send(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> Resp {
     request(app, method, uri, cookie, &[], body).await
 }
 
@@ -133,7 +153,14 @@ async fn login_as(t: &TestApp, username: &str, password: &str) -> Resp {
 }
 
 async fn enroll_totp(t: &TestApp, cookie: &str) {
-    let setup = send(&t.app, Method::POST, "/api/v1/auth/mfa/totp/setup", Some(cookie), None).await;
+    let setup = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/mfa/totp/setup",
+        Some(cookie),
+        None,
+    )
+    .await;
     assert_eq!(setup.status, StatusCode::OK, "{}", setup.body);
     let secret = setup.body["secret"].as_str().unwrap().to_string();
     let step = (Utc::now().timestamp() as u64) / 30;
@@ -209,11 +236,12 @@ async fn timezone_apply_time_query_and_dependency_failure() {
             root: priv_root_path.clone(),
             zoneinfo_dir: PathBuf::from("/usr/share/zoneinfo"),
             allowed_uid: unsafe { libc::getuid() },
-            media_apps: vec![],
             chronyc_path: PathBuf::from("/usr/bin/chronyc"),
             systemctl_path: PathBuf::from("/usr/bin/systemctl"),
             date_path: PathBuf::from("/usr/bin/date"),
             hwclock_path: PathBuf::from("/usr/sbin/hwclock"),
+            zfs_arc_max_path: priv_root_path.join("sys/module/zfs/parameters/zfs_arc_max"),
+            meminfo_path: priv_root_path.join("proc/meminfo"),
         },
         Some(&bus.address),
     )
@@ -224,27 +252,55 @@ async fn timezone_apply_time_query_and_dependency_failure() {
     let owner = setup_owner(&t).await;
     let _bob_id = insert_user(&t, "bob", "user", "Bob-Strong-Pass-2026").await;
     let _dave_id = insert_user(&t, "dave", "operator", "Dave-Strong-Pass-2026").await;
-    let bob = login_as(&t, "bob", "Bob-Strong-Pass-2026").await.cookie.unwrap();
-    let dave = login_as(&t, "dave", "Dave-Strong-Pass-2026").await.cookie.unwrap();
+    let bob = login_as(&t, "bob", "Bob-Strong-Pass-2026")
+        .await
+        .cookie
+        .unwrap();
+    let dave = login_as(&t, "dave", "Dave-Strong-Pass-2026")
+        .await
+        .cookie
+        .unwrap();
 
-    let setting = send(&t.app, Method::GET, "/api/v1/settings/timezone", Some(&dave), None).await;
+    let setting = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/settings/timezone",
+        Some(&dave),
+        None,
+    )
+    .await;
     assert_eq!(setting.status, StatusCode::OK, "{}", setting.body);
     assert_eq!(setting.body["timezone"], "Asia/Shanghai");
     assert_eq!(setting.body["version"], 1);
     assert_eq!(setting.etag.as_deref(), Some("\"1\""));
-    let bob_setting = send(&t.app, Method::GET, "/api/v1/settings/timezone", Some(&bob), None).await;
+    let bob_setting = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/settings/timezone",
+        Some(&bob),
+        None,
+    )
+    .await;
     assert_eq!(bob_setting.status, StatusCode::FORBIDDEN);
     let bob_time = send(&t.app, Method::GET, "/api/v1/system/time", Some(&bob), None).await;
     assert_eq!(bob_time.status, StatusCode::FORBIDDEN);
 
-    let time = send(&t.app, Method::GET, "/api/v1/system/time", Some(&dave), None).await;
+    let time = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/system/time",
+        Some(&dave),
+        None,
+    )
+    .await;
     assert_eq!(time.status, StatusCode::OK, "{}", time.body);
     assert_eq!(time.body["timezone"], "Asia/Shanghai");
     assert_eq!(time.body["timezone_version"], 1);
     assert_eq!(time.body["utc_offset_seconds"], 28800);
     assert_eq!(time.body["timezone_abbreviation"], "CST");
     let utc_time = DateTime::parse_from_rfc3339(time.body["utc_time"].as_str().unwrap()).unwrap();
-    let local_time = DateTime::parse_from_rfc3339(time.body["local_time"].as_str().unwrap()).unwrap();
+    let local_time =
+        DateTime::parse_from_rfc3339(time.body["local_time"].as_str().unwrap()).unwrap();
     assert_eq!(utc_time.offset().local_minus_utc(), 0);
     assert_eq!(local_time.offset().local_minus_utc(), 28800);
     assert_eq!((local_time - utc_time).num_seconds().abs() < 1, true);
@@ -311,7 +367,14 @@ async fn timezone_apply_time_query_and_dependency_failure() {
         std::fs::read_to_string(priv_root_path.join("etc/timezone")).unwrap(),
         "America/New_York\n"
     );
-    let time2 = send(&t.app, Method::GET, "/api/v1/system/time", Some(&dave), None).await;
+    let time2 = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/system/time",
+        Some(&dave),
+        None,
+    )
+    .await;
     assert_eq!(time2.body["timezone"], "America/New_York");
     assert_eq!(time2.body["timezone_version"], 2);
     assert_eq!(time2.body["utc_offset_seconds"], -18000);
@@ -328,7 +391,11 @@ async fn timezone_apply_time_query_and_dependency_failure() {
     assert_eq!(stale.status, StatusCode::CONFLICT);
     assert_eq!(stale.body["code"], "LINAS-VERSION-001");
     assert_eq!(stale.body["current"]["value"], "America/New_York");
-    assert!(std::fs::read_link(priv_root_path.join("etc/localtime")).unwrap().ends_with("America/New_York"));
+    assert!(
+        std::fs::read_link(priv_root_path.join("etc/localtime"))
+            .unwrap()
+            .ends_with("America/New_York")
+    );
 
     let utc = request(
         &t.app,
@@ -368,9 +435,21 @@ async fn timezone_apply_time_query_and_dependency_failure() {
         Some(json!({"timezone": "UTC"})),
     )
     .await;
-    assert_eq!(dep_failure.status, StatusCode::SERVICE_UNAVAILABLE, "{}", dep_failure.body);
+    assert_eq!(
+        dep_failure.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        dep_failure.body
+    );
     assert_eq!(dep_failure.body["code"], "LINAS-DEPENDENCY");
-    let after_failure = send(&broken.app, Method::GET, "/api/v1/settings/timezone", Some(&broken_owner), None).await;
+    let after_failure = send(
+        &broken.app,
+        Method::GET,
+        "/api/v1/settings/timezone",
+        Some(&broken_owner),
+        None,
+    )
+    .await;
     assert_eq!(after_failure.status, StatusCode::OK);
     assert_eq!(after_failure.body["timezone"], "Asia/Shanghai");
     assert_eq!(after_failure.body["version"], 1);

@@ -278,31 +278,7 @@ window.uiPrompt = (opts = {}) => {
     if (input) { input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } }; requestAnimationFrame(() => input.focus()); }
   });
 };
-window.linasRunShellTask = async (id, runAs = 'owner') => {
-  const runRequest = async pwd => api(`/system/tasks/${encodeURIComponent(id)}/shell-run`, {method: 'POST', body: pwd != null ? {current_password: pwd} : {}});
-  let pwd;
-  if (runAs === 'root') {
-    pwd = await uiPrompt({title: '运行 Root Shell 任务', label: '请输入当前账户密码以确认以 Root 身份执行', type: 'password', preserveWhitespace: true});
-    if (pwd === null) return null;
-  }
-  try {
-    const r = await runRequest(pwd);
-    toast('任务已启动，运行 ID：' + r.run_id, 'ok');
-    return r;
-  } catch (e) {
-    if (e?.data?.code === 'LINAS-REAUTH-FAILED') {
-      const retryPwd = await uiPrompt({title: '密码验证失败', label: '请重新输入当前账户密码', type: 'password', preserveWhitespace: true});
-      if (retryPwd === null) return null;
-      try {
-        const r2 = await runRequest(retryPwd);
-        toast('任务已启动，运行 ID：' + r2.run_id, 'ok');
-        return r2;
-      } catch (e2) { toast(e2?.message || '任务启动失败', 'err'); return null; }
-    }
-    toast(e?.message || '任务启动失败', 'err');
-    return null;
-  }
-};
+// 字段化键值行编辑器（自定义 HTTP 头 / 自定义远程配置），不使用 JSON 文本域。
 window.uiKvHtml = (obj = {}) => Object.entries(obj || {}).map(([k, v]) => `<div class="toolbar ui-kv-row" style="margin:4px 0"><input class="ui-kv-k" placeholder="名称" value="${esc(k)}"><input class="ui-kv-v" placeholder="值" value="${esc(v == null ? '' : String(v))}"><button class="btn sm danger" type="button" onclick="this.closest('.ui-kv-row').remove()">移除</button></div>`).join('');
 window.uiKvAdd = id => { const box = $('#' + id); if (!box) return; const row = document.createElement('div'); row.className = 'toolbar ui-kv-row'; row.style.margin = '4px 0'; row.innerHTML = `<input class="ui-kv-k" placeholder="名称"><input class="ui-kv-v" placeholder="值"><button class="btn sm danger" type="button" onclick="this.closest('.ui-kv-row').remove()">移除</button>`; box.appendChild(row); row.querySelector('.ui-kv-k')?.focus(); };
 window.uiKvRead = id => { const out = {}; document.querySelectorAll('#' + id + ' .ui-kv-row').forEach(row => { const k = row.querySelector('.ui-kv-k')?.value.trim() || ''; const v = row.querySelector('.ui-kv-v')?.value ?? ''; if (k) out[k] = v; }); return out; };
@@ -365,6 +341,7 @@ async function enterApp() {
     try { const st = await api('/setup/status', {noAuthRedirect:true}); window._LINAS_SETUP = {...window._LINAS_SETUP, ...st}; } catch(_) { /* keep last known setup state */ }
     if(window._LINAS_SETUP.storage_ready === false && (ME.capabilities || []).includes('storage.manage')) {
       try { window._LINAS_PREFS = (await api('/account/preferences', {noAuthRedirect:true})).preferences || {}; } catch(_) { window._LINAS_PREFS = null; }
+      if (window._LINAS_PREFS && window.linasSetLang) window.linasSetLang(window._LINAS_PREFS.locale || 'zh-CN');
       if(!storageSetupSkipped()) return renderStorageSetup();
     }
   }
@@ -391,44 +368,59 @@ window.setupPwMeter = () => {
   const l=$('#s-pass-level'); if(l) l.textContent = !v ? '密码强度' : score<=1 ? '较弱' : score===2 ? '一般' : score===3 ? '较强' : '很强';
 };
 window.setupEye = (id, btn) => { const i=$('#'+id); if(!i) return; const show=i.type==='password'; i.type=show?'text':'password'; if(btn){ btn.setAttribute('aria-pressed', String(show)); btn.setAttribute('aria-label', show?'隐藏密码':'显示密码'); } i.focus(); };
-function renderAppSetup() {
-  authShell(`<div class="brand"><div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M6 8.5 16 3l10 5.5v15L16 29 6 23.5z" stroke="currentColor" stroke-width="1.8"/><path d="M11 12.5h10M11 17h10M11 21.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="23" cy="21.5" r="1.5" fill="currentColor"/></svg></div><div><b>LINAS ${esc(APP_LABEL||'应用')}</b><div class="sub">独立应用初始化</div></div></div>
-    <h1>创建应用所有者</h1><p class="sub">该账户仅登录 LINAS ${esc(APP_LABEL||'应用')}，与主系统及其他影音应用的账户相互独立。</p>
-    <label for="a-user">用户名</label><input id="a-user" placeholder="例如 cinema_owner" autocomplete="username" autofocus>
-    <label for="a-name">显示名称</label><input id="a-name" placeholder="例如 家庭放映员">
-    <label for="a-pass">密码</label><input id="a-pass" type="password" autocomplete="new-password" placeholder="至少 10 位">
-    <label for="a-pass2">确认密码</label><input id="a-pass2" type="password" autocomplete="new-password">
-    <div id="a-setup-err" class="setup-error hidden" role="alert"></div>
-    <div class="form-actions"><button class="btn primary" id="a-setup-submit" style="width:100%;justify-content:center" onclick="doAppSetup()">创建应用所有者</button></div>`);
+function mainNasBaseUrl(port) {
+  const p = Number(port || window._LINAS_SETUP?.management_https_port || 8666);
+  const host = location.hostname.includes(':') ? `[${location.hostname}]` : location.hostname;
+  return `${location.protocol}//${host}:${p}/`;
 }
-window.doAppSetup = async () => {
-  const user=field('a-user'), name=field('a-name'), pass=$('#a-pass').value, pass2=$('#a-pass2').value;
-  const errEl=$('#a-setup-err'); const fail=m=>{ if(errEl){ errEl.textContent=m; errEl.classList.remove('hidden'); } };
-  if(!user) return fail('用户名不能为空');
-  if(!name) return fail('显示名称不能为空');
-  if(!pass) return fail('密码不能为空');
-  if(pass!==pass2) return fail('两次密码不一致');
-  fail('');
-  const btn=$('#a-setup-submit'); if(btn){ btn.disabled=true; btn.textContent='正在创建…'; }
-  try {
-    await api('/setup/owner',{method:'POST',noAuthRedirect:true,body:{username:user,display_name:name,password:pass}});
-    window._LINAS_SETUP = {...(window._LINAS_SETUP||{}), owner_exists:true};
-    if(errEl) errEl.classList.add('hidden');
-    toast('应用所有者已创建，请登录','ok'); showLogin();
-  } catch(e) { if(btn){ btn.disabled=false; btn.textContent='创建应用所有者'; } fail(e.message||'创建失败'); showErr(e); }
-};
+function renderAppSetup() {
+  const mainUrl = mainNasBaseUrl();
+  authShell(`<div class="brand"><div class="brand-mark"><b>LINAS</b></div><div><b>LINAS ${esc(APP_LABEL||'应用')}</b><div class="sub">统一 NAS 账户体系</div></div></div>
+    <h1>请先初始化主 NAS</h1><p class="sub">影音应用已与主 NAS 共用账户与会话，不再单独创建应用所有者。请先前往主 NAS 管理界面完成初始化并登录，随后本应用会自动识别同一登录状态。</p>
+    <div class="form-actions"><a class="btn primary" style="width:100%;justify-content:center;text-decoration:none" href="${esc(mainUrl)}" target="_blank" rel="noopener">前往主 NAS 初始化</a><button class="btn ghost" style="width:100%;justify-content:center;margin-top:8px" onclick="boot()">我已登录，刷新重试</button></div>`);
+}
 
 window.showAppLibraries = async () => {
   modal('媒体库', '<p class="sub">媒体库只属于当前应用，只索引本应用的媒体类型，不会移动原文件。</p><div id="app-libs-body"><div class="empty">加载中…</div></div>');
   await appLibLoad();
 };
+let appLibPollTimer=null;
+function appLibScanText(scan){
+  if(!scan) return '';
+  const st=scan.state, res=scan.result||{};
+  if(st==='queued') return '排队中';
+  if(st==='running') return '扫描中…';
+  if(st==='completed') return `已索引 ${Number(res.indexed ?? res.files_indexed ?? 0)} 个`;
+  if(st==='failed') return '扫描失败'+(scan.error?`：${String(scan.error).slice(0,40)}`:'');
+  return st||'';
+}
+function appLibScanBadge(scan){
+  if(!scan) return '';
+  const running=scan.state==='queued'||scan.state==='running';
+  return running?`<span class="tag warn"><span class="st-spinner" style="margin-right:4px"></span>${esc(appLibScanText(scan))}</span>`:tag(appLibScanText(scan), scan.state==='completed'?'ok':'err');
+}
+function appLibSchedulePoll(hasRunning){
+  if(hasRunning){ if(!appLibPollTimer){ appLibPollTimer=setInterval(()=>{ if(!document.body.contains($('#app-libs-body'))){ clearInterval(appLibPollTimer); appLibPollTimer=null; return; } appLibRefreshOnly(); },2000); } }
+  else if(appLibPollTimer){ clearInterval(appLibPollTimer); appLibPollTimer=null; }
+}
+async function appLibRefreshOnly(){
+  const box=$('#app-libs-body'); if(!box) return;
+  try {
+    const libs=await api('/media/libraries'); const items=libs.items||[];
+    appLibSchedulePoll(items.some(l=>l.scan&&(l.scan.state==='queued'||l.scan.state==='running')));
+    const rows=items.map(l=>`<tr><td>${esc(l.name)}</td><td>${esc(l.dataset_name||l.dataset_id||'数据集')} · ${esc(l.subpath||'/')}</td><td>${Number(l.photo_count)||0} 个</td><td>${appLibScanBadge(l.scan)||'<span class="sub">—</span>'}</td></tr>`).join('');
+    const tbody=$('#app-libs-tbody'); if(tbody){ tbody.innerHTML=rows; return; }
+    box.innerHTML=`<div class="table-wrap"><table><thead><tr><th>名称</th><th>数据集 / 子路径</th><th>已索引</th><th>最近扫描</th><th>操作</th></tr></thead><tbody>${items.map(l=>`<tr><td>${esc(l.name)}</td><td>${esc(l.dataset_name||l.dataset_id||'数据集')} · ${esc(l.subpath||'/')}</td><td>${Number(l.photo_count)||0} 个</td><td>${appLibScanBadge(l.scan)||'<span class="sub">—</span>'}</td><td><div class="row-actions"><button class="btn sm" onclick="appLibScan(${js(l.id)})">扫描</button><button class="btn sm danger" onclick="appLibDelete(${js(l.id)})">删除</button></div></td></tr>`).join('')}</tbody></table></div>`;
+  } catch(_) { /* 轮询失败保持现状 */ }
+}
 window.appLibLoad = async () => {
   const box=$('#app-libs-body'); if(!box) return;
   try {
     const [libs, ds] = await Promise.all([api('/media/libraries'), api('/files/datasets')]);
     const items=libs.items||[], datasets=ds.items||[];
     const typeLabel={videos:'视频',photos:'照片',music:'音频'}[APP_MODE]||'媒体';
-    box.innerHTML=(items.length?`<div class="table-wrap"><table><thead><tr><th>名称</th><th>数据集 / 子路径</th><th>已索引</th><th>操作</th></tr></thead><tbody>${items.map(l=>`<tr><td>${esc(l.name)}</td><td>${esc(l.dataset_name||l.dataset_id||'数据集')} · ${esc(l.subpath||'/')}</td><td>${Number(l.photo_count)||0} 个${esc(typeLabel)}</td><td><div class="row-actions"><button class="btn sm" onclick="appLibScan(${js(l.id)})">扫描</button><button class="btn sm danger" onclick="appLibDelete(${js(l.id)})">删除</button></div></td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">还没有媒体库，添加一个包含'+esc(typeLabel)+'的目录并扫描。</div>')
+    appLibSchedulePoll(items.some(l=>l.scan&&(l.scan.state==='queued'||l.scan.state==='running')));
+    box.innerHTML=(items.length?`<div class="table-wrap"><table><thead><tr><th>名称</th><th>数据集 / 子路径</th><th>已索引</th><th>最近扫描</th><th>操作</th></tr></thead><tbody id="app-libs-tbody">${items.map(l=>`<tr><td>${esc(l.name)}</td><td>${esc(l.dataset_name||l.dataset_id||'数据集')} · ${esc(l.subpath||'/')}</td><td>${Number(l.photo_count)||0} 个${esc(typeLabel)}</td><td>${appLibScanBadge(l.scan)||'<span class="sub">—</span>'}</td><td><div class="row-actions"><button class="btn sm" onclick="appLibScan(${js(l.id)})">扫描</button><button class="btn sm danger" onclick="appLibDelete(${js(l.id)})">删除</button></div></td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">还没有媒体库，添加一个包含'+esc(typeLabel)+'的目录并扫描。</div>')
       +`<h3 style="margin-top:16px">新建媒体库</h3>
         <div class="grid g3"><div><label for="al-name">名称</label><input id="al-name" maxlength="64" placeholder="例如：家庭${esc(typeLabel)}"></div><div><label for="al-ds">数据集</label><select id="al-ds">${datasets.map(d=>`<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')||'<option value="">暂无可用数据集</option>'}</select></div><div><label for="al-sub">子路径（可选）</label><input id="al-sub" placeholder="例如：media"></div></div>
         <p class="sub">创建后点击“扫描”，当前应用才会把该目录中的${esc(typeLabel)}索引进自己的媒体库。</p>
@@ -442,7 +434,11 @@ window.appLibCreate = async () => {
   try { await api('/media/libraries',{method:'POST',body:{name,dataset_id,subpath}}); toast('媒体库已创建，请扫描索引','ok'); await appLibLoad(); if(typeof mmxRerender==='function') mmxRerender(); } catch(e) { showErr(e); }
 };
 window.appLibScan = async id => {
-  try { toast('正在扫描当前应用的媒体库…','info'); const r=await api(`/media/libraries/${encodeURIComponent(id)}/scan`,{method:'POST'}); toast(`扫描完成：索引 ${r.files_indexed ?? r.indexed ?? 0} 个媒体文件`,'ok'); await appLibLoad(); if(typeof mmxRerender==='function') mmxRerender(); } catch(e) { showErr(e); }
+  try {
+    toast('已加入扫描队列，后台正在索引…','info');
+    await api(`/media/libraries/${encodeURIComponent(id)}/scan`,{method:'POST'});
+    await appLibRefreshOnly();
+  } catch(e) { showErr(e); }
 };
 window.appLibDelete = async id => {
   if(!await uiConfirm('删除该媒体库及当前应用的索引？原文件仍保留在数据集目录中。')) return;
@@ -450,33 +446,9 @@ window.appLibDelete = async id => {
 };
 
 window.showAppAccounts = async () => {
-  modal('应用独立账户', '<p class="sub">这些账户只属于当前应用，无法登录主系统或其他影音应用。</p><div id="app-accounts-body"><div class="empty">加载中…</div></div>');
-  await appAccLoad();
-};
-window.appAccLoad = async () => {
-  const box=$('#app-accounts-body'); if(!box) return;
-  try {
-    const r=await api('/users?page_size=200'); const items=r.items||[];
-    box.innerHTML=`<div class="table-wrap"><table><thead><tr><th>用户名</th><th>显示名</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody>${items.map(u=>`<tr><td>${esc(u.username)}</td><td>${esc(u.display_name)}</td><td>${esc(u.role==='owner'?'所有者':'成员')}</td><td>${u.status==='active'?tag('启用','ok'):tag('停用','warn')}</td><td>${u.id===ME?.user?.id?'<span class="sub">当前账户</span>':`<button class="btn sm" onclick="appAccToggle(${js(u.id)},${js(u.status==='active')})">${u.status==='active'?'停用':'启用'}</button><button class="btn sm" onclick="appAccReset(${js(u.id)},${js(u.username)})">重置密码</button>${u.role==='owner'?'':`<button class="btn sm danger" onclick="appAccDelete(${js(u.id)},${js(u.username)})">删除</button>`}`}</td></tr>`).join('')}</tbody></table></div>
-      <h3 style="margin-top:16px">新建成员账户</h3>
-      <div class="grid g3"><div><label for="aa-user">用户名</label><input id="aa-user" placeholder="小写字母开头"></div><div><label for="aa-name">显示名称</label><input id="aa-name"></div><div><label for="aa-pass">初始密码</label><input id="aa-pass" type="password" autocomplete="new-password" placeholder="至少 10 位"></div></div>
-      <div class="form-actions"><button class="btn primary" onclick="appAccCreate()">创建成员</button></div>`;
-  } catch(e) { box.innerHTML=`<div class="empty">${esc(e.message)}</div>`; }
-};
-window.appAccCreate = async () => {
-  const username=field('aa-user'), display_name=field('aa-name'), password=$('#aa-pass').value;
-  try { await api('/users',{method:'POST',body:{username,display_name,password}}); toast('成员账户已创建','ok'); await appAccLoad(); } catch(e) { showErr(e); }
-};
-window.appAccToggle = async (id, active) => {
-  try { await api(`/users/${encodeURIComponent(id)}/${active?'disable':'enable'}`,{method:'POST'}); toast(active?'已停用':'已启用','ok'); await appAccLoad(); } catch(e) { showErr(e); }
-};
-window.appAccReset = async (id, username) => {
-  const pw = await uiPrompt({title:'设置新密码', label:`为 ${username} 设置新密码（10–128 位）`, type:'password', maxlength:128, hint:'至少 10 位，输入内容不会明文显示'}); if(pw===null) return;
-  try { await api(`/users/${encodeURIComponent(id)}/password`,{method:'POST',body:{new_password:pw}}); toast('密码已重置，该账户的其他会话已退出','ok'); } catch(e) { showErr(e); }
-};
-window.appAccDelete = async (id, username) => {
-  if(!await uiConfirm(`删除应用账户 ${username}？其会话将立即失效。`)) return;
-  try { await api(`/users/${encodeURIComponent(id)}`,{method:'DELETE'}); toast('账户已删除','ok'); await appAccLoad(); } catch(e) { showErr(e); }
+  const mainUrl = mainNasBaseUrl();
+  modal('NAS 统一账户', `<p class="sub">当前登录的是主 NAS 账户 <b>${esc(ME?.user?.username||'')}</b>（${esc(ME?.user?.display_name||'')}）。影视、相册、音乐与私有云桌面共用同一 NAS 会话，账户的创建、停用与权限调整统一在主 NAS 管理界面进行。</p>
+    <div class="form-actions"><a class="btn primary" href="${esc(mainUrl)}" target="_blank" rel="noopener" style="text-decoration:none">打开主 NAS 管理</a><button class="btn ghost" onclick="closeModal();renderChangePassword(false)">修改我的密码</button></div>`);
 };
 
 function renderSetup() {
@@ -607,6 +579,7 @@ window.skipStorageSetup = async () => {
   try {
     const r = await api('/account/preferences', {method:'PUT', body});
     window._LINAS_PREFS = r.preferences || body;
+    if (window.linasSetLang) window.linasSetLang(window._LINAS_PREFS.locale || 'zh-CN');
     try { sessionStorage.setItem('linas.storage.skip','1'); } catch(_) {}
     toast('已跳过存储池配置，后续可在“存储管理”中创建','ok');
   } catch(e) { showErr(e); return; }
@@ -620,8 +593,8 @@ function authOnboardStrip(active) {
 }
 function showLogin() {
   document.body.classList.remove('app-mode', 'app-standalone');
-  authShell(`${authOnboardStrip('verify')}<div class="brand"><div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M6 8.5 16 3l10 5.5v15L16 29 6 23.5z" stroke="currentColor" stroke-width="1.8"/><path d="M11 12.5h10M11 17h10M11 21.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="23" cy="21.5" r="1.5" fill="currentColor"/></svg></div><div><b>LINAS</b><div class="sub">${APP_LABEL ? `LINAS ${APP_LABEL} · 独立应用` : '私有云桌面'}</div></div></div>
-    <h1>登录</h1><p class="sub">${APP_LABEL ? `登录后进入 LINAS ${APP_LABEL}。` : '访问这台 LINAS 设备。'}</p>
+  authShell(`${authOnboardStrip('verify')}<div class="brand"><div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M6 8.5 16 3l10 5.5v15L16 29 6 23.5z" stroke="currentColor" stroke-width="1.8"/><path d="M11 12.5h10M11 17h10M11 21.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="23" cy="21.5" r="1.5" fill="currentColor"/></svg></div><div><b>LINAS</b><div class="sub">${APP_LABEL ? `LINAS ${APP_LABEL} · NAS 影音` : '私有云桌面'}</div></div></div>
+    <h1>登录</h1><p class="sub">${APP_LABEL ? `使用主 NAS 账户登录后进入 LINAS ${APP_LABEL}（各影音应用与桌面共享登录状态）。` : '访问这台 LINAS 设备。'}</p>
     <label for="l-user">用户名</label><input id="l-user" autocomplete="username" autofocus onkeydown="if(event.key==='Enter')document.getElementById('l-pass').focus()">
     <label for="l-pass">密码</label><div class="login-password-wrap"><input id="l-pass" type="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')doLogin()"><button class="login-eye" type="button" aria-label="显示密码" aria-pressed="false" onclick="toggleLoginPassword()"><svg class="nav-ico" aria-hidden="true"><use href="/icons.svg#i-eye"></use></svg></button></div>
     <div class="login-remember"><label><input id="l-remember" type="checkbox" style="width:auto;height:auto">记住此设备</label></div>
@@ -639,7 +612,7 @@ window.doLogin = async () => {
   if(btn){ btn.disabled=true; btn.textContent='正在验证…'; }
   try { const r=await api('/auth/login',{method:'POST',noAuthRedirect:true,body:{username:b,password:p,client_type:DESKTOP||(APP_MODE&&location.pathname.endsWith('/desktop'))?'desktop':'web',device_name:DESKTOP?'LINAS Web Desktop':(APP_LABEL?`LINAS ${APP_LABEL}`:'Web'),remember_device:checked('l-remember')}});
     if(btn){ btn.disabled=false; btn.textContent='登录'; }
-    if(r.status==='mfa_required'){ $('#mfa-box').classList.remove('hidden'); const pb=$('#mfa-passkey-btn'); if(pb) pb.style.display=(window.PublicKeyCredential && navigator.credentials)?'inline-flex':'none'; toast('需要动态验证码'); return; }
+    if(r.status==='mfa_required'){ $('#mfa-box').classList.remove('hidden'); const pb=$('#mfa-passkey-btn'); if(pb) pb.style.display=(typeof window.doPasskeyLogin==='function' && window.PublicKeyCredential && navigator.credentials)?'inline-flex':'none'; toast('需要动态验证码'); return; }
     if(r.mfa_enrollment_required){ await enterApp(); } else { toast('登录成功','ok'); await enterApp(); }
   } catch(e){ if(btn){ btn.disabled=false; btn.textContent='登录'; } showErr(e); }
 };
@@ -750,7 +723,7 @@ window.addEventListener('hashchange', () => {
   if (k === CURRENT || !isNavRoute(k) || !VIEWS[k]) return;
   window.go(k);
 });
-function header(title, actions='') { const acct = APP_MODE && APP_LABEL ? `${['photos','music'].includes(APP_MODE)?`<button class="btn sm" onclick="showAppLibraries()">媒体库</button>`:''}<span class="app-account-name" title="应用独立账户">${esc(ME?.user?.display_name||ME?.user?.username||'')}</span>${(ME?.capabilities||[]).includes('app.users.manage')?`<button class="btn sm" onclick="showAppAccounts()">应用账户</button>`:''}<button class="btn sm" onclick="logout()">退出</button>` : ''; return `<div class="topbar"><h2>${esc(title)}</h2><div class="actions">${acct}${actions}</div></div>`; }
+function header(title, actions='') { const acct = APP_MODE && APP_LABEL ? `${['photos','music'].includes(APP_MODE)?`<button class="btn sm" onclick="showAppLibraries()">媒体库</button>`:''}<span class="app-account-name" title="NAS 统一账户">${esc(ME?.user?.display_name||ME?.user?.username||'')}</span>${(ME?.capabilities||[]).includes('app.users.manage')?`<button class="btn sm" onclick="showAppAccounts()">NAS 账户</button>`:''}<button class="btn sm" onclick="logout()">退出</button>` : ''; return `<div class="topbar"><h2>${esc(title)}</h2><div class="actions">${acct}${actions}</div></div>`; }
 function table(cols, rows, empty='暂无数据') {
   if(!rows.length) return `<div class="empty">${esc(empty)}</div>`;
   return `<div class="table-wrap"><table><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
@@ -904,9 +877,9 @@ window.showSnapshots=async(id,name)=>{ try{
     const protectedByHold = !!s.hold;
     const protectedByImmutable = !!s.immutable && !s.hold;
     let acts;
-    if (protectedByHold) acts = `<button class="btn sm" onclick="showReleaseSnapshot(${js(id)},${js(dsLabel)},${js(s.id)},${js(s.name)},'hold')">解除保护</button><button class="btn sm danger" ${holdActive?'disabled title="保护期内不可删除，请先解除保护"':`onclick="doDeleteSnapshot(${js(id)},${js(s.id)},${js(dsLabel)},${js(s.name)})"`}>删除</button>`;
+    if (protectedByHold) acts = `<button class="btn sm" onclick="showReleaseSnapshot(${js(id)},${js(dsLabel)},${js(s.id)},${js(s.name)},'hold')">解除保护</button><button class="btn sm danger" ${holdActive?'disabled title="保护期内不可删除，请先解除保护"':`onclick="doDeleteSnapshot(${js(id)},${js(s.id)},${js(dsLabel)})"`}>删除</button>`;
     else if (protectedByImmutable) acts = `<button class="btn sm" onclick="showReleaseSnapshot(${js(id)},${js(dsLabel)},${js(s.id)},${js(s.name)},'immutable')">${fs==='btrfs'?'解除不可变标记':'释放 WORM'}</button><button class="btn sm danger" disabled title="需先解除不可变保护">删除</button>`;
-    else acts = `<button class="btn sm" onclick="showHoldSnapshot(${js(id)},${js(dsLabel)},${js(s.id)},${js(s.name)},${js(fs)})">设为保护快照</button><button class="btn sm danger" onclick="doDeleteSnapshot(${js(id)},${js(s.id)},${js(dsLabel)},${js(s.name)})">删除</button>`;
+    else acts = `<button class="btn sm" onclick="showHoldSnapshot(${js(id)},${js(dsLabel)},${js(s.id)},${js(s.name)},${js(fs)})">设为保护快照</button><button class="btn sm danger" onclick="doDeleteSnapshot(${js(id)},${js(s.id)},${js(dsLabel)})">删除</button>`;
     return [esc(s.name)+avail,fmtDate(s.created_at),statusCell,`<div class="row-actions"><button class="btn sm" onclick="showRollbackSnapshot(${js(id)},${js(dsLabel)},${js(s.id)},${js(s.name)})">回滚</button>${acts}</div>`];
   });
   const polBlock = supports ? `<h3 style="margin-top:18px">计划快照策略</h3><div class="toolbar"><input id="sp-prefix" value="auto" placeholder="前缀"><select id="sp-schedule"><option value="hourly">每小时</option><option value="daily">每天</option><option value="weekly">每周</option><option value="interval:30">每 30 分钟</option></select><input id="sp-keep" type="number" value="7" min="1" max="500" style="width:90px" placeholder="保留数"><input id="sp-immutable" type="number" value="0" min="0" max="3650" style="width:130px" placeholder="不可变天数"><button class="btn sm primary" onclick="doCreateSnapPolicy(${js(id)},${js(dsLabel)})">新增策略</button></div>`+table(['前缀','计划','保留','不可变天数','状态','上次执行','操作'],pol.map((row,i)=>[row[0],row[1],row[2],String(pols[i]?.immutable_days??0),row[3],row[4],row[5]]),'暂无策略') : '';
@@ -928,7 +901,7 @@ window.doDeleteSnapPolicy=async(pid,id,name)=>{ if(!await uiConfirm('确定删�
 window.doCreateSnapshot=async(id,name)=>{ try{await api(`/storage/datasets/${id}/snapshots`,{method:'POST',body:{name:field('sn-name'),immutable_days:Number(field('sn-immutable')||0)}});toast('快照已创建','ok');showSnapshots(id,name||'');}catch(e){showErr(e)} };
 window.showRollbackSnapshot=(ds,dsName,sid,snapName)=>{ modal('回滚快照', `<p class="sub">将把数据集 <b>${esc(dsName)}</b> 回滚到快照 <b>${esc(snapName)}</b>，当前状态会被替换。</p><label>确认文本（输入快照名称）</label><input id="rb-confirm" autocomplete="off"><label><input type="checkbox" id="rb-force"> 强制回滚并销毁该快照之后创建的所有快照（不可恢复）</label><div class="form-actions"><button class="btn danger" onclick="doRollback(${js(ds)},${js(dsName)},${js(sid)})">确认回滚</button></div>`); };
 window.doRollback=async(ds,dsName,sid)=>{ const body={confirm:field('rb-confirm'),force:checked('rb-force')}; try{await api(`/storage/snapshots/${encodeURIComponent(sid)}/rollback`,{method:'POST',body});closeModal();toast('已回滚','ok');if(ds) showSnapshots(ds,dsName); else loadStorage();}catch(e){showErr(e)} };
-window.doDeleteSnapshot=async(ds,sid,dsName,snapName)=>{ const c=await uiPrompt({title:'删除快照',label:`删除后无法恢复，请输入快照名称 ${snapName} 确认`,placeholder:snapName,hint:'确认文本必须与快照名称完全一致'}); if(c===null) return; if(c!==snapName){ toast('确认文本必须等于快照名称','err'); return; } try{await api('/storage/snapshots/'+sid,{method:'DELETE',body:{confirm:c}});toast('已删除','ok');showSnapshots(ds,dsName||'');}catch(e){showErr(e)} };
+window.doDeleteSnapshot=async(ds,sid,name)=>{ if(!await uiConfirm('确定删除快照？')) return; try{await api('/storage/snapshots/'+sid,{method:'DELETE'});toast('已删除','ok');showSnapshots(ds,name||'');}catch(e){showErr(e)} };
 window.showHoldSnapshot=async(ds,dsName,id,name,fs)=>{ const isB=fs==='btrfs'; modal('设置保护快照', `<p class="sub">为快照 <b>${esc(name)}</b> 设置软件层保护（非硬件 WORM）。保护期内禁止删除快照、回滚覆盖与删除数据集；到期后仍需手动解除保护。${isB?' Btrfs 底层快照为只读子卷。':''}</p><label>保护天数（1–3650）</label><input id="sh-days" type="number" min="1" max="3650" value="30"><label>保护原因（4–128 字符）</label><input id="sh-reason" maxlength="128" placeholder="例如：法规留存 / 发布基线"><label>确认文本（输入快照名称）</label><input id="sh-confirm" autocomplete="off"><div class="form-actions"><button class="btn primary" onclick="doHoldSnapshot(${js(ds)},${js(dsName)},${js(id)})">设置保护</button></div>`); };
 window.doHoldSnapshot=async(ds,dsName,id)=>{ try{ await api(`/storage/snapshots/${encodeURIComponent(id)}/hold`,{method:'POST',body:{days:Number(field('sh-days')||0),reason:field('sh-reason'),confirm:field('sh-confirm')}}); closeModal(); toast('已设置保护快照','ok'); showSnapshots(ds,dsName); }catch(e){showErr(e)} };
 window.showReleaseSnapshot=async(ds,dsName,id,name,mode)=>{ if(mode==='immutable'){ modal('释放 WORM 锁', `<p class="sub">保留期到期后释放旧版快照 <b>${esc(name)}</b> 的不可变锁；释放后恢复删除权限。</p><label>确认文本（输入快照名称）</label><input id="sr-confirm" autocomplete="off"><div class="form-actions"><button class="btn danger" onclick="doReleaseSnapshot(${js(ds)},${js(dsName)},${js(id)},'immutable')">确认释放</button></div>`); return; } modal('提前解除保护快照', `<p class="sub">解除快照 <b>${esc(name)}</b> 的保护需要 Owner 角色，并需验证当前密码与 MFA（如已启用）。解除后快照可被删除或回滚覆盖。</p><label>确认文本（输入 RELEASE）</label><input id="sr-confirm" autocomplete="off" placeholder="RELEASE"><label>解除原因（至少 4 字符）</label><input id="sr-reason" maxlength="128"><label>当前账户密码</label><input id="sr-pass" type="password" autocomplete="current-password"><label>MFA 动态码（已启用 MFA 时填写）</label><input id="sr-mfa" inputmode="numeric" autocomplete="one-time-code"><div class="form-actions"><button class="btn danger" onclick="doReleaseSnapshot(${js(ds)},${js(dsName)},${js(id)},'hold')">确认解除保护</button></div>`); };

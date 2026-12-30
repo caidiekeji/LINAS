@@ -227,7 +227,12 @@ async fn bootstrap_enrollment_and_problem_json() {
         None,
     )
     .await;
-    assert_eq!(default_sessions.status, StatusCode::OK, "{}", default_sessions.body);
+    assert_eq!(
+        default_sessions.status,
+        StatusCode::OK,
+        "{}",
+        default_sessions.body
+    );
 
     // 管理员显式开启 admin_mfa_required 后，才强制未绑定用户注册 MFA。
     let enable_admin_mfa = send_with_headers(
@@ -239,7 +244,12 @@ async fn bootstrap_enrollment_and_problem_json() {
         Some(policy_body()),
     )
     .await;
-    assert_eq!(enable_admin_mfa.status, StatusCode::OK, "{}", enable_admin_mfa.body);
+    assert_eq!(
+        enable_admin_mfa.status,
+        StatusCode::OK,
+        "{}",
+        enable_admin_mfa.body
+    );
 
     let forced_login = login(&t, OWNER_PASS, false).await;
     assert_eq!(forced_login.status, StatusCode::OK, "{}", forced_login.body);
@@ -298,7 +308,13 @@ async fn bootstrap_enrollment_and_problem_json() {
     .await;
     assert_eq!(sessions.status, StatusCode::OK);
     assert!(sessions.body["items"].as_array().unwrap().len() >= 1);
-    assert!(sessions.body["items"].as_array().unwrap().iter().any(|item| item["current"] == true));
+    assert!(
+        sessions.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["current"] == true)
+    );
 
     let logout = send(
         &t.app,
@@ -664,9 +680,19 @@ async fn auth_policy_is_optional_and_editable_without_mfa() {
     assert_eq!(enabled.body["policy"]["admin_mfa_required"], true);
 
     // 策略开启后，未绑定 MFA 的当前会话立即被限制到绑定流程；完成自愿绑定后可正常关闭策略。
-    let blocked_after_enable = send(&t.app, Method::GET, "/api/v1/account/sessions", Some(&cookie), None).await;
+    let blocked_after_enable = send(
+        &t.app,
+        Method::GET,
+        "/api/v1/account/sessions",
+        Some(&cookie),
+        None,
+    )
+    .await;
     assert_eq!(blocked_after_enable.status, StatusCode::FORBIDDEN);
-    assert_eq!(blocked_after_enable.body["code"], "LINAS-MFA-ENROLL-REQUIRED");
+    assert_eq!(
+        blocked_after_enable.body["code"],
+        "LINAS-MFA-ENROLL-REQUIRED"
+    );
     let _ = enroll_totp(&t, &cookie).await;
 
     let mut disable = policy_body();
@@ -707,11 +733,17 @@ async fn mfa_optional_migration_0041_clears_legacy_admin_force_flags() {
         })),
     )
     .await;
-    assert_eq!(created_admin.status, StatusCode::CREATED, "{}", created_admin.body);
-    let admin_mfa_flag: i64 = sqlx::query_scalar("SELECT mfa_required FROM users WHERE username = 'bob_admin'")
-        .fetch_one(&t.state.pool)
-        .await
-        .unwrap();
+    assert_eq!(
+        created_admin.status,
+        StatusCode::CREATED,
+        "{}",
+        created_admin.body
+    );
+    let admin_mfa_flag: i64 =
+        sqlx::query_scalar("SELECT mfa_required FROM users WHERE username = 'bob_admin'")
+            .fetch_one(&t.state.pool)
+            .await
+            .unwrap();
     assert_eq!(admin_mfa_flag, 0);
     let admin_login = send(
         &t.app,
@@ -729,31 +761,58 @@ async fn mfa_optional_migration_0041_clears_legacy_admin_force_flags() {
     sqlx::query("UPDATE system_settings SET value = json_set(value, '$.admin_mfa_required', json('true')) WHERE key = 'auth.policy'")
         .execute(&t.state.pool).await.unwrap();
     sqlx::query("UPDATE users SET mfa_required = 1 WHERE username = 'bob_admin'")
-        .execute(&t.state.pool).await.unwrap();
+        .execute(&t.state.pool)
+        .await
+        .unwrap();
 
     let migration_sql = include_str!("../migrations/0041_optional_mfa_default.sql");
-    let clean_sql = migration_sql.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
-    for stmt in clean_sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+    let clean_sql = migration_sql
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for stmt in clean_sql
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         sqlx::query(stmt).execute(&t.state.pool).await.unwrap();
     }
 
-    let policy_json: String = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'auth.policy'")
-        .fetch_one(&t.state.pool).await.unwrap();
+    let policy_json: String =
+        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'auth.policy'")
+            .fetch_one(&t.state.pool)
+            .await
+            .unwrap();
     let stored_policy: serde_json::Value = serde_json::from_str(&policy_json).unwrap();
     assert_eq!(stored_policy["admin_mfa_required"], false);
-    let flag_after: i64 = sqlx::query_scalar("SELECT mfa_required FROM users WHERE username = 'bob_admin'")
-        .fetch_one(&t.state.pool).await.unwrap();
+    let flag_after: i64 =
+        sqlx::query_scalar("SELECT mfa_required FROM users WHERE username = 'bob_admin'")
+            .fetch_one(&t.state.pool)
+            .await
+            .unwrap();
     assert_eq!(flag_after, 0);
 
     // 已绑定 TOTP 且被显式要求保持 MFA 的用户不被迁移清除；重复执行迁移幂等。
     sqlx::query("UPDATE users SET mfa_required = 1, mfa_methods = '[\"totp\"]' WHERE username = 'bob_admin'")
         .execute(&t.state.pool).await.unwrap();
-    let clean_sql = migration_sql.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
-    for stmt in clean_sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+    let clean_sql = migration_sql
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for stmt in clean_sql
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         sqlx::query(stmt).execute(&t.state.pool).await.unwrap();
     }
-    let bound_flag: i64 = sqlx::query_scalar("SELECT mfa_required FROM users WHERE username = 'bob_admin'")
-        .fetch_one(&t.state.pool).await.unwrap();
+    let bound_flag: i64 =
+        sqlx::query_scalar("SELECT mfa_required FROM users WHERE username = 'bob_admin'")
+            .fetch_one(&t.state.pool)
+            .await
+            .unwrap();
     assert_eq!(bound_flag, 1);
 }
 

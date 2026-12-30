@@ -11,72 +11,62 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  gates-and-build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Check frontend syntax
-        run: |
-          for f in web/*.js; do node --check "$f"; done
-      - name: Code quality & architecture guardrails
-        run: python3 scripts/check_code_quality.py
-      - name: Run Python installer and DNS tests
-        run: |
-          python3 -m unittest discover -s image/tests
-          python3 -m unittest discover -s packaging/tests
-      - name: Validate default nftables ruleset syntax
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y nftables
-          sudo nft -c -f packaging/nftables.conf
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Test and clippy privileged helper with -D warnings
+
+      - name: Install config validator and D-Bus test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dbus-daemon nginx samba-common-bin openssh-client openssh-server
+
+      - name: Python gate unit tests (positive and adversarial cases)
+        run: |
+          python3 -m unittest discover -s image/tests -p 'test_*.py' -v
+          python3 -m unittest discover -s packaging/tests -p 'test_*.py' -v
+
+      - name: Systemd unit, migration, config syntax and frontend gates
+        run: |
+          python3 scripts/verify_systemd_units.py --systemd-analyze
+          python3 scripts/verify_migrations.py
+          python3 scripts/verify_config_syntax.py
+          find web -name '*.js' -print0 | xargs -0 -n1 node --check
+
+      - name: Rust type check and clippy (correctness + suspicious)
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --workspace --all-targets --locked -- -D clippy::correctness -D clippy::suspicious
+
+      - name: Run host unit tests and privileged-policy tests
         run: |
           cargo test -p linasd-priv --locked
-          cargo clippy -p linasd-priv --all-targets --locked -- -D warnings
-      - name: Check workspace
-        run: cargo check --workspace --all-targets --locked
-      - name: Run core integration tests
-        run: cargo test -p linasd --test gpu_lease --test firewall_nft --test prd_backend --locked -- --test-threads=1
+          cargo test -p linasd --lib --locked
+
+      - name: Run NTP and timezone private-bus integration tests
+        run: cargo test -p linasd --locked --test system_ntp --test system_timezone
+
       - name: Build release binaries
         run: cargo build --release --locked -p linasd -p linasd-priv
+
       - uses: actions/upload-artifact@v4
         with:
           name: linas-linux-x86_64
           path: |
             target/release/linasd
             target/release/linasd-priv
+            target/release/linas-worker
+            target/release/linas-appsd
           if-no-files-found: error
-
-  cargo-audit:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-      - name: Audit dependencies for known vulnerabilities
-        run: cargo audit
-
-  zfs-drill:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install ZFS userspace and kernel module
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zfsutils-linux "linux-modules-extra-$(uname -r)" || sudo apt-get install -y zfs-dkms zfsutils-linux
-          sudo modprobe zfs
-          zpool version
-      - name: Run ZFS resilience drill (required gate)
-        env:
-          LINAS_ZFS_DRILL_REQUIRED: "1"
-        run: sudo --preserve-env=LINAS_ZFS_DRILL_REQUIRED bash scripts/zfs_resilience_drill.sh

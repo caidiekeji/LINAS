@@ -1,17 +1,20 @@
 [Unit]
 Description=LINAS aria2 download engine (loopback RPC)
-After=network.target
+After=local-fs.target network.target linas-firstboot.service
+Wants=local-fs.target
 
 [Service]
 Type=simple
 User=linas
 Group=linas
-Environment=LINAS_ARIA2_SECRET=linas-aria2-local
-ExecStart=/usr/bin/aria2c --enable-rpc --rpc-listen-all=false --rpc-listen-port=6800 \
-  --rpc-secret=linas-aria2-local --dir=/system-data/downloads --continue=true \
-  --max-concurrent-downloads=5 --file-allocation=none --summary-interval=0 --quiet=true
+ExecStart=/usr/bin/python3 /usr/lib/linas/linas-aria2-start
 Restart=on-failure
 RestartSec=3
+RuntimeDirectory=linas-aria2
+RuntimeDirectoryMode=0700
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
 NoNewPrivileges=true
 
 [Install]

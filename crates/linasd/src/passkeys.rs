@@ -355,7 +355,7 @@ pub async fn totp_disable(
     }
     let current = now_iso();
     let methods_json = serde_json::to_string(&remaining).unwrap_or_else(|_| "[]".into());
-    let _guard = state.audit_lock.lock().await;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin totp disable failed");
         ApiError::internal(trace_id)
@@ -385,6 +385,7 @@ pub async fn totp_disable(
         ApiError::internal(trace_id)
     })?;
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -764,7 +765,7 @@ pub async fn register_passkey_finish(
     })?;
     let current = now_iso();
     let passkey_id = Uuid::now_v7().to_string();
-    let _guard = state.audit_lock.lock().await;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin passkey registration transaction failed");
         ApiError::internal(trace_id)
@@ -830,6 +831,7 @@ pub async fn register_passkey_finish(
             ApiError::internal(trace_id)
         })?;
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -942,7 +944,7 @@ pub async fn remove_passkey(
     }
     let methods_json = serde_json::to_string(&remaining).unwrap_or_else(|_| "[]".into());
     let current = now_iso();
-    let _guard = state.audit_lock.lock().await;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     let mut tx = state.pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "begin passkey removal failed");
         ApiError::internal(trace_id)
@@ -971,6 +973,7 @@ pub async fn remove_passkey(
             ApiError::internal(trace_id)
         })?;
     audit::append_tx(
+        &_guard,
         &mut tx,
         AuditEntry {
             actor_type: "user",
@@ -1107,8 +1110,10 @@ pub async fn login_passkey_finish(
             return Err(e);
         }
         Err(_) => {
-            let _guard = state.audit_lock.lock().await;
-            return Err(fail_mfa_attempt(&state, &session, &user, &headers, trace_id).await);
+            let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
+            return Err(
+                fail_mfa_attempt(&state, &_guard, &session, &user, &headers, trace_id).await,
+            );
         }
     };
     let authentication: PasskeyAuthentication = serde_json::from_str(&challenge.state_json)
@@ -1123,8 +1128,10 @@ pub async fn login_passkey_finish(
         Ok(result) => result,
         Err(e) => {
             tracing::warn!(error = %e, "finish passkey authentication failed");
-            let _guard = state.audit_lock.lock().await;
-            return Err(fail_mfa_attempt(&state, &session, &user, &headers, trace_id).await);
+            let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
+            return Err(
+                fail_mfa_attempt(&state, &_guard, &session, &user, &headers, trace_id).await,
+            );
         }
     };
     let credential_id = URL_SAFE_NO_PAD.encode(auth_result.cred_id());
@@ -1141,8 +1148,8 @@ pub async fn login_passkey_finish(
     })?;
     let Some(row) = row else {
         tracing::warn!("passkey authentication matched no stored credential");
-        let _guard = state.audit_lock.lock().await;
-        return Err(fail_mfa_attempt(&state, &session, &user, &headers, trace_id).await);
+        let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
+        return Err(fail_mfa_attempt(&state, &_guard, &session, &user, &headers, trace_id).await);
     };
     let passkey_id: String = row.try_get("id").unwrap_or_default();
     let raw: String = row.try_get("passkey_json").unwrap_or_default();
@@ -1156,9 +1163,10 @@ pub async fn login_passkey_finish(
         ApiError::internal(trace_id)
     })?;
     let token = session_token_from_headers(&headers).unwrap_or_default();
-    let _guard = state.audit_lock.lock().await;
+    let _guard = crate::audit::AuditLockGuard::acquire(&state.audit_lock).await;
     finish_pending_session(
         &state,
+        &_guard,
         &session,
         &user,
         &headers,

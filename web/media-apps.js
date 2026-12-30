@@ -683,12 +683,28 @@
       </button>
     </article>`;
   }
+  let mmxLibPoll=null, mmxLibSig='';
+  function mmxScanBadge(scan){
+    if(!scan) return '';
+    const running=scan.state==='queued'||scan.state==='running';
+    const txt=scan.state==='queued'?'扫描排队中':scan.state==='running'?'正在扫描…':scan.state==='completed'?`上次扫描索引 ${Number((scan.result||{}).indexed ?? (scan.result||{}).files_indexed ?? 0)} 个`:scan.state==='failed'?'上次扫描失败':'';
+    if(!txt) return '';
+    return running?`<span class="tag warn">${esc(txt)}</span>`:tag(txt, scan.state==='completed'?'ok':'err');
+  }
+  function mmxPollLibraries(libs){
+    const running=(libs||[]).some(l=>l.scan&&(l.scan.state==='queued'||l.scan.state==='running'));
+    if(running){ if(!mmxLibPoll){
+      mmxLibPoll=setInterval(async()=>{ if(CURRENT!=='videos'||MM.tab!=='libraries'||!document.getElementById('mmx-root')){ clearInterval(mmxLibPoll); mmxLibPoll=null; return; } try{ const libs2=await api('/media/libraries'); const items=libs2.items||[]; const sig=items.map(l=>`${l.id}:${l.scan?l.scan.state:''}:${l.photo_count||0}`).join('|'); if(sig!==mmxLibSig){ mmxLoadLibraries(); } else { mmxPollLibraries(items); } }catch(_){} },2000);
+    } } else if(mmxLibPoll){ clearInterval(mmxLibPoll); mmxLibPoll=null; }
+  }
   async function mmxLoadLibraries(){
     const root=document.getElementById('mmx-root'); if(!root) return;
     try{
       const [libs,dlna]=await Promise.all([api('/media/libraries'),api('/media/dlna')]);
       MM.libs=libs.items||[]; MM.dlna=dlna;
-      const libCards=MM.libs.length ? MM.libs.map(l=>`<article class="lib-card card"><div class="lib-card-head"><span class="mmx-mini-ico">${ico('i-folder')}</span><div><b>${esc(l.name)}</b><span class="sub">${esc(l.dataset_name||l.dataset_id||'数据集')} · ${esc(l.subpath||'/')}</span></div>${l.enabled?tag('已启用','ok'):tag('已停用','warn')}</div><div class="lib-card-foot"><span>${l.photo_count||0} 个媒体文件</span><div class="row-actions"><button class="btn sm" onclick="scanMediaLib(${js(l.id)})">${ico('i-scan')} 扫描</button><button class="btn sm danger" onclick="delMediaLib(${js(l.id)})">删除</button></div></div></article>`).join('') : `<div class="empty-state"><span class="empty-ico">${ico('i-folder-plus')}</span><b>还没有媒体库</b><p class="sub">选择 ZFS 数据集中的目录，扫描后只索引视频文件。</p><button class="btn primary" onclick="addMediaLib()">新建媒体库</button></div>`;
+      mmxLibSig=MM.libs.map(l=>`${l.id}:${l.scan?l.scan.state:''}:${l.photo_count||0}`).join('|');
+      mmxPollLibraries(MM.libs);
+      const libCards=MM.libs.length ? MM.libs.map(l=>`<article class="lib-card card"><div class="lib-card-head"><span class="mmx-mini-ico">${ico('i-folder')}</span><div><b>${esc(l.name)}</b><span class="sub">${esc(l.dataset_name||l.dataset_id||'数据集')} · ${esc(l.subpath||'/')}</span></div>${l.enabled?tag('已启用','ok'):tag('已停用','warn')}</div><div class="lib-card-foot"><span>${l.photo_count||0} 个媒体文件 ${mmxScanBadge(l.scan)}</span><div class="row-actions"><button class="btn sm" onclick="scanMediaLib(${js(l.id)})">${ico('i-scan')} 扫描</button><button class="btn sm danger" onclick="delMediaLib(${js(l.id)})">删除</button></div></div></article>`).join('') : `<div class="empty-state"><span class="empty-ico">${ico('i-folder-plus')}</span><b>还没有媒体库</b><p class="sub">选择 ZFS 数据集中的目录，扫描后只索引视频文件。</p><button class="btn primary" onclick="addMediaLib()">新建媒体库</button></div>`;
       const d=dlna.config||{}; const state=dlna.service_state||'unknown';
       root.innerHTML=`
         <div class="section-head"><div><h3>片源库</h3><p class="sub">媒体库只属于影视应用，只索引视频文件；不会移动原文件。</p></div><button class="btn sm primary" onclick="addMediaLib()">${ico('i-plus')} 新建媒体库</button></div>
@@ -713,7 +729,7 @@
     try{ await api('/media/libraries',{method:'POST',body:{name,dataset_id,subpath}}); closeModal(); toast('媒体库已创建','ok'); mmxRerender(); }catch(e){ showErr(e); }
   };
   window.scanMediaLib = async id => {
-    try{ toast('正在扫描媒体库…','info'); const r=await api(`/media/libraries/${encodeURIComponent(id)}/scan`,{method:'POST'}); toast(`扫描完成：发现 ${r.files_indexed||0} 个媒体文件`,'ok'); mmxRerender(); }catch(e){ showErr(e); }
+    try{ toast('已加入扫描队列，后台正在索引…','info'); await api(`/media/libraries/${encodeURIComponent(id)}/scan`,{method:'POST'}); mmxRerender(); }catch(e){ showErr(e); }
   };
   window.delMediaLib = async id => {
     if(!await uiConfirm('删除该媒体库及其索引？原文件仍保留在数据集目录中。')) return;
