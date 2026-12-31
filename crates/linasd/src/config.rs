@@ -10,6 +10,10 @@ pub struct Config {
     pub priv_bus_address: Option<String>,
     pub webauthn_rp_id: String,
     pub webauthn_origins: Vec<String>,
+    /// 媒体桥接内部令牌文件。生产由 `LINAS_INTERNAL_TOKEN_FILE` 指定（默认
+    /// `/run/linas/internal-api.token`，该目录由镜像 tmpfiles 授权给 linas 用户）；
+    /// 测试由 `Config::for_test` 指向各自临时数据目录，避免非 root 进程触碰 /run。
+    pub internal_token_file: PathBuf,
 }
 
 impl Config {
@@ -52,6 +56,7 @@ impl Config {
             })
             .filter(|values| !values.is_empty())
             .unwrap_or_else(|| vec![format!("https://{webauthn_rp_id}")]);
+        let internal_token_file = crate::media_bridge::internal_token_path();
         Self {
             addr,
             data_dir,
@@ -61,10 +66,20 @@ impl Config {
             priv_bus_address,
             webauthn_rp_id,
             webauthn_origins,
+            internal_token_file,
         }
     }
 
     pub fn for_test(data_dir: PathBuf) -> Self {
+        // 集成测试以非 root 运行，/run/linas 不可写：默认落到该测试自己的临时数据目录；
+        // 若测试进程显式设置了 LINAS_INTERNAL_TOKEN_FILE（如 media_apps 需要主控与 appsd 共享
+        // 同一令牌），仍以环境变量为准。
+        let internal_token_file = std::env::var("LINAS_INTERNAL_TOKEN_FILE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("run").join("internal-api.token"));
         Self {
             addr: "127.0.0.1:0".parse().expect("valid test address"),
             data_dir,
@@ -74,6 +89,7 @@ impl Config {
             priv_bus_address: None,
             webauthn_rp_id: "linas.test".into(),
             webauthn_origins: vec!["https://linas.test".into()],
+            internal_token_file,
         }
     }
 

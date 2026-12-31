@@ -3035,7 +3035,7 @@ pub async fn init_app(
     let master_key = MasterKey::load_or_create(&config.master_key_path())?;
     let webauthn = crate::passkeys::build_webauthn(&config)?;
     let internal_token =
-        crate::media_bridge::load_or_create_token(&crate::media_bridge::internal_token_path())
+        crate::media_bridge::load_or_create_token(&config.internal_token_file)
             .map_err(|e| format!("load or create internal bridge token failed: {e}"))?;
     let (event_tx, _) = tokio::sync::broadcast::channel::<serde_json::Value>(512);
     let state = AppState {

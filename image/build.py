@@ -37,8 +37,10 @@ EXTRACT = CACHE / "extract"
 TRIXIE_DEBS = CACHE / "trixie-debs"
 KERNEL_VERSION = "6.12.122+deb13-amd64"
 ZFS_MODULES = CACHE / "zfs-modules" / KERNEL_VERSION
-DEBIAN_TAR_URL = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-nocloud-amd64.tar.xz"
-DEBIAN_TAR_SHA256 = "2de70a363af2782c9cf20dc27ac7c21260093ae7f1bbddd8bd08a06104f21e54"
+# 固定到带日期的不可变快照：Debian 的 `latest` 目录每次刷新内容都会变，写死的 sha256 会立刻失效
+# 并中断镜像构建（2026-12-31 上游刷新即触发过一次）。升级基础镜像时同时改 URL 与 sha256。
+DEBIAN_TAR_URL = "https://cloud.debian.org/images/cloud/trixie/20261231-2709/debian-13-nocloud-amd64-20261231-2709.tar.xz"
+DEBIAN_TAR_SHA256 = "c1a6ea3270885a22fc3b3d10326fa073ea0a201ffee56a7759866adaeb55d6cc"
 K3S_VERSION = "v1.37.4+k3s1"
 K3S_URL = "https://github.com/k3s-io/k3s/releases/download/v1.37.4%2Bk3s1/k3s"
 K3S_SHA256 = "ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107"
