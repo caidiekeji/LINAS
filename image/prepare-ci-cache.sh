@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-KERNEL_VERSION="6.12.122+deb13-amd64"
+KERNEL_VERSION="6.12.123+deb13-amd64"
 ZFS_MODULES_DIR="image/.cache/zfs-modules/${KERNEL_VERSION}"
 DEB_CACHE_DIR="image/.cache/trixie-debs"
 
@@ -40,7 +40,7 @@ deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian
 deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian-security trixie-security main contrib non-free-firmware
 EOF_SOURCES
     apt-get update
-    apt-get install -y --no-install-recommends ca-certificates python3
+    apt-get install -y --no-install-recommends ca-certificates python3 curl
 
     mapfile -t PKGS < <(python3 - <<PY
 import json
@@ -57,9 +57,22 @@ PY
       dkms libssl-dev libelf-dev bc bison flex libncurses-dev zstd \
       python3-setuptools python3-cffi libffi-dev \
       uuid-dev libblkid-dev libudev-dev zlib1g-dev libaio-dev libattr1-dev gawk
-    apt-get install -y --no-install-recommends \
-      "linux-headers-${KERNEL_VERSION}" \
-      "linux-headers-$(echo "${KERNEL_VERSION}" | sed s/-amd64$/-common/)"
+    # Debian 官方索引当前把 trixie 内核回退到 6.12.117，而基础镜像快照 20261231-2709 内置 6.12.123；
+    # 头文件版本必须与镜像内核严格一致，故按内容哈希从 snapshot.debian.org 拉取配套的 6.12.123-1 内核包，
+    # 并用本地实算固定过的 sha256 校验（升级基础镜像快照时需同步更新这里与 KERNEL_VERSION）。
+    KERNEL_DEBS="/tmp/kernel-debs"
+    mkdir -p "${KERNEL_DEBS}"
+    fetch_kernel_deb() {
+      local sha1="$1" sha256="$2" out="$3"
+      curl -fsSL --retry 4 --retry-delay 5 --max-time 600 -o "${KERNEL_DEBS}/${out}" "https://snapshot.debian.org/file/${sha1}"
+      echo "${sha256}  ${KERNEL_DEBS}/${out}" | sha256sum -c -
+    }
+    fetch_kernel_deb be22361d3c8b3642f2321325673acfe48002d6ee fe22b39046fe56d222f8274c55fbd2cffb2a7484d5bc9f07873089ee748cc14d "linux-headers-6.12.123+deb13-amd64.deb"
+    fetch_kernel_deb 30281674737c7a7d390f659bef25a8748d8b5536 e45c2d6fccda7bd31b82e16a6e1ff8c999e6b922a88192f0481cf220275cdfa8 "linux-headers-6.12.123+deb13-common.deb"
+    fetch_kernel_deb cb2101c38cbc1e1e4f5c3798f97e94de3bce7e51 76adee6cf11abf80d881aca653fa1229615dd4197f56946962efda504d64e3ee "linux-kbuild-6.12.123+deb13.deb"
+    fetch_kernel_deb 677678e0f66cee4babde0e5b93e685b75568bc84 50739186065921e7210598e639f3eef8c58d85b1a59125a6fc8041abfd8373d1 "linux-image-6.12.123+deb13-amd64-unsigned.deb"
+    apt-get install -y --no-install-recommends "${KERNEL_DEBS}"/*.deb
+    test -d "/usr/src/linux-headers-${KERNEL_VERSION}"
     apt-get install -y --no-install-recommends zfs-dkms || true
     dpkg --configure -a || true
 

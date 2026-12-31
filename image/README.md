@@ -66,7 +66,7 @@ gzip -dc linas-0.1.0-amd64-32g.img.gz \
 ## 首次启动
 
 - 固件要求：x86_64 UEFI，至少 2 GiB 内存；**必须关闭 Secure Boot**（当前 UKI 未签名）。
-- 启动路径：OVMF/UEFI 回退加载 ESP 上的 `\EFI\BOOT\BOOTX64.EFI`（与 `\EFI\LINUX\linas-a.efi` 相同），UKI 内嵌 Linux 6.12.122 内核、initramfs 与 `root=PARTUUID=<LINAS_ROOT_A>` 命令行。
+- 启动路径：OVMF/UEFI 回退加载 ESP 上的 `\EFI\BOOT\BOOTX64.EFI`（与 `\EFI\LINUX\linas-a.efi` 相同），UKI 内嵌 Linux 6.12.123 内核、initramfs 与 `root=PARTUUID=<LINAS_ROOT_A>` 命令行。
 - 串口控制台：`ttyS0`，`115200n8`；本地控制台 `tty0`。
 - 网络：`systemd-networkd` 默认 DHCP 获取地址；主机名 `linas`，`/etc/hosts` 含 `linas.local`。
 - 默认没有可用密码：`root` 无密码登录，`linas` 为 `nologin` 系统账户（UID/GID 985）。管理入口只有 HTTPS API。

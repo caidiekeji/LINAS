@@ -74,7 +74,7 @@ jobs:
             image/.cache/trixie-debs
             image/.cache/zfs-modules
             image/.cache/tools/k3s
-          key: linas-img-cache-v2-6.12.122-${{ hashFiles('image/prepare-ci-cache.sh', 'image/profiles.json') }}
+          key: linas-img-cache-v2-6.12.123-${{ hashFiles('image/prepare-ci-cache.sh', 'image/profiles.json') }}
 
       - name: Prepare runtime package signing key
         env:

@@ -35,7 +35,7 @@ TOOLS = CACHE / "tools"
 PKG = TOOLS / "pkgroot"
 EXTRACT = CACHE / "extract"
 TRIXIE_DEBS = CACHE / "trixie-debs"
-KERNEL_VERSION = "6.12.122+deb13-amd64"
+KERNEL_VERSION = "6.12.123+deb13-amd64"
 ZFS_MODULES = CACHE / "zfs-modules" / KERNEL_VERSION
 # 固定到带日期的不可变快照：Debian 的 `latest` 目录每次刷新内容都会变，写死的 sha256 会立刻失效
 # 并中断镜像构建（2026-12-31 上游刷新即触发过一次）。升级基础镜像时同时改 URL 与 sha256。
@@ -1486,8 +1486,8 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
         "/etc/chrony/chrony.conf", "/etc/chrony/chrony.keys",
         "/usr/sbin/chronyd", "/usr/bin/chronyc", "/usr/sbin/nginx",
         "/etc/fstab",
-        "/usr/lib/modules/6.12.122+deb13-amd64/extra/zfs.ko",
-        "/usr/lib/modules/6.12.122+deb13-amd64/extra/spl.ko",
+        f"/usr/lib/modules/{KERNEL_VERSION}/extra/zfs.ko",
+        f"/usr/lib/modules/{KERNEL_VERSION}/extra/spl.ko",
         "/usr/share/linas/web/index.html", "/usr/share/linas/web/app.js",
         "/usr/share/linas/web/style.css", "/usr/share/linas/web/desktop.js",
         "/usr/share/linas/web/desktop.css",
