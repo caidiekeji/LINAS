@@ -982,6 +982,24 @@ fn atomic_write_secure(
             Ok(fd) => {
                 dir_fd = unsafe { OwnedFd::from_raw_fd(fd) };
             }
+            // 父目录尚未存在时按需创建，与非 Linux 回退实现保持同一语义。mkdirat 相对当前
+            // dirfd，且随后的 open_dir_beneath 仍带 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS，
+            // 创建出的目录不会越出 root，也不能借符号链接逃逸。
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                let parent_raw = std::os::unix::io::AsRawFd::as_raw_fd(&dir_fd);
+                if unsafe { libc::mkdirat(parent_raw, cname.as_ptr(), 0o755) } != 0 {
+                    let mkdir_err = std::io::Error::last_os_error();
+                    // 非并发场景下 EEXIST 表示目录已被其它路径创建，继续按目录打开即可。
+                    if mkdir_err.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(mkdir_err);
+                    }
+                }
+                let fd = open_dir_beneath(
+                    std::os::unix::io::AsRawFd::as_raw_fd(&dir_fd),
+                    &cname,
+                )?;
+                dir_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            }
             Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
                 openat2_supported = false;
                 break;
@@ -999,7 +1017,15 @@ fn atomic_write_secure(
         let root_canon = fs::canonicalize(root)?;
         for comp in &comps {
             cur.push(comp);
-            let m = fs::symlink_metadata(&cur)?;
+            let m = match fs::symlink_metadata(&cur) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // 与 openat2 主路径一致：父目录缺失时按需创建，创建后重新取元数据做类型校验。
+                    fs::create_dir(&cur)?;
+                    fs::symlink_metadata(&cur)?
+                }
+                Err(e) => return Err(e),
+            };
             if m.file_type().is_symlink() || !m.is_dir() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
