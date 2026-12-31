@@ -892,7 +892,7 @@ WantedBy=multi-user.target
         "linas-zfs-load.service", "nginx.service",
         "chrony.service", "nftables.service",
         "linas-iscsi-load.service", "linas-firstboot.service", "linas-slot-sync.service",
-        "smartmontools.service",
+        "linas-edac-monitor.service", "smartmontools.service",
     ]
     for unit in base_units:
         if not (overlay / "usr/lib/systemd/system" / unit).exists():
