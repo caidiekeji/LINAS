@@ -68,7 +68,7 @@ jobs:
 
       - name: Run linasd integration tests (API, auth, storage, security, private-bus)
         run: |
-          cargo test -p linasd --locked \
+          cargo test -p linasd --locked --no-fail-fast \
             --test account_profile --test audit_chain --test auth_flow --test groups_api \
             --test media_apps --test nas_api --test passkeys_mfa --test posix_identity \
             --test prd_backend --test prd_ops --test security_adversarial --test system_identity \

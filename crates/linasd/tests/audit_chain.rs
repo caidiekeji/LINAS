@@ -210,7 +210,7 @@ async fn retention_purge_and_anchor_keep_chain_valid_and_detect_tamper() {
         ]
         .join("\u{1f}");
         let hash = format!("{:x}", Sha256::digest(canonical.as_bytes()));
-        sqlx::query("INSERT INTO audit_events (id, ts, actor_type, action, resource_type, outcome, metadata, prev_hash, hash, hmac) VALUES (?, ?, 'system', ?, 'audit', 'success', ?, ?, ?, '')")
+        sqlx::query("INSERT INTO audit_events (id, ts, actor_type, user_agent, action, resource_type, outcome, metadata, prev_hash, hash, hmac) VALUES (?, ?, 'system', 'retention-test', ?, 'audit', 'success', ?, ?, ?, '')")
             .bind(&id).bind(&old_ts).bind(action).bind(metadata).bind(&prev).bind(&hash)
             .execute(&t.state.pool).await.unwrap();
         prev = hash;
