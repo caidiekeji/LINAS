@@ -66,8 +66,13 @@ jobs:
           cargo test -p linasd-priv --locked
           cargo test -p linasd --lib --locked
 
-      - name: Run NTP and timezone private-bus integration tests
-        run: cargo test -p linasd --locked --test system_ntp --test system_timezone
+      - name: Run linasd integration tests (API, auth, storage, security, private-bus)
+        run: |
+          cargo test -p linasd --locked \
+            --test account_profile --test audit_chain --test auth_flow --test groups_api \
+            --test media_apps --test nas_api --test passkeys_mfa --test posix_identity \
+            --test prd_backend --test prd_ops --test security_adversarial --test system_identity \
+            --test system_ntp --test system_timezone --test users_api
 
       - name: Build release binaries
         run: cargo build --release --locked -p linasd -p linasd-priv
