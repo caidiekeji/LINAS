@@ -875,7 +875,12 @@ WantedBy=multi-user.target
         ("nginx.service.d/10-linas-tls.conf",
          "# Managed by LINAS. Never start nginx before the first-boot self-signed certificate exists.\n"
          "[Unit]\nWants=linas-tls-init.service\nAfter=linas-tls-init.service\n"),
+        ("docker.service.d/10-linas-data.conf",
+         "# Managed by LINAS. Docker data-root lives on /system-data/docker; start only after first boot mounts it.\n"
+         "[Unit]\nWants=linas-firstboot.service\nAfter=linas-firstboot.service\nRequiresMountsFor=/system-data/docker\n"),
     ]:
+        if unit_name.startswith("docker.service.d/") and not features.get("docker", False):
+            continue
         path = overlay / "etc/systemd/system" / unit_name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.parent.chmod(0o755)
@@ -883,7 +888,7 @@ WantedBy=multi-user.target
         path.chmod(0o644)
     wants = overlay / "etc/systemd/system/multi-user.target.wants"
     optional_units = {
-        "docker.service": "docker", "docker.socket": "docker",
+        "docker.service": "docker", "docker.socket": "docker", "containerd.service": "docker",
         "libvirtd.service": "libvirt", "aria2-linas.service": "aria2",
         "clamav-daemon.service": "clamav",
     }
@@ -1515,8 +1520,10 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
     ]
     features = profile.get("features", {})
     optional = {
-        "docker": ["/usr/bin/docker", "/usr/sbin/dockerd", "/usr/bin/docker-compose", "/etc/docker/daemon.json",
-                   "/etc/systemd/system/multi-user.target.wants/docker.service"],
+        "docker": ["/usr/bin/docker", "/usr/sbin/dockerd", "/usr/bin/containerd", "/usr/sbin/runc",
+                   "/usr/bin/docker-compose", "/etc/docker/daemon.json",
+                   "/etc/systemd/system/multi-user.target.wants/docker.service",
+                   "/etc/systemd/system/multi-user.target.wants/containerd.service"],
         "libvirt": ["/usr/sbin/libvirtd", "/usr/bin/qemu-system-x86_64", "/usr/bin/virsh",
                     "/etc/systemd/system/multi-user.target.wants/libvirtd.service"],
         "k3s": ["/usr/local/bin/k3s", "/usr/lib/systemd/system/k3s.service"],

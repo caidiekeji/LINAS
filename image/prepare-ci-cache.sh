@@ -50,7 +50,7 @@ PY
     apt-get install -y --no-install-recommends --download-only "${PKGS[@]}"
     # ISO 离线运行时组件仓库所需的 Docker/containerd 包（--download-only 落入 apt 缓存后统一复制到 trixie-debs）
     apt-get install -y --no-install-recommends --download-only \
-      docker.io docker-cli containerd runc tini
+      docker.io docker-cli docker-compose containerd runc tini
 
     apt-get install -y --no-install-recommends \
       build-essential autoconf automake libtool pkg-config file lsb-release \

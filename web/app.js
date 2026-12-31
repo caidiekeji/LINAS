@@ -974,6 +974,7 @@ window.showInstallComponent = async (id, name, after) => {
     const r = await api('/system/packages');
     const pkg = (r.items||[]).find(x=>x.id===id);
     if(!pkg){ modal(`${esc(name)} 安装包不可用`, `<div class="empty">签名组件仓库中没有 ${esc(name)}。请先在“系统设置 → 更新与运行模式”检查组件仓库。</div><div class="form-actions"><button class="btn" onclick="closeModal()">关闭</button></div>`); return; }
+    if(pkg.installed || pkg.preinstalled){ toast(`${name} 已随系统镜像内置，无需安装`,'ok'); if(typeof after==='function') after(); else if(typeof window[after]==='function') window[after](); return; }
     if(!pkg.archive_present){ modal(`${esc(name)} 安装包不可用`, `<div class="empty">索引中有 ${esc(name)} ${esc(pkg.version)}，但归档文件缺失，无法安装。请检查组件仓库是否完整。</div><div class="form-actions"><button class="btn" onclick="closeModal()">关闭</button></div>`); return; }
     modal(`安装 ${name}`, `<div class="pkg-confirm"><div class="pkg-confirm-icon">${componentIcon(id==='docker'?'i-container':'i-layers')}</div><div><h3>${esc(name)} <span class="tag info">${esc(pkg.version)}</span></h3><p class="sub">${esc(pkg.description||'')}</p><div class="kv" style="margin-top:12px"><div class="k">安装位置</div><div>数据池 /mnt/tank/main/.linas/packages（无数据池时回退系统数据区）</div><div class="k">归档大小</div><div>${fmtBytes(pkg.size_bytes||0)}</div><div class="k">校验方式</div><div>签名索引 + SHA-256 完整性校验</div></div><p class="sub" style="margin-top:12px">安装会写入组件归档、注册并启动系统服务；需要所有者权限。</p></div></div><div class="form-actions"><button class="btn primary" id="pkg-install-confirm" onclick="doInstallComponent(${js(id)},${js(name)},${js(after)})">确认安装</button><button class="btn" onclick="closeModal()">取消</button></div>`);
   } catch(e){ showErr(e); }
@@ -1050,7 +1051,14 @@ window.doAddDownload=async()=>{try{await api('/downloads',{method:'POST',body:{u
 window.dlAct=async(action,gid)=>{try{await api('/downloads/action',{method:'POST',body:{action,gid}});toast('已执行','ok');loadDownloads();}catch(e){showErr(e)}};
 
 // ---------- Backup ----------
-const BK_TARGETS_TABLE = t => table(['名称','类型','配置','创建时间','操作'],(t.items||[]).map(x=>[esc(x.name),tag(x.kind,'info'),`<span class="code">${esc(JSON.stringify(x.config))}</span>`,fmtDate(x.created_at),`<div class="row-actions"><button class="btn sm" onclick="showTargetSnaps(${js(x.id)},${js(x.name)})">快照</button><button class="btn sm danger" onclick="delBackupTarget(${js(x.id)})">删除</button></div>`]),'暂无备份目标');
+const bkConfigText = x => { const c=x.config||{}, k=x.kind;
+  if(k==='local'||k==='usb') return esc(c.path||'-');
+  if(k==='s3') return esc([c.endpoint,c.bucket,c.path].filter(Boolean).join(' / ')||'-');
+  if(k==='sftp') return esc(`sftp://${c.user||''}@${c.host||''}:${c.port||22}${c.path||''}`);
+  if(k==='webdav') return esc([c.url,c.path].filter(Boolean).join('/')||'-');
+  return esc(Object.entries(c).map(([a,b])=>a+'='+b).join(' · ')||'-');
+};
+const BK_TARGETS_TABLE = t => table(['名称','类型','位置 / 地址','创建时间','操作'],(t.items||[]).map(x=>[esc(x.name),tag(x.kind,'info'),bkConfigText(x),fmtDate(x.created_at),`<div class="row-actions"><button class="btn sm" onclick="showTargetSnaps(${js(x.id)},${js(x.name)})">快照</button><button class="btn sm danger" onclick="delBackupTarget(${js(x.id)})">删除</button></div>`]),'暂无备份目标');
 const BK_JOBS_TABLE = j => table(['名称','目标','数据集','计划','保留份数','最近运行','状态','操作'],(j.items||[]).map(x=>[esc(x.name),esc(x.target_name||x.target_id),(x.dataset_ids||[]).length+' 个',`<span class="code">${esc(x.schedule||'手动')}</span>`,x.retention_keep_last,fmtDate(x.last_run_at),x.last_status?stateTag(x.last_status):'—',`<div class="row-actions"><button class="btn sm primary" onclick="runBackupJob(${js(x.id)},${js(x.name)})">立即备份</button><button class="btn sm" onclick="showBackupRuns(${js(x.id)},${js(x.name)})">运行记录</button><button class="btn sm" onclick="showRestore(${js(x.id)},${js(x)})">恢复</button><button class="btn sm danger" onclick="delBackupJob(${js(x.id)})">删除</button></div>`]),'暂无备份任务');
 async function loadBackup(){ try{ const [t,j]=await Promise.all([api('/backup/targets'),api('/backup/jobs')]); window._BKT=t.items||[]; const tb=$('#bk-targets'), jb=$('#bk-jobs'); if(tb) tb.innerHTML=BK_TARGETS_TABLE(t); if(jb) jb.innerHTML=BK_JOBS_TABLE(j); }catch(e){ const html=`<div class="empty">${esc(e.message)}</div>`; const tb=$('#bk-targets'), jb=$('#bk-jobs'); if(tb) tb.innerHTML=html; if(jb) jb.innerHTML=html; } }
 window.loadBackup=loadBackup;

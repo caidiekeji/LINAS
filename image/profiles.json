@@ -1,7 +1,13 @@
 {
   "minimal": {
-    "description": "精简 NAS 基础系统：启动、Web 控制面、ZFS、SMB/NFS、SSH、网络与监控；Docker/KVM/k3s/OCR/媒体/杀毒/备份工具按需安装到数据池",
+    "description": "精简 NAS 基础系统：启动、Web 控制面、ZFS、SMB/NFS、SSH、网络与监控；Docker 引擎已离线内置（适配国内网络），KVM/k3s/OCR/媒体/杀毒/备份工具按需安装到数据池",
     "packages": [
+      "docker.io",
+      "docker-cli",
+      "docker-compose",
+      "containerd",
+      "runc",
+      "tini",
       "nginx",
       "chrony",
       "zfsutils-linux",
@@ -31,7 +37,7 @@
       "efibootmgr"
     ],
     "features": {
-      "docker": false,
+      "docker": true,
       "libvirt": false,
       "k3s": false,
       "vision": false,

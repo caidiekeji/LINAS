@@ -105,6 +105,19 @@ fn load_signed_index(repo: &Path) -> Result<Value, String> {
     serde_json::from_str::<Value>(&text).map_err(|e| format!("组件索引不是合法 JSON: {e}"))
 }
 
+/// 镜像内置的运行时组件（国内网络无需在线下载或按需安装）。
+fn preinstalled_path(id: &str) -> Option<&'static str> {
+    match id {
+        "docker" if Path::new("/usr/bin/docker").is_file()
+            && Path::new("/usr/sbin/dockerd").is_file() =>
+        {
+            Some("/usr/sbin/dockerd")
+        }
+        "k3s" if Path::new("/usr/local/bin/k3s").is_file() => Some("/usr/local/bin/k3s"),
+        _ => None,
+    }
+}
+
 fn installed_receipts(base: &Path) -> Vec<Value> {
     let dir = base.join("installed");
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -146,9 +159,14 @@ fn package_view(pkg: &Value, repo: &Path, installed: &[Value]) -> Value {
         "archive": archive,
         "archive_present": archive_path.is_file(),
         "size_bytes": size_bytes,
-        "installed": installed_rec.is_some(),
-        "installed_version": if installed_version.is_empty() { Value::Null } else { json!(installed_version) },
-        "install_path": installed_rec.map(|r| r["install_path"].clone()).unwrap_or(Value::Null),
+        "installed": installed_rec.is_some() || preinstalled_path(id).is_some(),
+        "preinstalled": preinstalled_path(id).is_some(),
+        "installed_version": if installed_version.is_empty() {
+            if preinstalled_path(id).is_some() { Value::String(version.to_string()) } else { Value::Null }
+        } else { json!(installed_version) },
+        "install_path": installed_rec.map(|r| r["install_path"].clone())
+            .or_else(|| preinstalled_path(id).map(Value::String))
+            .unwrap_or(Value::Null),
         "service": pkg["service"].as_str(),
         "restart_required": pkg["restart_required"].as_bool().unwrap_or(false),
     })
@@ -283,6 +301,15 @@ pub async fn install_package(
                 format!("组件 {id} 不在已签名索引中"),
             )
         })?;
+    if let Some(path) = preinstalled_path(&id) {
+        return Err(ApiError::new(
+            trace,
+            StatusCode::CONFLICT,
+            "LINAS-PKG-PREINSTALLED",
+            "组件已内置于系统镜像",
+            format!("{id} 已随系统镜像离线预装（{path}），无需再次安装"),
+        ));
+    }
     let version = pkg["version"].as_str().unwrap_or("");
     let archive_name = pkg["archive"].as_str().unwrap_or("");
     if archive_name.is_empty() || archive_name.contains('/') || archive_name.contains("..") {
