@@ -2787,7 +2787,9 @@ fn parse_webdav_share_segments(full_uri: &str) -> Result<(String, Vec<String>), 
         decoded.push(seg);
     }
     let share = &decoded[0];
-    if share.len() > 64
+    // "webdav" 是 WebDAV 网关自身路径前缀的保留名，作为共享名会让 /webdav/webdav/... 产生歧义。
+    if share.eq_ignore_ascii_case("webdav")
+        || share.len() > 64
         || share.starts_with('.')
         || !share
             .chars()

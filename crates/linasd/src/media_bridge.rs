@@ -45,7 +45,13 @@ pub fn internal_token_path() -> PathBuf {
 
 fn valid_token(raw: &str) -> Option<String> {
     let token = raw.trim();
-    (token.len() >= 32 && token.bytes().all(|b| b.is_ascii_alphanumeric()))
+    // 令牌由 `crypto::random_token(32)` 生成，是 32 字节的 base64url(no-pad) 文本：43 个字符，
+    // 字母表包含 '-' 与 '_'。旧实现只接受纯字母数字，导致刚写入的令牌再次读取时永远校验失败。
+    (token.len() >= 32
+        && token.len() <= 128
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
         .then(|| token.to_string())
 }
 
@@ -359,7 +365,9 @@ mod tests {
         let t1 = load_or_create_token(&path).unwrap();
         let t2 = load_or_create_token(&path).unwrap();
         assert_eq!(t1, t2);
-        assert_eq!(t1.len(), 64);
+        // random_token(32) 为 32 字节 base64url(no-pad) 文本，长度 43。
+        assert_eq!(t1.len(), 43);
+        assert!(t1.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         assert!(digest_eq(t1.as_bytes(), t2.as_bytes()));
         assert!(!digest_eq(t1.as_bytes(), b"wrong"));
     }

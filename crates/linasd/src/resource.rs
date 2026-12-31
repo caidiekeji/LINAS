@@ -431,10 +431,11 @@ mod tests {
 
     #[test]
     fn arc_never_drops_to_256mib_under_heavy_vm_reservation() {
-        // 16 GiB RAM, 12 GiB reserved by VMs: floor stays 1 GiB, never 256 MiB.
+        // 16 GiB RAM，其中 12 GiB 被 VM 预留：目标 = 16 - max(1,16/8=2) 系统预留 - 12 = 2 GiB，
+        // 仍高于 floor = max(1 GiB, 16/16) = 1 GiB，不会退化到旧的 256 MiB 触底值。
         let t = 16 * GIB;
         let v = compute_arc_max(t, 12 * GIB, None);
-        assert_eq!(v, GIB, "expected 1 GiB floor, got {v}");
+        assert_eq!(v, 2 * GIB, "expected 2 GiB after system reserve, got {v}");
     }
 
     #[test]
