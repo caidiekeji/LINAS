@@ -199,14 +199,14 @@ html[data-theme="dark"] .os-icons-empty{color:var(--c-white);background:var(--c-
 
 /* ---------- Dock ---------- */
 .os-dock{
-  position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:85;height:74px;display:flex;align-items:center;gap:var(--space-1);padding:7px 10px;border-radius:var(--os-r-shell);
-  background:linear-gradient(180deg,rgba(var(--glass-rgb),calc(var(--glass-a-strong) + .05)),rgba(var(--glass-rgb),calc(var(--glass-a) - .06)));
-  backdrop-filter:blur(calc(var(--glass-blur) + 8px)) saturate(1.8);-webkit-backdrop-filter:blur(calc(var(--glass-blur) + 8px)) saturate(1.8);
-  border:1px solid var(--c-white-a56);
-  box-shadow:0 24px 58px var(--c-black-a36),0 4px 14px var(--c-black-a18),inset 0 1px 0 var(--c-white-a72),inset 0 -1px 0 var(--c-white-a16);
-  transition:transform .28s cubic-bezier(.2,.8,.2,1),opacity .2s ease;
+  position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:85;height:auto;min-height:70px;display:flex;align-items:center;gap:var(--space-1);padding:7px 10px;border-radius:var(--os-r-shell);
+  background:var(--dock-bg);
+  backdrop-filter:blur(calc(var(--glass-blur) + 8px)) saturate(1.5);-webkit-backdrop-filter:blur(calc(var(--glass-blur) + 8px)) saturate(1.5);
+  border:1px solid var(--dock-border);
+  box-shadow:var(--dock-shadow);
+  transition:transform .28s cubic-bezier(.2,.8,.2,1),opacity .2s ease,height .18s ease;
 }
-.os-dock::before{content:"";position:absolute;left:16px;right:16px;top:1px;height:1px;background:linear-gradient(90deg,transparent,var(--c-white-a7),transparent);pointer-events:none}
+.os-dock::before{display:none}
 .os-dock-app{position:relative;width:var(--dock-tile);height:calc(var(--dock-tile) + 6px);border:0;border-radius:10px;background:transparent;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:background .18s ease,transform .16s ease}
 .os-dock-app:hover{background:rgba(var(--glass-rgb),.24)}
 .os-dock-app:active{transform:scale(.95)}
@@ -774,7 +774,7 @@ html[data-theme="dark"] .os-badge{box-shadow:0 0 0 1.5px var(--c-black-a9),0 2px
   .os-icons-empty{grid-column:span 3;width:100%}
   .os-widgets{display:none}
   .os-welcome{display:none!important}
-  .os-dock{left:8px;right:8px;bottom:max(8px,env(safe-area-inset-bottom));transform:none;height:64px;justify-content:space-between;padding:6px var(--space-2);border-radius:var(--os-r-shell);overflow:hidden}
+  .os-dock{left:8px;right:8px;bottom:max(8px,env(safe-area-inset-bottom));transform:none;height:auto;min-height:64px;justify-content:space-between;padding:6px var(--space-2);border-radius:var(--os-r-shell);overflow:hidden}
   :root[data-dock-autohide="on"] .os-dock{transform:none;opacity:1}
   .os-dock .os-dock-pin{display:none}
   .os-dock-app{width:48px;height:48px;min-width:44px}
@@ -1106,21 +1106,21 @@ label.btn.sm{min-height:32px}
 .os-net-chart{background:var(--c-white-a38);border-color:var(--c-rgb-18-42-34-a07);height:36px;border-radius:8px}
 .os-welcome{width:min(430px,calc(100% - 590px));padding:var(--space-4) 17px 13px;border-radius:14px;background:var(--c-white-a84);border-color:var(--c-white-a88);box-shadow:0 14px 40px var(--c-black-a18);backdrop-filter:blur(22px) saturate(1.16)}
 
-/* Dock：更轻的容器、更安静的选中状态 */
+/* Dock：冷灰深色玻璃容器，选中/悬停只做轻微提亮，不出现白底 */
 .os-dock{
-  background:var(--c-white-a68);border:1px solid var(--c-white-a84);
-  box-shadow:0 8px 26px var(--c-black-a16),0 1px 3px var(--c-black-a06);
-  backdrop-filter:blur(22px) saturate(1.18);-webkit-backdrop-filter:blur(22px) saturate(1.18);
+  background:var(--dock-bg);border:1px solid var(--dock-border);
+  box-shadow:var(--dock-shadow);
+  backdrop-filter:blur(24px) saturate(1.35);-webkit-backdrop-filter:blur(24px) saturate(1.35);
 }
 .os-dock::before{display:none}
 .os-dock-app{border-radius:10px;transition:background .16s ease,transform .14s ease}
-.os-dock-app:hover{background:var(--c-white-a46)}
+.os-dock-app:hover{background:rgba(255,255,255,.10)}
 .os-dock-app .os-app-tile{box-shadow:0 4px 11px var(--c-black-a2),0 1px 2px var(--c-black-a12),inset 0 1px 0 var(--c-white-a32)}
 .os-dock-app.running::after{background:var(--os-accent);box-shadow:none;width:3px;height:3px}
-.os-dock-app.active{background:var(--c-white-a58);box-shadow:none}
+.os-dock-app.active{background:rgba(255,255,255,.13);box-shadow:none}
 .os-dock-app.active::before{bottom:3px;height:2px;border-radius:99px;background:var(--os-accent);left:11px;right:11px}
-.os-dock-sep{background:var(--c-rgb-18-42-34-a12);height:28px;margin:0 var(--space-1)}
-.os-dock-tip{background:var(--c-white-a94);border-color:var(--c-white-a96);box-shadow:0 6px 18px var(--c-black-a16);border-radius:8px;font-size:11px;padding:5px 9px}
+.os-dock-sep{background:rgba(255,255,255,.14);height:28px;margin:0 var(--space-1)}
+.os-dock-tip{background:var(--dock-tip-bg);border-color:var(--dock-border);color:#f2f6fb;box-shadow:0 6px 18px var(--c-black-a28);border-radius:8px;font-size:11px;padding:5px 9px}
 
 /* 窗口：中性阴影、克制描边 */
 .os-window{
@@ -1144,9 +1144,9 @@ label.btn.sm{min-height:32px}
 :root[data-theme="dark"] .os-widget-ico{background:var(--c-white-a07);border-color:var(--c-white-a03)}
 :root[data-theme="dark"] .os-ring::before{background:var(--c-1b2823)}
 :root[data-theme="dark"] .os-ring{background:conic-gradient(var(--os-accent) calc(var(--pct)*1%),var(--c-white-a1) 0)}
-:root[data-theme="dark"] .os-dock{background:var(--c-rgb-24-35-30-a76);border-color:var(--c-white-a12);box-shadow:0 10px 30px var(--c-black-a36)}
-:root[data-theme="dark"] .os-dock-app:hover{background:var(--c-white-a09)}
-:root[data-theme="dark"] .os-dock-app.active{background:var(--c-white-a11)}
+:root[data-theme="dark"] .os-dock{background:var(--dock-bg);border-color:var(--dock-border);box-shadow:var(--dock-shadow)}
+:root[data-theme="dark"] .os-dock-app:hover{background:rgba(255,255,255,.09)}
+:root[data-theme="dark"] .os-dock-app.active{background:rgba(255,255,255,.12)}
 :root[data-theme="dark"] .os-window{background:var(--c-rgb-20-30-26-a94);border-color:var(--c-white-a14);box-shadow:0 24px 68px var(--c-black-a5)}
 :root[data-theme="dark"] .os-window.active .os-win-bar,:root[data-theme="dark"] .os-win-bar{background:var(--c-white-a06);border-color:var(--c-white-a1)}
 :root[data-theme="dark"] .os-welcome{background:var(--c-rgb-28-40-35-a86);border-color:var(--c-white-a12);box-shadow:0 16px 44px var(--c-black-a4)}
@@ -1159,8 +1159,8 @@ label.btn.sm{min-height:32px}
 @media (max-width:760px){
   .os-menubar{background:var(--c-white-a84)}
   :root[data-theme="dark"] .os-menubar{background:var(--c-rgb-20-30-26-a88)}
-  .os-dock{background:var(--c-white-a84)}
-  :root[data-theme="dark"] .os-dock{background:var(--c-rgb-24-35-30-a88)}
+  .os-dock{background:var(--dock-bg)}
+  :root[data-theme="dark"] .os-dock{background:var(--dock-bg)}
 }
 
 .os-maint-banner{position:absolute;top:calc(var(--os-bar-h) + 8px);left:50%;transform:translateX(-50%);z-index:95;display:inline-flex;align-items:center;gap:var(--space-2);max-width:min(92vw,640px);padding:var(--space-2) 14px;border-radius:12px;background:#b45309;color:#fff;font-size:13px;font-weight:650;box-shadow:0 8px 24px rgba(0,0,0,.22);pointer-events:none}

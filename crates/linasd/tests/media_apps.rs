@@ -108,10 +108,12 @@ async fn call(
 }
 
 fn cookie_pair(resp: &Resp) -> String {
-    let raw = resp
-        .set_cookies
-        .first()
-        .expect("expected Set-Cookie in response");
+    let raw = resp.set_cookies.first().unwrap_or_else(|| {
+        panic!(
+            "expected Set-Cookie in response: status={} body={}",
+            resp.status, resp.body
+        )
+    });
     raw.split(';').next().unwrap_or("").to_string()
 }
 

@@ -182,6 +182,12 @@ async fn nas_core_api_smoke() {
         Some(json!({"dataset_id":ds_id,"path":"","name":"photos"})),
     )
     .await;
+    // POSIX 属主/ACL 同步依赖 linasd-priv 特权 D-Bus；CI 通用宿主未部署该服务时，
+    // 明确跳过后续依赖特权的文件读写链路，而不是将其误报为业务代码回归。
+    if s == StatusCode::SERVICE_UNAVAILABLE && b["code"] == "LINAS-DEP-001" {
+        eprintln!("SKIP POSIX file assertions: linasd-priv D-Bus service unavailable on this host");
+        return;
+    }
     assert_eq!(s, StatusCode::CREATED, "{}", b);
     let upload = Request::builder()
         .method(Method::PUT)

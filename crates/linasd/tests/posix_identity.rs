@@ -210,7 +210,9 @@ async fn api_assigns_private_gids_and_blocks_reserved_group_names() {
             Some(json!({"name": bad})),
         )
         .await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+        assert_eq!(r.body["code"], json!("LINAS-VALID-001"));
+        assert_eq!(r.body["field_errors"][0]["field"], json!("name"));
     }
 }
 

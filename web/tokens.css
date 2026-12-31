@@ -63,6 +63,15 @@
   --glass-a-soft:.46;
   --glass-blur:18px;
   --glass-sat:1.2;
+  /* Dock 冷灰深色玻璃：浅色/深色主题均不出现刺眼白底，且随材质与尺寸一致缩放 */
+  --dock-rgb:24,34,46;
+  --dock-a:.70;
+  --dock-bg:linear-gradient(180deg,rgba(var(--dock-rgb),calc(var(--dock-a) - .06)),rgba(var(--dock-rgb),calc(var(--dock-a) + .08)));
+  --dock-border:rgba(255,255,255,.18);
+  --dock-shadow:0 20px 52px rgba(6,14,24,.34),0 4px 12px rgba(6,14,24,.18),inset 0 1px 0 rgba(255,255,255,.16);
+  --dock-highlight:rgba(255,255,255,.15);
+  --dock-highlight-border:rgba(255,255,255,.20);
+  --dock-tip-bg:rgba(18,28,38,.92);
   --lg-edge:rgba(255,255,255,.86);
   --lg-ink:#0f1b2d;
   --lg-muted:#55657a;
@@ -223,6 +232,9 @@
   --surface-glass-strong:rgba(28,38,52,.86);
   --hairline:rgba(235,241,250,.11);
   --glass-rgb:18,25,36;
+  --dock-rgb:20,31,27;
+  --dock-a:.78;
+  --dock-border:rgba(255,255,255,.14);
   --lg-edge:rgba(255,255,255,.16);
   --lg-ink:#edf2f8;
   --lg-muted:#9fb0c2;
@@ -257,12 +269,12 @@
   --chart-axis:#9fb0c2;
 }
 
-:root[data-glass="clear"]{--glass-a:.56;--glass-a-strong:.69;--glass-a-soft:.42;--glass-blur:34px}
-:root[data-glass="dense"]{--glass-a:.80;--glass-a-strong:.93;--glass-a-soft:.66;--glass-blur:24px}
+:root[data-glass="clear"]{--glass-a:.56;--glass-a-strong:.69;--glass-a-soft:.42;--glass-blur:34px;--dock-a:.54}
+:root[data-glass="dense"]{--glass-a:.80;--glass-a-strong:.93;--glass-a-soft:.66;--glass-blur:24px;--dock-a:.86}
 :root[data-icon-size="sm"]{--shortcut-tile:48px;--shortcut-row:100px}
 :root[data-icon-size="lg"]{--shortcut-tile:64px;--shortcut-row:124px}
 :root[data-dock-size="sm"]{--dock-tile:44px}
-:root[data-dock-size="lg"]{--dock-tile:56px}
+:root[data-dock-size="lg"]{--dock-tile:56px;--os-dock-h:88px}
 
 /* Responsive token overrides — single source of truth */
 @media (max-width:768px){

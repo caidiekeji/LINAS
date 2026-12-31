@@ -246,7 +246,9 @@ function osApplySettings() {
   document.querySelectorAll('[data-wallpaper]').forEach(b => b.classList.toggle('active', b.dataset.wallpaper === OSK.settings.wallpaper));
   document.querySelectorAll('[data-accent-choice]').forEach(b => b.classList.toggle('active', b.dataset.accentChoice === OSK.settings.accent));
   document.querySelectorAll('[data-glass-choice]').forEach(b => b.classList.toggle('active', b.dataset.glassChoice === OSK.settings.glass));
-  const dock = $('#os-dock'); if (dock && (!OSK.settings.dockMagnify || OSK.mobile)) { dock.classList.remove('magnifying'); osDockReset(dock); }
+  const dock = $('#os-dock');
+  if (dock && (!OSK.settings.dockMagnify || OSK.mobile)) { dock.classList.remove('magnifying'); osDockReset(dock); }
+  if (dock) requestAnimationFrame(() => osDockHighlightTo(dock, dock.querySelector('.os-dock-app.active')));
 }
 function osRefreshAppearanceHosts() {
   if (OSK.panel === 'control') osRenderControl();

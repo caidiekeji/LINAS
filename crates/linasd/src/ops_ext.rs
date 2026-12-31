@@ -2773,9 +2773,9 @@ pub async fn set_auto_update(
 
 fn ddns_provider_meta() -> Value {
     json!([
-        {"id":"cloudflare","name":"Cloudflare","username_label":"Zone ID","username_placeholder":"32 位 Zone ID","secret_label":"API Token","domain_placeholder":"nas.example.com"},
         {"id":"alidns","name":"阿里云 DNS","username_label":"AccessKey ID","username_placeholder":"LTAI...","secret_label":"AccessKey Secret","domain_placeholder":"nas.example.com"},
         {"id":"dnspod","name":"腾讯云 DNSPod","username_label":"SecretId","username_placeholder":"AKID...","secret_label":"SecretKey","domain_placeholder":"nas.example.com"},
+        {"id":"cloudflare","name":"Cloudflare","username_label":"Zone ID","username_placeholder":"32 位 Zone ID","secret_label":"API Token","domain_placeholder":"nas.example.com"},
         {"id":"duckdns","name":"DuckDNS","username_label":"无需填写","username_placeholder":"","secret_label":"Token","domain_placeholder":"mynas 或 mynas.duckdns.org","username_required":false},
         {"id":"dynv6","name":"dynv6","username_label":"无需填写","username_placeholder":"","secret_label":"Token","domain_placeholder":"mynas.dynv6.net","username_required":false},
         {"id":"noip","name":"No-IP","username_label":"用户名 / 邮箱","username_placeholder":"user@example.com","secret_label":"密码","domain_placeholder":"nas.ddns.net"},
@@ -2842,7 +2842,7 @@ pub async fn list_ddns(
         "created_at": row_str(&r,"created_at")
     })).collect();
     Ok(Json(
-        json!({"items": items, "providers": ["duckdns", "dynv6", "noip", "cloudflare", "alidns", "dnspod", "custom"], "provider_meta": ddns_provider_meta()}),
+        json!({"items": items, "providers": ["alidns", "dnspod", "cloudflare", "duckdns", "dynv6", "noip", "custom"], "provider_meta": ddns_provider_meta()}),
     ))
 }
 

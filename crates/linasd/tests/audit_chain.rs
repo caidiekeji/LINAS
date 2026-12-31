@@ -181,12 +181,14 @@ async fn retention_purge_and_anchor_keep_chain_valid_and_detect_tamper() {
     let t = boot().await;
     let cookie = setup_and_login(&t).await;
 
-    // 按 rowid 顺序构造 3 条 200 天前的历史事件（ts 需参与哈希，故用规范拼接预计算链哈希，hmac 留空走历史兼容分支）。
-    let mut prev: String =
-        sqlx::query_scalar("SELECT hash FROM audit_events ORDER BY rowid DESC LIMIT 1")
-            .fetch_one(&t.state.pool)
-            .await
-            .unwrap();
+    // 在线保留按 ts 清理前缀，因此测试数据必须满足 ts 与 rowid 同序：
+    // 清空登录阶段产生的当前事件，从创世哈希开始写入 3 条 200 天前的历史事件，
+    // 再写当前事件（ts 参与哈希，故用规范拼接预计算链哈希，hmac 留空走历史兼容分支）。
+    sqlx::query("DELETE FROM audit_events")
+        .execute(&t.state.pool)
+        .await
+        .unwrap();
+    let mut prev: String = "0".repeat(64);
     let old_ts =
         (Utc::now() - chrono::Duration::days(200)).to_rfc3339_opts(SecondsFormat::Millis, true);
     for i in 0..3 {
@@ -219,6 +221,13 @@ async fn retention_purge_and_anchor_keep_chain_valid_and_detect_tamper() {
         &t.state.pool,
         &t.state.audit_lock,
         entry("post-seed", "test.fresh"),
+    )
+    .await
+    .unwrap();
+    audit::record(
+        &t.state.pool,
+        &t.state.audit_lock,
+        entry("post-seed-2", "test.fresh"),
     )
     .await
     .unwrap();
