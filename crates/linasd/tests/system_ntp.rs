@@ -11,7 +11,292 @@ use axum::{
 };
 use chrono::{Duration, SecondsFormat, Utc};
 use http_body_util::BodyExt;
-use linstruct NtpTestBed {
+use linasd::{AppState, config::Config, crypto::hash_password, init_app, totp};
+use linasd_priv::{PrivConfig, serve};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+static NEXT_UID: AtomicI64 = AtomicI64::new(15000);
+
+struct PrivateBus {
+    address: String,
+    pid: i32,
+}
+
+impl PrivateBus {
+    fn start() -> Self {
+        let output = Command::new("dbus-daemon")
+            .args(["--session", "--fork", "--print-address=1", "--print-pid=1"])
+            .output()
+            .expect("dbus-daemon should be installed");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut lines = stdout.lines();
+        let address = lines.next().expect("address line").trim().to_string();
+        let pid = lines.next().expect("pid line").trim().parse::<i32>().expect("pid");
+        Self { address, pid }
+    }
+}
+
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.pid, libc::SIGTERM);
+        }
+    }
+}
+
+struct TestApp {
+    _dir: TempDir,
+    app: Router,
+    state: AppState,
+}
+
+struct Resp {
+    status: StatusCode,
+    body: Value,
+    cookie: Option<String>,
+    etag: Option<String>,
+}
+
+fn write_executable(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn setup_stub_bins(dir: &Path) {
+    write_executable(
+        &dir.join("chronyc"),
+        r#"#!/bin/sh
+DIR="$(cd "$(dirname "$0")" && pwd)"
+printf '%s\n' "$*" >> "$DIR/chronyc.log"
+exitcode() { if [ -f "$DIR/$1.exit" ]; then cat "$DIR/$1.exit"; else echo 0; fi; }
+case "$*" in
+  *tracking*) cat "$DIR/tracking.out"; exit "$(exitcode tracking)" ;;
+  *sources*) cat "$DIR/sources.out"; exit "$(exitcode sources)" ;;
+  *makestep*) cat "$DIR/makestep.out"; exit "$(exitcode makestep)" ;;
+  *) echo "unexpected chronyc args: $*" >&2; exit 2 ;;
+esac
+"#,
+    );
+    write_executable(
+        &dir.join("systemctl"),
+        r#"#!/bin/sh
+DIR="$(cd "$(dirname "$0")" && pwd)"
+printf '%s\n' "$*" >> "$DIR/systemctl.log"
+if [ -f "$DIR/systemctl.exit" ]; then exit "$(cat "$DIR/systemctl.exit")"; fi
+exit 0
+"#,
+    );
+    write_executable(
+        &dir.join("date"),
+        r#"#!/bin/sh
+DIR="$(cd "$(dirname "$0")" && pwd)"
+printf '%s\n' "$*" >> "$DIR/date.log"
+if [ -f "$DIR/date.exit" ]; then exit "$(cat "$DIR/date.exit")"; fi
+exit 0
+"#,
+    );
+    write_executable(
+        &dir.join("hwclock"),
+        r#"#!/bin/sh
+DIR="$(cd "$(dirname "$0")" && pwd)"
+printf '%s\n' "$*" >> "$DIR/hwclock.log"
+if [ -f "$DIR/hwclock.exit" ]; then exit "$(cat "$DIR/hwclock.exit")"; fi
+exit 0
+"#,
+    );
+    fs::write(
+        dir.join("tracking.out"),
+        "Reference ID    : 7F7F0101 (time.example)\nStratum         : 2\nRef time (UTC)  : Mon Dec 21 08:00:00 2026\nSystem time     : 0.001500000 seconds fast of NTP time\nLeap status     : Normal\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sources.out"),
+        "MS Name/IP address         Stratum Poll Reach LastRx Last sample\n===============================================================================\n^* 192.0.2.1  2 6 377 10 +1ms\n^- 192.0.2.2  2 6 377 20 +2ms\n",
+    )
+    .unwrap();
+    fs::write(dir.join("makestep.out"), "200 OK\n").unwrap();
+}
+
+struct StubPaths {
+    chronyc: PathBuf,
+    systemctl: PathBuf,
+    date: PathBuf,
+    hwclock: PathBuf,
+    dir: PathBuf,
+}
+
+impl StubPaths {
+    fn new(dir: &Path) -> Self {
+        setup_stub_bins(dir);
+        Self {
+            chronyc: dir.join("chronyc"),
+            systemctl: dir.join("systemctl"),
+            date: dir.join("date"),
+            hwclock: dir.join("hwclock"),
+            dir: dir.to_path_buf(),
+        }
+    }
+    fn log(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.join(format!("{name}.log"))).unwrap_or_default()
+    }
+}
+
+async fn boot_with_priv(address: String) -> TestApp {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir: PathBuf = dir.path().join("data");
+    let mut config = Config::for_test(data_dir);
+    config.priv_bus_address = Some(address);
+    let (app, state) = init_app(config).await.unwrap();
+    TestApp { _dir: dir, app, state }
+}
+
+async fn request(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    extra: &[(&str, &str)],
+    body: Option<Value>,
+) -> Resp {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, format!("linas_session={cookie}"));
+    }
+    for (name, value) in extra {
+        builder = builder.header(*name, *value);
+    }
+    let request = if let Some(body) = body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let cookie = headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .and_then(|v| v.strip_prefix("linas_session="))
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let etag = headers
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    Resp { status, body, cookie, etag }
+}
+
+async fn send(app: &Router, method: Method, uri: &str, cookie: Option<&str>, body: Option<Value>) -> Resp {
+    request(app, method, uri, cookie, &[], body).await
+}
+
+async fn login_as(t: &TestApp, username: &str, password: &str) -> Resp {
+    send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({"username": username, "password": password, "client_type": "web"})),
+    )
+    .await
+}
+
+async fn enroll_totp(t: &TestApp, cookie: &str) {
+    let setup = send(&t.app, Method::POST, "/api/v1/auth/mfa/totp/setup", Some(cookie), None).await;
+    assert_eq!(setup.status, StatusCode::OK, "{}", setup.body);
+    let secret = setup.body["secret"].as_str().unwrap().to_string();
+    let step = (Utc::now().timestamp() as u64) / 30;
+    let code = totp::code_at(&secret, step).unwrap();
+    let enable = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/mfa/totp/enable",
+        Some(cookie),
+        Some(json!({"code": code})),
+    )
+    .await;
+    assert_eq!(enable.status, StatusCode::OK, "{}", enable.body);
+}
+
+async fn setup_owner(t: &TestApp) -> String {
+    let resp = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/setup/owner",
+        None,
+        Some(json!({"username": "alice", "display_name": "Alice Owner", "password": "Owner-Strong-Pass-2026"})),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::CREATED, "{}", resp.body);
+    let login = login_as(t, "alice", "Owner-Strong-Pass-2026").await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.body);
+    let cookie = login.cookie.unwrap();
+    enroll_totp(t, &cookie).await;
+    cookie
+}
+
+async fn insert_user(t: &TestApp, username: &str, role: &str, password: &str) -> String {
+    let id = uuid::Uuid::now_v7().to_string();
+    let uid = NEXT_UID.fetch_add(1, Ordering::SeqCst);
+    let hash = hash_password(password).unwrap();
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    sqlx::query(
+        "INSERT INTO users (id, username, display_name, role, auth_source, status, uid, gid, quota_bytes, used_bytes, \
+         mfa_required, mfa_methods, password_hash, password_changed_at, must_change_password, failed_login_count, \
+         version, created_at, updated_at) VALUES (?, ?, ?, ?, 'local', 'active', ?, 20003, 0, 0, 0, '[]', ?, ?, 0, 0, 1, ?, ?)",
+    )
+    .bind(&id)
+    .bind(username)
+    .bind(format!("{username} display"))
+    .bind(role)
+    .bind(uid)
+    .bind(&hash)
+    .bind(&now)
+    .bind(&now)
+    .bind(&now)
+    .bind(&now)
+    .execute(&t.state.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO group_members (group_id, user_id, created_at) VALUES ('019a0000-0000-7000-8000-000000000004', ?, ?)")
+        .bind(&id)
+        .bind(&now)
+        .execute(&t.state.pool)
+        .await
+        .unwrap();
+    id
+}
+
+async fn clear_ntp_attempt(t: &TestApp) {
+    let raw: String = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'system.ntp.runtime'")
+        .fetch_one(&t.state.pool)
+        .await
+        .unwrap();
+    let mut value: Value = serde_json::from_str(&raw).unwrap();
+    value["last_attempt_at"] = Value::Null;
+    value["last_result"] = Value::Null;
+    value["last_error"] = Value::Null;
+    sqlx::query("UPDATE system_settings SET value = ? WHERE key = 'system.ntp.runtime'")
+        .bind(value.to_string())
+        .execute(&t.state.pool)
+        .await
+        .unwrap();
+}
+
+struct NtpTestBed {
     t: TestApp,
     owner: String,
     bob: String,
