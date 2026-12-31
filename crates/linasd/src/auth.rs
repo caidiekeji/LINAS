@@ -3046,7 +3046,7 @@ pub async fn init_app(
         event_tx,
         webauthn: Arc::new(webauthn),
     };
-    let router = routers::core_router()
+    let router = routers::core_router(internal_token)
         .fallback(fallback_not_found)
         .with_state(state.clone())
         .layer(middleware::from_fn(crate::security::shutdown_guard))

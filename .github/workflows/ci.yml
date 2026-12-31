@@ -27,11 +27,22 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install nginx matching the image release
+        run: |
+          # 镜像固定安装 Debian 13 的 nginx 1.26.3；Ubuntu 24.04 源的 nginx 1.24 不认识
+          # `http2 on;`（1.25.1 引入），会让配置门禁出现假失败。改用 nginx.org 官方稳定分支。
+          curl -fsSL https://nginx.org/keys/nginx_signing.key | sudo gpg --dearmor -o /usr/share/keyrings/nginx-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] https://nginx.org/packages/ubuntu/ noble nginx" \
+            | sudo tee /etc/apt/sources.list.d/nginx.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx
+          nginx -v
+
       - name: Install config validator and D-Bus test dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config dbus-daemon nginx samba-common-bin openssh-client openssh-server
+            build-essential pkg-config dbus-daemon samba-common-bin openssh-client openssh-server
 
       - name: Python gate unit tests (positive and adversarial cases)
         run: |

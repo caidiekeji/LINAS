@@ -3741,7 +3741,7 @@ pub async fn offline_sync_tick(state: &AppState) {
 
 /// 极简 OpenAPI 3.0 描述：覆盖认证、存储、共享、备份、监控核心路径，供第三方集成与 SDK 生成。
 pub async fn openapi_spec() -> Json<Value> {
-    json!({
+    Json(json!({
         "openapi": "3.0.3",
         "info": {"title": "LINAS NAS API", "version": env!("CARGO_PKG_VERSION")},
         "servers": [{"url": "/"}],
@@ -3765,5 +3765,5 @@ pub async fn openapi_spec() -> Json<Value> {
             "/api/v1/monitor/snmp": {"get": {"summary": "Get SNMP settings"}, "put": {"summary": "Update SNMP settings"}},
             "/api/v1/directory": {"get": {"summary": "Get directory binding"}, "put": {"summary": "Save directory binding"}}
         }
-    })
+    }))
 }

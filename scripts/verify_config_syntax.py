@@ -84,12 +84,31 @@ def check_testparm(repo: Path) -> list[str]:
         return []
     with tempfile.TemporaryDirectory(prefix="linas-samba-check-") as tmp:
         t = Path(tmp)
+        # 运行期目录（镜像里由 build.py 创建）重定向到临时目录，避免在无 /var/lib/linas-samba
+        # 的构建机上被 testparm 判为 "state/cache directory does not exist" 而假失败。
+        samba_lib = t / "var/lib/linas-samba"
+        samba_run = t / "run/samba"
+        samba_log = t / "var/log/samba"
+        for directory in (
+            samba_lib / "private",
+            samba_lib / "state",
+            samba_lib / "cache",
+            samba_lib / "lock",
+            samba_run,
+            samba_log,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
         inc_src = (repo / "packaging/samba/linas.conf").read_text(encoding="utf-8")
         inc = t / "linas.conf"
         # 附带一个最小合法 share 检验共享级指令合并语法。
         inc.write_text(inc_src + "\n[linas_syntax_probe]\npath = /tmp\nread only = yes\n")
         main_conf = (repo / "packaging/samba/smb.conf").read_text(encoding="utf-8").replace(
             "/etc/samba/linas/linas.conf", inc.as_posix()
+        )
+        main_conf = main_conf.replace("/var/lib/linas-samba", samba_lib.as_posix())
+        main_conf = main_conf.replace("/var/log/samba", samba_log.as_posix())
+        main_conf = main_conf.replace(
+            "[global]\n", f"[global]\n   pid directory = {samba_run.as_posix()}\n", 1
         )
         conf = t / "smb.conf"
         conf.write_text(main_conf)
@@ -138,7 +157,7 @@ def check_nginx(repo: Path) -> list[str]:
             key.write_text("dummy")
         nginx_conf = (
             f"pid {t / 'nginx.pid'};\nerror_log stderr notice;\nevents {{ worker_connections 64; }}\n"
-            f"http {{\n  access_log off;\n  client_body_temp_path {t / 'body'};\n"
+            f"http {{\n  access_log off;\n  ssl_session_cache shared:LINAS_SSL:10m;\n  client_body_temp_path {t / 'body'};\n"
             f"  proxy_temp_path {t / 'proxy'};\n  fastcgi_temp_path {t / 'fastcgi'};\n"
             f"  uwsgi_temp_path {t / 'uwsgi'};\n  scgi_temp_path {t / 'scgi'};\n"
             f"  include {t / 'etc/nginx/conf.d/linas.conf'};\n"

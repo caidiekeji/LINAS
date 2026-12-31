@@ -344,7 +344,16 @@ pub async fn get_arc_state(
         "mem_bytes": r.try_get::<i64, _>("mem_bytes").unwrap_or(0), "updated_at": row_opt_str(r, "updated_at"),
     })).collect();
     let total = total_memory_bytes();
-    let reserved = reserved_bytes(&state).await;
+    let reserved = reserved_bytes(&state).await.map_err(|error| {
+        tracing::warn!(error = %error, "读取 ARC 预留失败");
+        ApiError::new(
+            trace,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "LINAS-ARC-STATE",
+            "读取 ARC 预留失败",
+            error,
+        )
+    })?;
     let available = available_memory_bytes();
     Ok(Json(json!({
         "total_memory_bytes": total,

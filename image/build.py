@@ -704,6 +704,9 @@ WantedBy=multi-user.target
         "    tcp_nopush on;\n"
         "    keepalive_timeout 65;\n"
         "    gzip on;\n"
+        # SSL 会话缓存是 http 级共享内存区，只能在 http{} 声明一次；放到 server 块里会因
+        # 同名区重复声明被 nginx 拒绝启动。
+        "    ssl_session_cache shared:LINAS_SSL:10m;\n"
         "    access_log /var/log/nginx/access.log;\n"
         "    client_body_temp_path /var/lib/nginx/body;\n"
         "    proxy_temp_path /var/lib/nginx/proxy;\n"

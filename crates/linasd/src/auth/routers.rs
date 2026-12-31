@@ -4,7 +4,9 @@ use super::*;
 use axum::{Router, routing::{delete, get, patch, post, put}};
 use crate::AppState;
 
-pub(super) fn core_router() -> Router<AppState> {
+/// `internal_token` 为媒体桥接接口（`/api/v1/internal/media/*`）的共享密钥，由 `init_app`
+/// 在启动时从磁盘加载；此处注入到路由层，缺失时媒体桥接路由直接拒绝请求。
+pub(super) fn core_router(internal_token: String) -> Router<AppState> {
     Router::<AppState>::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/openapi.json", get(crate::p5::openapi_spec))
@@ -1162,7 +1164,7 @@ pub(super) fn core_router() -> Router<AppState> {
             post(crate::storage_ext::unmount_remote),
         )
         .merge(crate::media_dlna::router())
-        .merge(crate::media_bridge::router(internal_token.clone()))
+        .merge(crate::media_bridge::router(internal_token))
         .route("/api/v1/iscsi/summary", get(crate::iscsi::summary))
         .route(
             "/api/v1/iscsi/targets",
