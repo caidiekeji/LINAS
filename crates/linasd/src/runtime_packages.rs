@@ -165,7 +165,7 @@ fn package_view(pkg: &Value, repo: &Path, installed: &[Value]) -> Value {
             if preinstalled_path(id).is_some() { Value::String(version.to_string()) } else { Value::Null }
         } else { json!(installed_version) },
         "install_path": installed_rec.map(|r| r["install_path"].clone())
-            .or_else(|| preinstalled_path(id).map(Value::String))
+            .or_else(|| preinstalled_path(id).map(|p| Value::String(p.to_string())))
             .unwrap_or(Value::Null),
         "service": pkg["service"].as_str(),
         "restart_required": pkg["restart_required"].as_bool().unwrap_or(false),
