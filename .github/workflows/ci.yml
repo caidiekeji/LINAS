@@ -66,13 +66,25 @@ jobs:
           cargo test -p linasd-priv --locked
           cargo test -p linasd --lib --locked
 
+      - name: Build linasd test binaries
+        run: cargo test -p linasd --locked --tests --no-run
+
       - name: Run linasd integration tests (API, auth, storage, security, private-bus)
         run: |
-          cargo test -p linasd --locked --no-fail-fast \
-            --test account_profile --test audit_chain --test auth_flow --test groups_api \
-            --test media_apps --test nas_api --test passkeys_mfa --test posix_identity \
-            --test prd_backend --test prd_ops --test security_adversarial --test system_identity \
-            --test system_ntp --test system_timezone --test users_api
+          set -uo pipefail
+          failed=0
+          for t in account_profile audit_chain auth_flow groups_api media_apps nas_api passkeys_mfa posix_identity prd_backend prd_ops security_adversarial system_identity system_ntp system_timezone users_api; do
+            echo "::group::integration test: $t"
+            if timeout 240 cargo test -p linasd --locked --test "$t"; then
+              echo "PASS $t"
+            else
+              code=$?
+              echo "::error title=integration test $t::exit=$code (124=timeout)"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $failed
 
       - name: Build release binaries
         run: cargo build --release --locked -p linasd -p linasd-priv
