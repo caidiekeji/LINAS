@@ -839,6 +839,20 @@ async fn auth_policy_fixed_fields_version_reverify_and_recent_mfa() {
     assert_eq!(get.body["policy"]["owner_local_unlock"], true);
     assert_eq!(get.headers.get(header::ETAG).unwrap(), "\"1\"");
 
+    // 账户已启用 MFA 后，修改认证策略属于敏感操作：实现要求 15 分钟内完成二次验证，
+    // 否则返回 403 LINAS-POLICY-DENIED（reverify_required）。这里先完成一次密码二次验证，
+    // 后面的用例再单独验证“验证过期后会被拒绝”的路径。
+    let verified_now = send(
+        &t.app,
+        Method::POST,
+        "/api/v1/auth/reverify",
+        Some(&cookie),
+        Some(json!({"password": OWNER_PASS})),
+    )
+    .await;
+    assert_eq!(verified_now.status, StatusCode::OK, "{}", verified_now.body);
+    assert_eq!(verified_now.body["verified"], true);
+
     let mut fixed = policy_body();
     fixed["owner_local_unlock"] = json!(false);
     let denied = send_with_headers(

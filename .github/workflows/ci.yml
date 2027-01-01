@@ -13,7 +13,11 @@ permissions:
 jobs:
   gates-and-build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      # CI runner 只有 2 vCPU：并行集成测试会反复做 Argon2id 哈希（生产参数 64 MiB/次），
+      # 导致 CPU 与内存饱和、用例表现为“卡住”。仅在 CI 使用低成本参数，生产强度不变。
+      LINAS_TEST_ARGON2_LOW_COST: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -75,7 +79,10 @@ jobs:
           failed=0
           for t in account_profile audit_chain auth_flow groups_api media_apps nas_api passkeys_mfa posix_identity prd_backend prd_ops security_adversarial system_identity system_ntp system_timezone users_api; do
             echo "::group::integration test: $t"
-            if timeout 240 cargo test -p linasd --locked --test "$t"; then
+            # --nocapture：单个用例超时被 SIGTERM 杀死时也能保留已发生的断言输出，便于定位。
+            # --test-threads=2：每个用例都会启动完整应用实例（迁移 + 后台任务 + SQLite），
+            # 并行度过高会互相争抢 CPU 与连接池，表现为用例长时间无响应。
+            if timeout 420 cargo test -p linasd --locked --test "$t" -- --test-threads=2 --nocapture; then
               echo "PASS $t"
             else
               code=$?

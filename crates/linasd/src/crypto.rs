@@ -115,7 +115,18 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn argon2() -> Argon2<'static> {
-    let params = Params::new(64 * 1024, 3, 2, Some(32)).expect("valid Argon2id params");
+    // 集成测试并行启动多个完整应用实例，每个实例会反复做密码哈希。
+    // 生产参数（64 MiB / 3 轮）在 2 vCPU CI runner 上会造成 CPU 与内存饱和，表现为用例“卡住”。
+    // 仅当显式设置 LINAS_TEST_ARGON2_LOW_COST=1 时降到低成本参数（仅 CI/本地测试使用，
+    // 绝不可在生产环境设置）；哈希与校验共用同一套参数，PHC 串自带参数可跨环境校验。
+    let low_cost = std::env::var("LINAS_TEST_ARGON2_LOW_COST")
+        .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let params = if low_cost {
+        Params::new(8 * 1024, 1, 1, Some(32)).expect("valid Argon2id params")
+    } else {
+        Params::new(64 * 1024, 3, 2, Some(32)).expect("valid Argon2id params")
+    };
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
 }
 
