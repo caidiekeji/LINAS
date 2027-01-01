@@ -87,8 +87,17 @@ struct Perf {
 struct Baseline {
     #[serde(default)]
     tolerance_ratio: f64,
+    /// 漂移判定的绝对下限（毫秒）。控制面读接口在 CI runner 上实测只有 0–60ms，
+    /// 纯倍率阈值会紧到必然误报；加上绝对下限后，仍能抓住"从 30ms 劣化到 500ms"
+    /// 这类真实回归，又不会被毫秒级噪声打穿。
+    #[serde(default = "default_min_slack_ms")]
+    min_slack_ms: u64,
     #[serde(default)]
     steps: BTreeMap<String, u64>,
+}
+
+fn default_min_slack_ms() -> u64 {
+    250
 }
 
 fn manifest() -> Manifest {
@@ -485,13 +494,14 @@ async fn core_user_journeys() {
             };
             for r in &perf {
                 if let Some(base) = b.steps.get(&r.key) {
-                    let limit = (*base as f64 * ratio) as u128;
+                    let slack = b.min_slack_ms as u128;
+                    let limit = ((*base as f64 * ratio) as u128).max(*base as u128 + slack);
                     if r.ms > limit {
                         failures.push(Failure {
                             scope: format!("perf-drift/{}", r.key),
                             detail: format!(
-                                "{} {} 耗时 {}ms，超过基线 {}ms 的 {:.1} 倍（{}ms）",
-                                r.op, r.path, r.ms, base, ratio, limit
+                                "{} {} 耗时 {}ms，超过基线 {}ms 的 {:.1} 倍与 {}ms 绝对下限中的较大者（{}ms）",
+                                r.op, r.path, r.ms, base, ratio, slack, limit
                             ),
                         });
                     }
@@ -508,6 +518,7 @@ async fn core_user_journeys() {
             "version": 1,
             "updated_at": chrono::Utc::now().to_rfc3339(),
             "tolerance_ratio": 4.0,
+            "min_slack_ms": default_min_slack_ms(),
             "steps": steps,
         });
         if let Err(e) = std::fs::write(baseline_path, format!("{}\n", pretty(&out))) {
@@ -573,11 +584,12 @@ fn check_invariants(ctx: &Ctx, degraded: &[String], failures: &mut Vec<Failure>)
     };
 
     // J01：装机后属主存在，登录拿到的是属主会话
+    // account/profile 与 auth/me 都把用户信息嵌在 "user" 对象里。
     let profile = ctx.resp("account_profile");
     fail(
         failures,
         "owner_profile",
-        profile["username"].as_str() == Some(OWNER_USER),
+        profile["user"]["username"].as_str() == Some(OWNER_USER),
         format!("account/profile 用户名应为 {OWNER_USER}，实际 {profile}"),
     );
 
@@ -607,7 +619,7 @@ fn check_invariants(ctx: &Ctx, degraded: &[String], failures: &mut Vec<Failure>)
     fail(
         failures,
         "me_after_mfa",
-        me["username"].as_str() == Some(OWNER_USER),
+        me["user"]["username"].as_str() == Some(OWNER_USER),
         format!("MFA 验证后 auth/me 应为属主，实际 {me}"),
     );
 

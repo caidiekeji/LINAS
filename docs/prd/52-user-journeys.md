@@ -51,9 +51,9 @@
 | --- | --- |
 | Q-01 | 性能预算写在旅程清单的 `perf.budget_ms` 里，与旅程步骤同源、可评审；不把阈值散落在测试代码中 |
 | Q-02 | 硬预算门禁在所有环境生效：实测耗时超过 `budget_ms` 即失败。预算分档：单集合读 1200ms、聚合读 2000ms、写 2500ms；预算不得低于 200ms（共享 runner 抖动） |
-| Q-03 | 漂移基线记录在 `crates/linasd/tests/journey_perf_baseline.json`，键为 `{旅程}/{op}`，由 `LINAS_UPDATE_PERF_BASELINE=1` 显式重写 |
+| Q-03 | 漂移基线记录在 `crates/linasd/tests/journey_perf_baseline.json`，键为 `{旅程}/{op}`，由 `LINAS_UPDATE_PERF_BASELINE=1` 显式重写；基线来自 CI runner 实测采样（当前 30 个采样，0–63ms） |
 | Q-04 | 漂移检查只在本地执行（检测到 `CI` 环境变量即跳过）：CI runner 为 2 vCPU 共享资源，噪声大，比对基线只会产生假失败 |
-| Q-05 | 漂移容忍倍率为基线文件中的 `tolerance_ratio`，默认 4.0；超过 `基线 × 倍率` 判为漂移 |
+| Q-05 | 漂移容忍倍率为基线文件中的 `tolerance_ratio`，默认 4.0；判定阈值为 `max(基线 × 倍率, 基线 + min_slack_ms)`，`min_slack_ms` 默认 250。绝对下限是必需的：控制面读接口在 CI runner 上实测仅 0–63ms，纯倍率阈值（如 63ms → 252ms）紧到必然在开发机上误报；加上绝对下限后，"30ms 劣化到 500ms"这类真实回归仍会被抓住 |
 | Q-06 | 性能门禁只覆盖控制面数据库路径；依赖外部系统（D-Bus 特权代理、Docker、真实存储）的步骤不设预算，避免把环境就绪度记成产品性能 |
 | Q-07 | 性能门禁不替代功能门禁：步骤先判状态码，再判耗时，两者互不替代 |
 | Q-08 | 预算与基线的调整必须与实际改动同一次提交说明；不得为了让门禁变绿而单独放宽预算 |
