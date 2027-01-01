@@ -19,6 +19,7 @@ use linasd::{
     media_bridge::INTERNAL_TOKEN_HEADER,
 };
 use serde_json::{Value, json};
+use sqlx::Row;
 use tower::ServiceExt;
 
 static TOKEN_FILE_INIT: Once = Once::new();
@@ -256,13 +257,10 @@ async fn drain_scans(state: &MediaAppState) {
             .await
             .unwrap();
         let (attempts, max_attempts) = match row {
-            Some(r) => {
-                use sqlx::Row;
-                (
-                    r.try_get::<i64, _>("attempts").unwrap_or(1),
-                    r.try_get::<i64, _>("max_attempts").unwrap_or(1),
-                )
-            }
+            Some(r) => (
+                r.try_get::<i64, _>("attempts").unwrap_or(1),
+                r.try_get::<i64, _>("max_attempts").unwrap_or(1),
+            ),
             None => (1, 1),
         };
         media::finish_scan_job(
@@ -444,7 +442,8 @@ async fn apps_share_nas_identity_sessions_and_keep_media_indexes_separate() {
         )
         .await
         .status,
-        StatusCode::OK
+        // 主 NAS 登出返回 204 No Content 并清除会话 Cookie（无响应体）。
+        StatusCode::NO_CONTENT
     );
     for app in [&cinema.0, &photos.0, &music.0, &nas.router] {
         assert_eq!(
@@ -504,7 +503,9 @@ async fn apps_enforce_nas_account_lifecycle_and_fail_closed_without_linasd() {
         )
         .await
         .status,
-        StatusCode::METHOD_NOT_ALLOWED
+        // 影音子应用不暴露用户删除路由：用户生命周期统一由主 NAS 管理，
+        // 未注册的 DELETE 路径返回 404（不泄露用户是否存在）。
+        StatusCode::NOT_FOUND
     );
 
     let dlna_put = call(
@@ -705,14 +706,50 @@ async fn photos_album_shares_use_real_nas_users_and_groups_and_music_playlists_w
         .status,
         StatusCode::CREATED
     );
+    let bob_albums = get(&photos.0, "/api/v1/media/albums", &bob_cookie).await;
+    // 诊断用：直接读取影音子应用库中的相册与共享行，定位可见性偏差来源。
+    let db_pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}?mode=ro",
+        root.join("apps/photos/app.db").display()
+    ))
+    .await
+    .unwrap();
+    let share_rows: Vec<String> = sqlx::query(
+        "SELECT album_id || '|' || subject_type || '|' || subject_id || '|' || permission FROM media_album_shares",
+    )
+    .fetch_all(&db_pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.get::<String, _>(0))
+    .collect();
+    let album_rows: Vec<String> = sqlx::query("SELECT id || '|' || owner_id FROM media_albums")
+        .fetch_all(&db_pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get::<String, _>(0))
+        .collect();
+    db_pool.close().await;
     assert_eq!(
-        get(&photos.0, "/api/v1/media/albums", &bob_cookie)
-            .await
-            .body["items"]
+        bob_albums.body["items"]
             .as_array()
             .unwrap()
             .len(),
-        1
+        1,
+        "bob must see the album shared to him: bob_id={} albums={} shares={} me={} db_albums={:?} db_shares={:?}",
+        bob_id,
+        bob_albums.body,
+        get(
+            &photos.0,
+            &format!("/api/v1/media/albums/{album_id}/shares"),
+            &alice_cookie
+        )
+        .await
+        .body,
+        get(&photos.0, "/api/v1/auth/me", &bob_cookie).await.body,
+        album_rows,
+        share_rows
     );
     assert_eq!(
         get(
