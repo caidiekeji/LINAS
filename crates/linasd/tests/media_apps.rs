@@ -707,37 +707,13 @@ async fn photos_album_shares_use_real_nas_users_and_groups_and_music_playlists_w
         StatusCode::CREATED
     );
     let bob_albums = get(&photos.0, "/api/v1/media/albums", &bob_cookie).await;
-    // 诊断用：直接读取影音子应用库中的相册与共享行，定位可见性偏差来源。
-    let db_pool = sqlx::SqlitePool::connect(&format!(
-        "sqlite://{}?mode=ro",
-        root.join("apps/photos/app.db").display()
-    ))
-    .await
-    .unwrap();
-    let share_rows: Vec<String> = sqlx::query(
-        "SELECT album_id || '|' || subject_type || '|' || subject_id || '|' || permission FROM media_album_shares",
-    )
-    .fetch_all(&db_pool)
-    .await
-    .unwrap()
-    .into_iter()
-    .map(|r| r.get::<String, _>(0))
-    .collect();
-    let album_rows: Vec<String> = sqlx::query("SELECT id || '|' || owner_id FROM media_albums")
-        .fetch_all(&db_pool)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| r.get::<String, _>(0))
-        .collect();
-    db_pool.close().await;
     assert_eq!(
         bob_albums.body["items"]
             .as_array()
             .unwrap()
             .len(),
         1,
-        "bob must see the album shared to him: bob_id={} albums={} shares={} me={} db_albums={:?} db_shares={:?}",
+        "bob must see the album shared to him: bob_id={} albums={} shares={} me={}",
         bob_id,
         bob_albums.body,
         get(
@@ -747,9 +723,7 @@ async fn photos_album_shares_use_real_nas_users_and_groups_and_music_playlists_w
         )
         .await
         .body,
-        get(&photos.0, "/api/v1/auth/me", &bob_cookie).await.body,
-        album_rows,
-        share_rows
+        get(&photos.0, "/api/v1/auth/me", &bob_cookie).await.body
     );
     assert_eq!(
         get(

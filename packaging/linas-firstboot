@@ -284,10 +284,20 @@ def ensure_boot_pool(state: dict) -> None:
         state["boot_pool"] = "not_auto_created"
 
 
+def ensure_docker_data_root() -> None:
+    # Docker 引擎随系统镜像离线内置，data-root 位于持久化数据分区（见 packaging/docker/daemon.json）。
+    # 首次启动时按 Docker 期望的属主与权限预建目录，避免 dockerd 在运行时创建失败。
+    root = Path("/system-data/docker")
+    root.mkdir(parents=True, exist_ok=True)
+    os.chown(root, 0, 0)
+    os.chmod(root, 0o711)
+
+
 def main() -> int:
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin:" + os.environ.get("PATH", "")
     # /system-data is mounted by fstab before this unit runs.
     Path("/system-data").mkdir(parents=True, exist_ok=True)
+    ensure_docker_data_root()
     state: dict = {
         "version": 1,
         "first_run_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

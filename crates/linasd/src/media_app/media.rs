@@ -1621,14 +1621,18 @@ async fn album_permission(
     if ctx.is_admin || owner == ctx.user.id {
         return Ok(Some(owner));
     }
-    let perm = if need_edit { "edit" } else { "view" };
+    // 权限蕴含关系：edit 共享者天然具备 view 能力；仅当需要编辑权限时才要求 permission='edit'。
+    let perm_clause = if need_edit {
+        "s.permission = 'edit'"
+    } else {
+        "(s.permission = 'view' OR s.permission = 'edit')"
+    };
     let group_sql = group_in_clause(&ctx.group_ids);
     let sql = format!(
-        "SELECT COUNT(1) FROM media_album_shares s WHERE s.album_id = ? AND s.permission = ? AND ((s.subject_type = 'user' AND s.subject_id = ?) OR (s.subject_type = 'group' AND s.subject_id IN ({group_sql})))"
+        "SELECT COUNT(1) FROM media_album_shares s WHERE s.album_id = ? AND {perm_clause} AND ((s.subject_type = 'user' AND s.subject_id = ?) OR (s.subject_type = 'group' AND s.subject_id IN ({group_sql})))"
     );
     let mut q = sqlx::query_scalar::<_, i64>(&sql)
         .bind(id)
-        .bind(perm)
         .bind(&ctx.user.id);
     for g in group_in_clause_vec(&ctx.group_ids) {
         q = q.bind(g);
@@ -1655,25 +1659,19 @@ async fn album_can_view(
 }
 
 async fn album_write(state: &AppState, ctx: &AuthContext, id: &str, trace: &str) -> ApiResult<()> {
+    // album_permission(need_edit=true) 只在「属主本人 / 主 NAS 管理员 / 持有 edit 共享」时返回 Some。
     let owner = album_permission(state, ctx, id, true, trace)
         .await?
         .ok_or_else(|| nf(trace, "相册"))?;
-    if ctx.is_admin || owner == ctx.user.id || (!owner.is_empty()) {
-        // album_permission(need_edit=true) 已过滤非 edit 授权；但公共无属主相册仍只允许管理员修改。
-        if owner.is_empty() && !ctx.is_admin {
-            return Err(ApiError::forbidden(
-                trace,
-                "LINAS-APP-AUTHZ-001",
-                "无权修改该公共相册",
-            ));
-        }
-        return Ok(());
+    // 公共无属主相册（owner 为空）仍只允许管理员修改。
+    if owner.is_empty() && !ctx.is_admin {
+        return Err(ApiError::forbidden(
+            trace,
+            "LINAS-APP-AUTHZ-001",
+            "无权修改该公共相册",
+        ));
     }
-    Err(ApiError::forbidden(
-        trace,
-        "LINAS-APP-AUTHZ-001",
-        "无权修改该相册",
-    ))
+    Ok(())
 }
 
 pub async fn list_albums(
