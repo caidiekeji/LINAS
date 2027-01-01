@@ -32,7 +32,7 @@
 | 应用模板 | 模板仅 5 个（Jellyfin/Nextcloud/Immich/Vaultwarden/Home Assistant） | 新增 qBittorrent、AList、Transmission、Syncthing，共 9 个内置模板；均通过 Compose 安全策略（不挂 Docker Socket、不 privileged、不挂敏感宿主路径） | 已实现并同步 |
 | 在线更新体验 | 自动检查只提示、不自动下载 | 新增 `auto_download` 配置：发现新版本后可后台预下载并校验到数据分区，不写槽、不重启；安装仍需管理员确认 | 已实现；全量压缩镜像策略保持（O-14） |
 | 操作体验 | 多处原始 JSON 弹窗与浏览器原生对话框 | 全部原始 JSON 编辑表单替换为字段化表单、动态行编辑、键值行或勾选列表（账户偏好、LDAP/AD、SSO、SSH、Syslog、UPS、磁盘电源、外接自动挂载、计划任务、认证策略、云端远端/任务、同步文件夹、PC 备份、K8s、Seek、SMB/NFS/WebDAV 参数、反向代理请求头、应用策略/治理/下载策略、VM 网卡/磁盘/PCI、风扇曲线）；原生 `confirm`/`prompt`/`alert` 全部替换为站内模态框 `uiConfirm`/`uiPrompt`；外接存储改为按挂载点行内开关，修复原 UI 调用不存在的 GET `/storage/external/auto-mount` 与 PUT 请求体不符问题；修复偏好 PUT 请求体形状与 SSO 列表域名字段展示 | 已完成前端替换并通过语法检查；尚未做真实浏览器端到端验收 |
-| 端到端回归门禁 | 仅有分用例集成测试（15 个测试文件），无"用户链路"级门禁与性能基线 | 新增 `52-user-journeys.md`：10 条核心用户旅程（J-01..J-10）由 `crates/linasd/tests/journeys_manifest.json` 单一事实源驱动，`crates/linasd/tests/user_journeys.rs` 在一个应用实例内跑完全部旅程并断言跨旅程不变量；清单内 `perf.budget_ms` 构成性能硬预算门禁（Q-01..Q-08）；CI 新增独立作业 `core-user-journeys` | 已实现并同步 J-01..J-10、Q-01..Q-08；浏览器 UI 自动化仍缺（见 §5 第 10 条） |
+| 端到端回归门禁 | 仅有分用例集成测试（15 个测试文件），无"用户链路"级门禁与性能基线 | 新增 `52-user-journeys.md`：10 条核心用户旅程（J-01..J-10）由 `crates/linasd/tests/journeys_manifest.json` 单一事实源驱动，`crates/linasd/tests/user_journeys.rs` 在一个应用实例内跑完全部旅程并断言跨旅程不变量；清单内 `perf.budget_ms` 构成性能硬预算门禁（Q-01..Q-08）；CI 新增独立作业 `core-user-journeys` | 已实现并同步 J-01..J-10、Q-01..Q-08；已实测转绿（43 步全过，2.61s）；浏览器 UI 自动化仍缺（见 §5 第 10 条） |
 | CI 作业编排 | 单一 `gates-and-build` 作业串行执行全部质量门禁：静态门禁 → clippy → 单元测试 → 15 个集成测试（每例 420s 上限）→ 旅程门禁 → 发布构建 | 拆成 3 类作业：`gates-and-build`（静态门禁、clippy、单元测试、发布构建、产物上传，60 分钟上限）、`integration-tests`（5 个分片并行，每片 3 个集成用例，60 分钟上限）、`core-user-journeys`（旅程与性能门禁独立作业，45 分钟上限） | 已实现；实测串行执行 15 个集成用例耗时超过 25 分钟，最坏 15 × 420s 已超过原 90 分钟作业上限，会导致旅程门禁被饿死；分片后单片最坏约 35 分钟，且用例清单仍只有脚本内一处 |
 | 集成测试运行时 | 16 个集成测试文件用默认 `#[tokio::test]`（current_thread 单线程运行时），与生产 `linasd` 的 `#[tokio::main]`（多线程运行时）不一致 | 全部改为 `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`，与生产运行时语义对齐 | 已实现；单线程运行时下一次阻塞调用会冻结整个被测应用，连 tokio 计时器都停摆，`tokio::time::timeout` 永不触发，"一次外部调用慢"被放大为"测试永久挂死"。实测：改造后 `audit_chain`、`auth_flow`、`posix_identity` 由超时转为通过（`posix_identity` 单用例 272s 转为通过） |
 | 特权代理调用快速失败 | 特权代理 `linasd-priv` 的每次 D-Bus 调用各自等满自身超时（POSIX 同步 90s、通用调用 45s），调用方普遍是"连续多次调用"（建用户要同步身份、改口令、收敛组，各一次）。宿主未部署特权代理时三段串行即 270s，单个 HTTP 请求被外部依赖的缺失放大成分钟级阻塞 | `nas_common` 增加"代理不可用"快速失败窗口：调用因不可用/超时失败后进入 300s 冷却，窗口内的后续调用立即返回不可用，任一次成功即解除；POSIX 同步单次超时由 90s 降到 45s | 已实现；把"外部依赖缺失"从分钟级阻塞压到单次超时（实测用例 270s → 45s），且不改变特权代理健康时的行为 |
@@ -68,7 +68,7 @@
 8. **i18n 未完成**：O-08 要求中英文资源，实际以中文硬编码为主。
 9. **系统盘物理损坏恢复**：A/B 只防升级失败，不防系统盘硬件损坏；多盘系统冗余/恢复介质制作器仍未实现（O-09/O-13）。
 10. **操作体验遗留**：全量原始 JSON 编辑表单及浏览器原生 `confirm`/`prompt`/`alert` 已清理；仍存在只读 JSON 诊断折叠（`PRE` 组件，仅用于查看日志/属性/事件详情）和由后端路径校验决定的手填服务器绝对路径字段（后续可增加目录选择器）；尚无浏览器自动化回归测试。控制面 API 层面已有 10 条核心用户旅程端到端门禁（`52-user-journeys.md`，J-01..J-10），但它不覆盖浏览器 DOM 与前端渲染，UI 自动化仍缺。
-11. **3 个集成用例仍可能在部分 CI runner 上超时（未完全闭环）**：经多线程运行时改造，15 个集成二进制中已有 3 个（`audit_chain`、`auth_flow`、`posix_identity`）由超时转为通过；仍会超时的是 `passkeys_mfa`（`totp_disable_blocked_when_policy_requires_mfa_without_other_factor`）、`prd_ops`（`a92_mute_keeps_state_disable_auto_resolves_and_duration_applies`）、`security_adversarial`（`worm_blocks_dataset_and_pool_deletion`）。已定位的机制：`posix_identity` 单用例耗时 272s 恰为 **3 × 90s**，即三次特权代理调用各自等满 90s 超时（宿主无 `linasd-priv`）；且**是否超时取决于 runner 上系统总线是否可用**——同一提交在部分 runner 上 `posix_identity` 3 个用例 272s 通过、在另一些 runner 上直接超时，故表现是间歇性的。已做处置：① 全部集成测试改多线程运行时；② 集成测试拆 5 片并行、旅程门禁独立作业；③ `nas_common` 增加特权代理快速失败窗口、POSIX 同步超时降到 45s；④ 旅程执行器单步 120s 上限。**未闭环部分**：需下一轮 CI 实证剩余 3 个二进制是否全部转绿；若仍有超时，需把"系统总线可用性"从环境变量改为显式配置（测试环境固定禁用系统总线探测），消除 runner 间差异。
+11. **集成用例超时已闭环（2027-01-01 验证）**：此前 15 个集成二进制中 5 个在 CI 上超时（`audit_chain`、`auth_flow`、`passkeys_mfa`、`prd_ops`、`security_adversarial`），表现为 Rust 测试框架只报一次 "has been running for over 60 seconds" 且 `tokio::time::timeout` 从不触发——说明**计时器被阻塞**：单线程运行时下一次阻塞调用即冻结整个被测应用。定位到的量化机制：`posix_identity` 单用例耗时 272s 恰为 **3 × 90s**，即三次特权代理调用各自等满 90s 超时（宿主无 `linasd-priv`）；且**是否超时取决于 runner 上系统总线是否可用**，因此表现为间歇性失败。处置：① 全部集成测试改为多线程运行时（与生产 `#[tokio::main]` 对齐）；② 集成测试拆 5 片并行、旅程门禁独立作业；③ `nas_common` 增加特权代理"不可用快速失败"窗口、POSIX 同步单次超时降到 45s；④ 旅程执行器单步 120s 上限。**验证结果（提交 b3a7e93）**：CI Build 全绿，7 个作业全部 success，墙钟 10 分钟（原 41 分钟且失败），15 个集成二进制全部通过，核心用户旅程门禁 43 步全过（2.61s）。
 
 ## 6. 本轮验证记录（v1.1）
 
@@ -85,6 +85,15 @@
 - 逐项核对后端请求结构：偏好 PUT 为扁平对象；目录测试返回 `result`；外接存储列表返回 `devices/mounts` 且自动挂载仅 PUT；SSO `allowed_domains` 为字符串；VM 宿主桥为 `{bridges:[]}`；下载/应用策略与权限字段范围按 `crates/linasd/src/p4.rs`、`storage_ext.rs`、`p4.rs` VM 校验实现。
 - 无头 Chromium 冒烟（API 使用 Mock）：20 个新表单弹窗全部可打开并提交，校验了 29 个写请求的请求体字段；`uiPrompt` 提交/取消与 `uiConfirm` 确认/取消均正确 resolve；83 个已注册页面全部渲染无模板异常。
 - 未执行：真实后端联调与硬件/Libvirt 外设验收（当前云主机未运行完整 LINAS 服务与真实存储/UPS/虚拟机环境）。
+
+## 6.2 本轮验证（核心用户旅程门禁与 CI 编排，2027-01-01）
+
+- 核心用户旅程门禁首次真正执行并转绿：提交 b3a7e93 的 `core user journeys and performance baseline gate` 作业 success，10 条旅程 / 43 步执行 / 1 步降级（J05 `files_mkdir` 命中 `LINAS-DEP-001`，宿主无 `linasd-priv`，属设计内降级）/ 30 个性能采样，耗时 2.61s。
+- 性能硬预算全部满足：最大采样 55ms（`J01/dashboard`，预算 2000ms），其余均在 0–4ms 区间（预算 1200–2500ms）。
+- 性能漂移基线 `crates/linasd/tests/journey_perf_baseline.json` 取自 CI runner 实测 30 个采样，漂移阈值 `max(基线 × 4.0, 基线 + 250ms)`。
+- CI Build 全绿：7 个作业（`gates-and-build` + 5 个集成分片 + 独立旅程门禁）全部 success，墙钟 10 分钟；此前为 41 分钟且失败。
+- `latest` Release 滚动发布验证：14 个资产全部为当前版本，旧版本安装介质被清理；上传成功后再清理的顺序保证发布失败时不会留下无介质的 Release。
+- 前端交付复核：`--glass-rim`（1px 白边）与 `--glass-gloss`（白色内阴影 + 顶部高光）令牌已落地到面板/窗口/小组件/Dock；Dock 背景为深色渐变（`--dock-rgb: 24,34,46`）无白底；DDNS 厂商以阿里云 DNS、腾讯云 DNSPod 优先并做了中文字段适配；网络设置已拆为网络接口/防火墙/端口转发/反向代理/WireGuard/TLS 证书 6 个独立子页。
 
 ## 7. 维护规则
 
