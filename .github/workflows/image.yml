@@ -236,28 +236,6 @@ jobs:
             echo "missing update bundle assets in ${BUNDLE}" >&2
             exit 1
           fi
-          # latest 标签是滚动发布：先清理旧版本的安装介质与镜像资产，避免 Release 无限膨胀
-          # （每个版本约 3.7 GiB）。当前版本的资产一律保留。
-          # 注意：不能用 `gh release view | while read` 管道——Release 尚不存在时 gh 退出码非 0，
-          # 在 pipefail + set -e 下会让整个发布步骤中止。先取到变量再逐项处理。
-          if [ "${GITHUB_REF_TYPE}" != "tag" ] && [ -n "${VERSION}" ]; then
-            STALE_ASSETS="$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null || true)"
-            if [ -n "${STALE_ASSETS}" ]; then
-              while read -r name; do
-                [ -n "$name" ] || continue
-                case "$name" in
-                  *"-amd64-installer.iso"|*"-amd64-installer.iso.gz"|*"-amd64-installer.iso.part"*|\
-                  *"-amd64-minimal-16g.img.gz"|*"-amd64-minimal-16g.img.sha256"|*"-amd64-minimal-16g.img.gz.sha256"|\
-                  *"-amd64-minimal-16g.manifest.txt"|*"-amd64-installer.iso.sha256"|*"-amd64-installer.iso.gz.sha256"|\
-                  linas-a-*.efi|linas-b-*.efi|linas-rootfs-*.ext4.zst)
-                    case "$name" in
-                      *"${VERSION}"*) ;; # 当前版本保留
-                      *) echo "removing stale release asset: ${name}"; gh release delete-asset "$TAG" "$name" --yes || true ;;
-                    esac ;;
-                esac
-              done <<< "${STALE_ASSETS}"
-            fi
-          fi
           # 镜像构建不设 2 GiB 上限；GitHub Release 上传接口有单资产 2 GiB 平台硬限制。
           # 超限时仅改变分发形态：整份 ISO gzip（解压即完整原始 ISO）+ 原始 ISO 分卷；
           # ISO 内 LIVE.IMG 始终保持未压缩 ext4，安装器无需解压逻辑。
@@ -306,3 +284,28 @@ jobs:
             "${ISO_RELEASE_ASSETS[@]}" \
             "${IMG}.img.gz" "${IMG}.img.gz.sha256" "${IMG}.img.sha256" "${IMG}.manifest.txt" \
             "${UPDATE_ASSETS[@]}"
+
+          # latest 标签是滚动发布：上传成功后再清理旧版本的安装介质与镜像资产，
+          # 避免 Release 无限膨胀（每个版本约 3.7 GiB）。当前版本的资产一律保留。
+          # 必须放在上传之后：若先清理后上传，上传一旦失败，latest 就会只剩 manifest
+          # 而没有任何可下载的安装介质，用户侧等于发布中断。
+          # 注意：不能用 `gh release view | while read` 管道——Release 尚不存在时 gh 退出码非 0，
+          # 在 pipefail + set -e 下会让整个发布步骤中止。先取到变量再逐项处理。
+          if [ "${GITHUB_REF_TYPE}" != "tag" ] && [ -n "${VERSION}" ]; then
+            STALE_ASSETS="$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+            if [ -n "${STALE_ASSETS}" ]; then
+              while read -r name; do
+                [ -n "$name" ] || continue
+                case "$name" in
+                  *"-amd64-installer.iso"|*"-amd64-installer.iso.gz"|*"-amd64-installer.iso.part"*|\
+                  *"-amd64-minimal-16g.img.gz"|*"-amd64-minimal-16g.img.sha256"|*"-amd64-minimal-16g.img.gz.sha256"|\
+                  *"-amd64-minimal-16g.manifest.txt"|*"-amd64-installer.iso.sha256"|*"-amd64-installer.iso.gz.sha256"|\
+                  linas-a-*.efi|linas-b-*.efi|linas-rootfs-*.ext4.zst)
+                    case "$name" in
+                      *"${VERSION}"*) ;; # 当前版本保留
+                      *) echo "removing stale release asset: ${name}"; gh release delete-asset "$TAG" "$name" --yes || true ;;
+                    esac ;;
+                esac
+              done <<< "${STALE_ASSETS}"
+            fi
+          fi

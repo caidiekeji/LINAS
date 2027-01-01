@@ -391,7 +391,12 @@ async fn core_user_journeys() {
                 .unwrap_or(false);
             if allow_degrade {
                 skip_rest = true;
-                degraded.push(format!("{}/{} ({code})", journey.id, step.op));
+                degraded.push(format!(
+                    "{}/{} ({})",
+                    journey.id,
+                    step.op,
+                    code.unwrap_or("unknown")
+                ));
                 continue;
             }
 
@@ -430,7 +435,7 @@ async fn core_user_journeys() {
 
     // ---- 性能硬预算（清单驱动，任何环境都生效）----
     for r in &perf {
-        if r.ms > r.budget_ms {
+        if r.ms > r.budget_ms as u128 {
             failures.push(Failure {
                 scope: format!("perf/{}", r.key),
                 detail: format!(
@@ -525,16 +530,18 @@ fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
+/// 记一条不变量失败。用普通函数而不是闭包，避免闭包捕获 `&mut Vec` 带来的借用歧义。
+fn fail(failures: &mut Vec<Failure>, name: &str, cond: bool, detail: String) {
+    if !cond {
+        failures.push(Failure {
+            scope: format!("invariant/{name}"),
+            detail,
+        });
+    }
+}
+
 /// 跨旅程不变量：旅程之间的状态传递必须真的成立。
 fn check_invariants(ctx: &Ctx, degraded: &[String], failures: &mut Vec<Failure>) {
-    let mut check = |name: &str, cond: bool, detail: String| {
-        if !cond {
-            failures.push(Failure {
-                scope: format!("invariant/{name}"),
-                detail,
-            });
-        }
-    };
     let journey_degraded = |id: &str| {
         degraded
             .iter()
@@ -543,7 +550,8 @@ fn check_invariants(ctx: &Ctx, degraded: &[String], failures: &mut Vec<Failure>)
 
     // J01：装机后属主存在，登录拿到的是属主会话
     let profile = ctx.resp("account_profile");
-    check(
+    fail(
+        failures,
         "owner_profile",
         profile["username"].as_str() == Some(OWNER_USER),
         format!("account/profile 用户名应为 {OWNER_USER}，实际 {profile}"),
@@ -551,25 +559,29 @@ fn check_invariants(ctx: &Ctx, degraded: &[String], failures: &mut Vec<Failure>)
 
     // J02：开启 MFA 后，登录必须停在 mfa_required，验证后才拿到可用会话
     let pending = ctx.resp("login_mfa");
-    check(
+    fail(
+        failures,
         "mfa_required",
         pending["status"].as_str() == Some("mfa_required"),
         format!("开启 MFA 后登录应返回 mfa_required，实际 {pending}"),
     );
     let methods = pending["mfa_methods"].as_array().cloned().unwrap_or_default();
-    check(
+    fail(
+        failures,
         "mfa_methods",
         methods.iter().any(|m| m.as_str() == Some("totp")),
         format!("mfa_methods 应包含 totp，实际 {methods:?}"),
     );
     let verified = ctx.resp("mfa_verify");
-    check(
+    fail(
+        failures,
         "mfa_active",
         verified["status"].as_str() == Some("active"),
         format!("MFA 验证后状态应为 active，实际 {verified}"),
     );
     let me = ctx.resp("me");
-    check(
+    fail(
+        failures,
         "me_after_mfa",
         me["username"].as_str() == Some(OWNER_USER),
         format!("MFA 验证后 auth/me 应为属主，实际 {me}"),
@@ -578,7 +590,8 @@ fn check_invariants(ctx: &Ctx, degraded: &[String], failures: &mut Vec<Failure>)
     // J04：新建的用户与组必须出现在随后的列表里，停用后再恢复应回到 active
     let users = ctx.resp("users_list_after");
     let user_id = ctx.user_id.clone().unwrap_or_default();
-    check(
+    fail(
+        failures,
         "member_user_listed",
         users["items"]
             .as_array()
@@ -586,7 +599,8 @@ fn check_invariants(ctx: &Ctx, degraded: &[String], failures: &mut Vec<Failure>)
             .unwrap_or(false),
         format!("新建用户 {user_id} 应出现在 users 列表，实际 {users}"),
     );
-    check(
+    fail(
+        failures,
         "member_user_active",
         users["items"]
             .as_array()
@@ -603,7 +617,8 @@ fn check_invariants(ctx: &Ctx, degraded: &[String], failures: &mut Vec<Failure>)
     );
     let groups = ctx.resp("groups_list_after");
     let group_id = ctx.group_id.clone().unwrap_or_default();
-    check(
+    fail(
+        failures,
         "group_listed",
         groups["items"]
             .as_array()
@@ -616,13 +631,15 @@ fn check_invariants(ctx: &Ctx, degraded: &[String], failures: &mut Vec<Failure>)
     if !journey_degraded("J05") {
         let trash = ctx.resp("files_trash");
         let trash_items = trash["items"].as_array().cloned().unwrap_or_default();
-        check(
+        fail(
+            failures,
             "trash_has_item",
             !trash_items.is_empty(),
             format!("删除后回收站应有条目，实际 {trash}"),
         );
         let listed = ctx.resp("files_list");
-        check(
+        fail(
+            failures,
             "file_listed",
             listed["items"]
                 .as_array()
@@ -634,13 +651,15 @@ fn check_invariants(ctx: &Ctx, degraded: &[String], failures: &mut Vec<Failure>)
 
     // J10：审计哈希链必须完整——所有旅程产生的写操作都应留在链上
     let verify = ctx.resp("audit_verify");
-    check(
+    fail(
+        failures,
         "audit_chain_valid",
         verify["valid"].as_bool() == Some(true),
         format!("审计哈希链应完整，实际 {verify}"),
     );
     let audit = ctx.resp("audit_events");
-    check(
+    fail(
+        failures,
         "audit_not_empty",
         audit["items"]
             .as_array()
