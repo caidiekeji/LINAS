@@ -196,7 +196,7 @@ def strip_dev_symlinks(module_root: Path) -> None:
     """
     for name in ("build", "source"):
         link = module_root / name
-        if link.is_symlink() or link.exists():
+        if link.is_symlink():
             link.unlink()
 
 
@@ -219,6 +219,9 @@ def kernel_release(source_dir: Path) -> str:
 
 
 def package_modules(source_dir: Path, out_dir: Path, release: str, jobs: int) -> Path:
+    # make 在源码树目录作为 cwd 执行，INSTALL_MOD_PATH 必须是绝对路径，
+    # 否则相对 --out 会把模块装进源码树里的同名目录并导致打包找不到文件。
+    out_dir = Path(out_dir).resolve()
     staging = out_dir / "modules-staging"
     if staging.exists():
         shutil.rmtree(staging)
@@ -247,6 +250,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="并行编译线程数")
     ap.add_argument("--prepare-only", action="store_true", help="仅准备源码、应用补丁并生成 .config，不编译")
     args = ap.parse_args(argv)
+    args.out = args.out.resolve()
+    args.work_dir = args.work_dir.resolve()
 
     cfg = load_version_env()
     names = read_series()

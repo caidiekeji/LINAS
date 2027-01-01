@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "kernel"))
@@ -168,20 +171,59 @@ class KernelProjectStaticTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_package_modules_strips_build_symlinks(self):
+    def test_package_modules_resolves_relative_out_and_strips_links(self):
+        tmp = Path(tempfile.mkdtemp()).resolve()
+        old_cwd = os.getcwd()
+        try:
+            src = tmp / "src"
+            src.mkdir()
+            calls = []
+
+            def fake_run_cmd(cmd, cwd=None, env=None, check=True):
+                calls.append(list(cmd))
+                if "modules_install" in cmd:
+                    inst = Path(next(c.split("=", 1)[1] for c in cmd if c.startswith("INSTALL_MOD_PATH="))).resolve()
+                    rel = inst / "lib" / "modules" / "6.12.123-linas1"
+                    (rel / "kernel").mkdir(parents=True, exist_ok=True)
+                    (rel / "modules.dep").write_text("kernel/x.ko:\n", encoding="utf-8")
+                    (rel / "kernel" / "x.ko").write_bytes(b"ko")
+                    if os.name == "posix":
+                        (rel / "build").symlink_to("/tmp/linas-kernel-work/linux-6.12.123")
+                return subprocess.CompletedProcess(cmd, 0, "")
+            os.chdir(tmp)
+            with mock.patch.object(kb, "run_cmd", side_effect=fake_run_cmd), \
+                 mock.patch.object(kb.shutil, "which", return_value=None):
+                archive = kb.package_modules(src, Path("rel-out"), "6.12.123-linas1", 2)
+            install_cmd = next(c for c in calls if "modules_install" in c)
+            install_path = next(c for c in install_cmd if c.startswith("INSTALL_MOD_PATH=")).split("=", 1)[1]
+            self.assertTrue(Path(install_path).is_absolute(), install_path)
+            self.assertEqual(archive, tmp / "rel-out" / "modules-6.12.123-linas1.tar.gz")
+            self.assertTrue(archive.is_file())
+            with tarfile.open(archive) as tf:
+                names = tf.getnames()
+            self.assertIn("lib/modules/6.12.123-linas1/modules.dep", names)
+            self.assertNotIn("lib/modules/6.12.123-linas1/build", names)
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_strip_dev_symlinks_removes_build_and_source(self):
         if os.name != "posix":
             self.skipTest("符号链接测试仅在 POSIX 宿主执行")
-        tmp = Path(tempfile.mkdtemp())
+        tmp = Path(tempfile.mkdtemp()).resolve()
         try:
             mod_root = tmp / "lib" / "modules" / "6.12.123-linas1"
             mod_root.mkdir(parents=True)
             (mod_root / "modules.dep").write_text("", encoding="utf-8")
             (mod_root / "build").symlink_to("/tmp/linas-kernel-work/linux-6.12.123")
             (mod_root / "source").symlink_to("/tmp/linas-kernel-work/linux-6.12.123")
+            # 非符号链接的目录不得被误删
+            (mod_root / "kernel").mkdir()
             kb.strip_dev_symlinks(mod_root)
-            self.assertFalse((mod_root / "build").is_symlink())
-            self.assertFalse((mod_root / "source").is_symlink())
+            self.assertFalse((mod_root / "build").exists())
+            self.assertFalse((mod_root / "source").exists())
             self.assertTrue((mod_root / "modules.dep").is_file())
+            self.assertTrue((mod_root / "kernel").is_dir())
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
