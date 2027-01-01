@@ -161,7 +161,7 @@ async fn webdav_auth(
     (status, headers, body)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webdav_api_token_and_restore_protection() {
     let t = boot().await;
     let _ = owner_cookie(&t).await;
@@ -254,7 +254,7 @@ async fn webdav_api_token_and_restore_protection() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn immutable_audit_and_onboarding_and_snapshot_hold() {
     let t = boot().await;
     let (cookie, secret, step) = owner_cookie(&t).await;

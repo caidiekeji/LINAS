@@ -225,7 +225,7 @@ async fn insert_user(t: &TestApp, username: &str, role: &str, password: &str) ->
     id
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timezone_apply_time_query_and_dependency_failure() {
     let bus = PrivateBus::start();
     let priv_root = tempfile::tempdir().unwrap();

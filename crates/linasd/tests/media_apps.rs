@@ -277,7 +277,7 @@ async fn drain_scans(state: &MediaAppState) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apps_share_nas_identity_sessions_and_keep_media_indexes_separate() {
     let root_dir = tempfile::tempdir().unwrap();
     let root = root_dir.path();
@@ -453,7 +453,7 @@ async fn apps_share_nas_identity_sessions_and_keep_media_indexes_separate() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apps_enforce_nas_account_lifecycle_and_fail_closed_without_linasd() {
     let root_dir = tempfile::tempdir().unwrap();
     let root = root_dir.path();
@@ -599,7 +599,7 @@ async fn apps_enforce_nas_account_lifecycle_and_fail_closed_without_linasd() {
     assert_eq!(orphan_me.status, StatusCode::UNAUTHORIZED);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn photos_album_shares_use_real_nas_users_and_groups_and_music_playlists_work() {
     let root_dir = tempfile::tempdir().unwrap();
     let root = root_dir.path();

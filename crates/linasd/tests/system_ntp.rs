@@ -363,7 +363,7 @@ async fn setup_ntp_bed() -> NtpTestBed {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ntp_defaults_validation_and_optimistic_lock() {
     let bed = setup_ntp_bed().await;
     let t = &bed.t;
@@ -455,7 +455,7 @@ async fn ntp_defaults_validation_and_optimistic_lock() {
     assert_eq!(stale.body["current"]["servers"], json!(["pool.ntp.org"]));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ntp_config_save_sync_disable_and_rollback() {
     let bed = setup_ntp_bed().await;
     let conf_dir = &bed.conf_dir;
@@ -679,7 +679,7 @@ async fn ntp_config_save_sync_disable_and_rollback() {
     fs::remove_file(stubs.dir.join("systemctl.exit")).unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manual_time_permissions_rtc_and_failure_paths() {
     let bed = setup_ntp_bed().await;
     let priv_root_path = &bed.priv_root_path;

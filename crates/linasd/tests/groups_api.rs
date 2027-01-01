@@ -199,7 +199,7 @@ async fn login_with_enrollment(t: &TestApp, username: &str, password: &str) -> S
     cookie
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_lifecycle_role_binding_effective_role_and_pagination() {
     let t = boot().await;
     let owner = setup_owner(&t).await;
@@ -502,7 +502,7 @@ async fn group_lifecycle_role_binding_effective_role_and_pagination() {
     assert_eq!(builtin_delete.body["code"], "LINAS-POLICY-FIXED");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_cannot_bind_admin_or_manage_admin_groups() {
     let t = boot().await;
     let owner = setup_owner(&t).await;

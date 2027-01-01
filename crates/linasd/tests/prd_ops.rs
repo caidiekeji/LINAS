@@ -104,7 +104,7 @@ const POOL_FAULTED: &str = "019a0000-0000-7000-8000-000000000301";
 const MEM_HIGH: &str = "019a0000-0000-7000-8000-000000000101";
 const ROOTFS_HIGH: &str = "019a0000-0000-7000-8000-000000000102";
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a92_builtin_alert_rules_seeded_and_protected() {
     let (t, cookie) = boot().await;
 
@@ -291,7 +291,7 @@ async fn a92_builtin_alert_rules_seeded_and_protected() {
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a91_metrics_export_rejects_over_50k_rows() {
     let (t, cookie) = boot().await;
     // 50001 行（近 24 小时内）
@@ -342,7 +342,7 @@ async fn a91_metrics_export_rejects_over_50k_rows() {
     assert_eq!(body.lines().count(), 50_001, "表头 + 50000 行");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a92_mute_keeps_state_disable_auto_resolves_and_duration_applies() {
     let (t, cookie) = boot().await;
 
@@ -496,7 +496,7 @@ async fn a92_mute_keeps_state_disable_auto_resolves_and_duration_applies() {
     assert_eq!(count, 1, "时长归零后应立即触发");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a07_pool_thresholds_api_and_status() {
     let (t, cookie) = boot().await;
     let mount = t._dir.path().join("pool-mnt");

@@ -185,7 +185,7 @@ async fn insert_user(t: &TestApp, username: &str, role: &str, password: &str) ->
     id
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn system_locale_device_name_and_identity() {
     let t = boot().await;
     let owner = setup_owner(&t).await;

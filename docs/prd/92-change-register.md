@@ -32,7 +32,9 @@
 | 应用模板 | 模板仅 5 个（Jellyfin/Nextcloud/Immich/Vaultwarden/Home Assistant） | 新增 qBittorrent、AList、Transmission、Syncthing，共 9 个内置模板；均通过 Compose 安全策略（不挂 Docker Socket、不 privileged、不挂敏感宿主路径） | 已实现并同步 |
 | 在线更新体验 | 自动检查只提示、不自动下载 | 新增 `auto_download` 配置：发现新版本后可后台预下载并校验到数据分区，不写槽、不重启；安装仍需管理员确认 | 已实现；全量压缩镜像策略保持（O-14） |
 | 操作体验 | 多处原始 JSON 弹窗与浏览器原生对话框 | 全部原始 JSON 编辑表单替换为字段化表单、动态行编辑、键值行或勾选列表（账户偏好、LDAP/AD、SSO、SSH、Syslog、UPS、磁盘电源、外接自动挂载、计划任务、认证策略、云端远端/任务、同步文件夹、PC 备份、K8s、Seek、SMB/NFS/WebDAV 参数、反向代理请求头、应用策略/治理/下载策略、VM 网卡/磁盘/PCI、风扇曲线）；原生 `confirm`/`prompt`/`alert` 全部替换为站内模态框 `uiConfirm`/`uiPrompt`；外接存储改为按挂载点行内开关，修复原 UI 调用不存在的 GET `/storage/external/auto-mount` 与 PUT 请求体不符问题；修复偏好 PUT 请求体形状与 SSO 列表域名字段展示 | 已完成前端替换并通过语法检查；尚未做真实浏览器端到端验收 |
-| 端到端回归门禁 | 仅有分用例集成测试（15 个测试文件），无"用户链路"级门禁与性能基线 | 新增 `52-user-journeys.md`：10 条核心用户旅程（J-01..J-10）由 `crates/linasd/tests/journeys_manifest.json` 单一事实源驱动，`crates/linasd/tests/user_journeys.rs` 在一个应用实例内跑完全部旅程并断言跨旅程不变量；清单内 `perf.budget_ms` 构成性能硬预算门禁（Q-01..Q-08）；CI 新增独立步骤 "Core user journeys and performance baseline gate" | 已实现并同步 J-01..J-10、Q-01..Q-08；浏览器 UI 自动化仍缺（见 §5 第 10 条） |
+| 端到端回归门禁 | 仅有分用例集成测试（15 个测试文件），无"用户链路"级门禁与性能基线 | 新增 `52-user-journeys.md`：10 条核心用户旅程（J-01..J-10）由 `crates/linasd/tests/journeys_manifest.json` 单一事实源驱动，`crates/linasd/tests/user_journeys.rs` 在一个应用实例内跑完全部旅程并断言跨旅程不变量；清单内 `perf.budget_ms` 构成性能硬预算门禁（Q-01..Q-08）；CI 新增独立作业 `core-user-journeys` | 已实现并同步 J-01..J-10、Q-01..Q-08；浏览器 UI 自动化仍缺（见 §5 第 10 条） |
+| CI 作业编排 | 单一 `gates-and-build` 作业串行执行全部质量门禁：静态门禁 → clippy → 单元测试 → 15 个集成测试（每例 420s 上限）→ 旅程门禁 → 发布构建 | 拆成 3 类作业：`gates-and-build`（静态门禁、clippy、单元测试、发布构建、产物上传，60 分钟上限）、`integration-tests`（5 个分片并行，每片 3 个集成用例，60 分钟上限）、`core-user-journeys`（旅程与性能门禁独立作业，45 分钟上限） | 已实现；实测串行执行 15 个集成用例耗时超过 25 分钟，最坏 15 × 420s 已超过原 90 分钟作业上限，会导致旅程门禁被饿死；分片后单片最坏约 35 分钟，且用例清单仍只有脚本内一处 |
+| 集成测试运行时 | 16 个集成测试文件用默认 `#[tokio::test]`（current_thread 单线程运行时），与生产 `linasd` 的 `#[tokio::main]`（多线程运行时）不一致 | 全部改为 `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`，与生产运行时语义对齐 | 已实现；单线程运行时下一次阻塞调用会冻结整个被测应用，连 tokio 计时器都停摆，`tokio::time::timeout` 永不触发，"一次外部调用慢"被放大为"测试永久挂死" |
 
 ## 3. 实际目录与进程（覆盖 50-stack 旧描述）
 
@@ -65,6 +67,7 @@
 8. **i18n 未完成**：O-08 要求中英文资源，实际以中文硬编码为主。
 9. **系统盘物理损坏恢复**：A/B 只防升级失败，不防系统盘硬件损坏；多盘系统冗余/恢复介质制作器仍未实现（O-09/O-13）。
 10. **操作体验遗留**：全量原始 JSON 编辑表单及浏览器原生 `confirm`/`prompt`/`alert` 已清理；仍存在只读 JSON 诊断折叠（`PRE` 组件，仅用于查看日志/属性/事件详情）和由后端路径校验决定的手填服务器绝对路径字段（后续可增加目录选择器）；尚无浏览器自动化回归测试。控制面 API 层面已有 10 条核心用户旅程端到端门禁（`52-user-journeys.md`，J-01..J-10），但它不覆盖浏览器 DOM 与前端渲染，UI 自动化仍缺。
+11. **10 个集成用例在 CI 上挂死（未闭环）**：`f2c5d86` 运行实测 5 个测试二进制超时（`audit_chain`、`auth_flow`、`passkeys_mfa`、`prd_ops`、`security_adversarial`），挂死的用例为 `session_last_seen_is_throttled_and_write_failure_does_not_reject_request`、`timezone_dbus_failure_does_not_hold_audit_lock`、`bootstrap_enrollment_and_problem_json`、`lockout_idle_timeout_and_audit_chain`、`totp_disable_blocked_when_policy_requires_mfa_without_other_factor`、`a92_builtin_alert_rules_seeded_and_protected`、`a92_mute_keeps_state_disable_auto_resolves_and_duration_applies`、`compress_job_writes_real_output_and_is_owner_scoped`、`extract_rejects_preexisting_symlink_escape`、`worm_blocks_dataset_and_pool_deletion`。现象：Rust 测试框架只报一次 "has been running for over 60 seconds"，且 `tokio::time::timeout` 从不触发，说明**计时器被阻塞**——单线程运行时下一次阻塞调用即冻结整个被测应用。已做的处置：① 全部集成测试改为多线程运行时（与生产 `#[tokio::main]` 对齐），② 集成测试拆 5 片并行、旅程门禁独立作业，使单点挂死不再拖垮整条流水线。**未闭环部分**：多线程化后这批用例是转为通过、还是转为可见的断言失败，需下一轮 CI 实证；若仍失败，需进一步对 `posix_sync`/`nas_common` 等"提交后外部同步"链路的整体耗时预算设上限（单次 D-Bus 调用超时 45–90s 且多段串行，单个请求最坏可占用数分钟）。
 
 ## 6. 本轮验证记录（v1.1）
 

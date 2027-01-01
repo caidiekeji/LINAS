@@ -10,14 +10,15 @@ on:
 permissions:
   contents: read
 
+env:
+  # CI runner 只有 2 vCPU：并行集成测试会反复做 Argon2id 哈希（生产参数 64 MiB/次），
+  # 导致 CPU 与内存饱和、用例表现为“卡住”。仅在 CI 使用低成本参数，生产强度不变。
+  LINAS_TEST_ARGON2_LOW_COST: "1"
+
 jobs:
   gates-and-build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      # CI runner 只有 2 vCPU：并行集成测试会反复做 Argon2id 哈希（生产参数 64 MiB/次），
-      # 导致 CPU 与内存饱和、用例表现为“卡住”。仅在 CI 使用低成本参数，生产强度不变。
-      LINAS_TEST_ARGON2_LOW_COST: "1"
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -73,11 +74,63 @@ jobs:
       - name: Build linasd test binaries
         run: cargo test -p linasd --locked --tests --no-run
 
-      - name: Run linasd integration tests (API, auth, storage, security, private-bus)
+      - name: Build release binaries
+        run: cargo build --release --locked -p linasd -p linasd-priv
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linas-linux-x86_64
+          path: |
+            target/release/linasd
+            target/release/linasd-priv
+            target/release/linas-worker
+            target/release/linas-appsd
+          if-no-files-found: error
+
+  # 集成测试按分片并行执行。
+  #
+  # 之前 15 个用例在同一个作业里串行跑，单个用例 420s 上限意味着最坏耗时
+  # 15 × 420s = 105 分钟，已经超过作业的 90 分钟上限——门禁会被作业超时直接吃掉，
+  # 下游的旅程门禁根本轮不到执行。分成 5 片后：
+  #   - 单片最坏 3 × 420s = 21 分钟，加上编译与装机约 35 分钟，稳稳落在作业上限内；
+  #   - 5 片并行，墙钟时间从 25 分钟以上降到约 20 分钟；
+  #   - 用例清单仍只有一处（脚本里的 all 数组），分片只是切片，不产生第二份真相。
+  integration-tests:
+    name: integration tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+        total: [5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install config validator and D-Bus test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dbus-daemon samba-common-bin openssh-client openssh-server
+
+      - name: Run linasd integration test shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL: ${{ matrix.total }}
         run: |
           set -uo pipefail
+          all=(account_profile audit_chain auth_flow groups_api media_apps nas_api \
+               passkeys_mfa posix_identity prd_backend prd_ops security_adversarial \
+               system_identity system_ntp system_timezone users_api)
+          n=${#all[@]}
+          total="$TOTAL"
+          start=$(( (SHARD - 1) * n / total ))
+          end=$(( SHARD * n / total ))
           failed=0
-          for t in account_profile audit_chain auth_flow groups_api media_apps nas_api passkeys_mfa posix_identity prd_backend prd_ops security_adversarial system_identity system_ntp system_timezone users_api; do
+          for ((i=start; i<end; i++)); do
+            t="${all[$i]}"
             echo "::group::integration test: $t"
             # --nocapture：单个用例超时被 SIGTERM 杀死时也能保留已发生的断言输出，便于定位。
             # --test-threads=2：每个用例都会启动完整应用实例（迁移 + 后台任务 + SQLite），
@@ -93,13 +146,28 @@ jobs:
           done
           exit $failed
 
+  # 核心用户旅程门禁单独成作业：失败时能一眼区分是“分用例业务回归”还是“旅程链路/性能回归”。
+  core-user-journeys:
+    name: core user journeys and performance baseline gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install config validator and D-Bus test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dbus-daemon samba-common-bin openssh-client openssh-server
+
       - name: Core user journeys and performance baseline gate
         run: |
           set -uo pipefail
           # 核心用户旅程：10 条端到端链路（装机 → 登录/MFA → 资料 → 用户组 → 文件 → 共享 →
           # 应用 → 备份 → 监控 → 审计），步骤与状态码由 journeys_manifest.json 驱动，
           # 清单里标了 perf.budget_ms 的步骤同时受性能硬预算门禁。
-          # 单独成步：失败时能一眼区分是"分用例业务回归"还是"旅程链路/性能回归"。
           # --test-threads=1：全部旅程共享一个应用实例，单线程保证计时干净、避免互相挤占。
           if timeout 420 cargo test -p linasd --locked --test user_journeys -- --test-threads=1 --nocapture; then
             echo "PASS user_journeys"
@@ -108,16 +176,3 @@ jobs:
             echo "::error title=core user journeys::exit=$code (124=timeout)"
             exit 1
           fi
-
-      - name: Build release binaries
-        run: cargo build --release --locked -p linasd -p linasd-priv
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linas-linux-x86_64
-          path: |
-            target/release/linasd
-            target/release/linasd-priv
-            target/release/linas-worker
-            target/release/linas-appsd
-          if-no-files-found: error

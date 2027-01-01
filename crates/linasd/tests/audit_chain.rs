@@ -132,7 +132,7 @@ fn entry<'a>(actor: &'a str, action: &'a str) -> audit::AuditEntry<'a> {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_audit_appends_keep_hash_chain_and_hmac_valid() {
     let t = boot().await;
     let cookie = setup_and_login(&t).await;
@@ -176,7 +176,7 @@ async fn concurrent_audit_appends_keep_hash_chain_and_hmac_valid() {
     assert!(v["checked"].as_u64().unwrap() >= 48);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retention_purge_and_anchor_keep_chain_valid_and_detect_tamper() {
     let t = boot().await;
     let cookie = setup_and_login(&t).await;
@@ -313,7 +313,7 @@ async fn retention_purge_and_anchor_keep_chain_valid_and_detect_tamper() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_last_seen_is_throttled_and_write_failure_does_not_reject_request() {
     let t = boot().await;
     let cookie = setup_and_login(&t).await;
@@ -429,7 +429,7 @@ async fn session_last_seen_is_throttled_and_write_failure_does_not_reject_reques
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timezone_dbus_failure_does_not_hold_audit_lock() {
     let t = boot().await;
     let cookie = setup_and_login(&t).await;

@@ -197,7 +197,7 @@ async fn login_with_enrollment(
     (cookie, secret, step)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn user_management_permissions_lifecycle_and_audit() {
     let t = boot().await;
     let owner = setup_owner(&t).await;

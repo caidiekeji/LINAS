@@ -83,7 +83,7 @@ async fn req(
     (status, v, cookie)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nas_core_api_smoke() {
     let t = boot().await;
     let (s,_,_c)=req(&t.app,Method::POST,"/api/v1/setup/owner",None,&[],Some(json!({"username":"alice","display_name":"Alice Owner","password":"Owner-Strong-Pass-2026"}))).await;

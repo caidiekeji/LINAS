@@ -11,7 +11,7 @@
 | 覆盖对象 | 浏览器 Web 桌面 + 控制面 REST `/api/v1` 的真实 HTTP 契约；不覆盖本地物理桌面（K-10 延后）与独立媒体应用（独立进程，由 `media_apps.rs` 覆盖） |
 | 单一事实源 | `crates/linasd/tests/journeys_manifest.json`；新增或调整旅程必须先改清单，测试代码不得内置另一份旅程表 |
 | 执行方式 | `crates/linasd/tests/user_journeys.rs` 按清单逐条驱动，一个应用实例内跑完全部旅程 |
-| 门禁位置 | CI `CI Build` 的独立步骤 "Core user journeys and performance baseline gate"，与分用例集成测试分开，失败原因可直接区分 |
+| 门禁位置 | CI 独立作业 `core-user-journeys`（作业名 "core user journeys and performance baseline gate"），与分用例集成测试（分片作业 `integration-tests`）完全分离，失败原因可直接区分 |
 | 不做 | 不做浏览器 UI 自动化（无 headless 浏览器门禁）、不做压测、不做长稳测试 |
 
 ## 2. 核心用户旅程（J-01..J-10）
@@ -41,6 +41,9 @@
 | 降级规则 | 命中清单 `degrade_on` 的错误码时，该旅程标记为降级并跳过后续步骤，同时跳过其对应的不变量断言。**只有依赖 `linasd-priv` 特权服务、宿主未部署的链路允许降级**，业务错误不得降级 |
 | 性能预算排除 | 由密码哈希主导的步骤（setup_owner、login、mfa_verify、reverify、user_create 等）不设性能预算：生产 Argon2 为 64MiB/3 轮、CI 低成本模式为 8MiB/1 轮，两者耗时不可比 |
 | 报告 | 全部步骤跑完后统一汇总失败项（状态码不符、响应体片段、耗时对比），不因首个失败即中断，便于一次定位多条断链 |
+| 步骤超时 | 每一步有 45s 墙钟上限（远高于最大 2500ms 的性能预算，远低于二进制 420s 上限）。超时的步骤记为一条 `{旅程}/{op}` 失败并继续后续步骤，**不允许**把"卡住"退化成"整体挂死" |
+| CI 编排 | 分用例集成测试拆成 5 个分片作业并行执行（`integration-tests`，每片 3 个用例、单例 420s 上限），旅程门禁独立成作业；串行执行时 15 × 420s 的最坏耗时已超过作业超时上限，会把门禁整体饿死，因此并行是门禁可靠性的前提 |
+| 测试运行时 | 旅程与集成测试统一使用 `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`，与生产 `linasd` 的 `#[tokio::main]`（多线程）一致；默认的 current_thread 运行时下一次阻塞调用会冻结整个被测应用，连 tokio 计时器都停摆，`tokio::time::timeout` 永不触发，"外部依赖慢"会退化为"永久挂死"而不是"有界失败" |
 
 ## 4. 性能基线门禁（Q-01..Q-08）
 

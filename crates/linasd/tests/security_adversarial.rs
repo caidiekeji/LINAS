@@ -114,7 +114,7 @@ async fn insert_ds(
     base.to_path_buf()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_user_dataset_and_upload_isolation() {
     let t = boot().await;
     let owner_pass = "Owner-Strong-Pass-2026";
@@ -313,7 +313,7 @@ async fn cross_user_dataset_and_upload_isolation() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worm_blocks_dataset_and_pool_deletion() {
     let t = boot().await;
     let pass = "Owner-Strong-Pass-2026";
@@ -367,7 +367,7 @@ async fn worm_blocks_dataset_and_pool_deletion() {
     assert_eq!(b["code"], "LINAS-WORM-IMMUTABLE-CONFIG");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compress_job_writes_real_output_and_is_owner_scoped() {
     let t = boot().await;
     let pass = "Owner-Strong-Pass-2026";
@@ -474,7 +474,7 @@ async fn compress_job_writes_real_output_and_is_owner_scoped() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extract_rejects_preexisting_symlink_escape() {
     let t = boot().await;
     let pass = "Owner-Strong-Pass-2026";

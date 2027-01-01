@@ -125,7 +125,7 @@ async fn setup_owner(t: &TestApp) -> String {
     cookie
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migration_0049_backfills_nobody_gid_to_unique_private_gids() {
     let t = boot().await;
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -170,7 +170,7 @@ async fn migration_0049_backfills_nobody_gid_to_unique_private_gids() {
     assert_eq!(owner_gid, 20000);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_assigns_private_gids_and_blocks_reserved_group_names() {
     let t = boot().await;
     let owner = setup_owner(&t).await;
@@ -216,7 +216,7 @@ async fn api_assigns_private_gids_and_blocks_reserved_group_names() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_primary_group_user_can_leave_last_db_group() {
     let t = boot().await;
     let owner = setup_owner(&t).await;

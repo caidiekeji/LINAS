@@ -224,7 +224,7 @@ async fn register_passkey(t: &TestApp, cookie: &str, token: &mut SoftPasskey, na
     .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn passkey_registration_login_and_totp_disable_flow() {
     let t = boot().await;
     // 默认策略已改为 MFA 可选；该用例验证强制 MFA 下最后一个因子不可移除，需显式开启管理员强制 MFA。
@@ -402,7 +402,7 @@ async fn passkey_registration_login_and_totp_disable_flow() {
     let _ = (owner_secret, owner_step);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn passkey_max_one_remove_policy_and_disabled_policy() {
     let t = boot().await;
     let owner = setup_owner(&t).await;
@@ -569,7 +569,7 @@ async fn passkey_max_one_remove_policy_and_disabled_policy() {
     let _ = bob_step;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn totp_disable_blocked_when_policy_requires_mfa_without_other_factor() {
     let t = boot().await;
     let _owner = setup_owner(&t).await;

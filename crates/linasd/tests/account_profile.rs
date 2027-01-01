@@ -177,7 +177,7 @@ fn sample_png(width: u32, height: u32) -> Vec<u8> {
     out.into_inner()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_display_name_preferences_and_avatar() {
     let t = boot().await;
     let cookie = setup_owner_cookie(&t).await;

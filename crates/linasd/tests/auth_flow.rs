@@ -142,7 +142,7 @@ async fn enroll_totp(t: &TestApp, cookie: &str) -> (String, Vec<String>, u64) {
     (secret, codes, step)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrap_enrollment_and_problem_json() {
     let t = boot().await;
 
@@ -330,7 +330,7 @@ async fn bootstrap_enrollment_and_problem_json() {
     assert_eq!(me_after.body["code"], "LINAS-AUTH-001");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lockout_idle_timeout_and_audit_chain() {
     let t = boot().await;
     assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);
@@ -392,7 +392,7 @@ async fn lockout_idle_timeout_and_audit_chain() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mfa_login_replay_recovery_and_password_change() {
     let t = boot().await;
     assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);
@@ -646,7 +646,7 @@ async fn send_with_headers(
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_policy_is_optional_and_editable_without_mfa() {
     let t = boot().await;
     assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);
@@ -711,7 +711,7 @@ async fn auth_policy_is_optional_and_editable_without_mfa() {
     assert_eq!(updated.body["policy"]["admin_mfa_required"], false);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mfa_optional_migration_0041_clears_legacy_admin_force_flags() {
     let t = boot().await;
     assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);
@@ -816,7 +816,7 @@ async fn mfa_optional_migration_0041_clears_legacy_admin_force_flags() {
     assert_eq!(bound_flag, 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_policy_fixed_fields_version_reverify_and_recent_mfa() {
     let t = boot().await;
     assert_eq!(setup_owner(&t).await.status, StatusCode::CREATED);

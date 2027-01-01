@@ -7,6 +7,7 @@
 //! - 只走真实 HTTP 契约（`init_app` 出来的 Router + `oneshot`），不 mock 业务层；
 //! - 密码哈希主导的步骤不设性能预算（生产 Argon2 64MiB/3 轮，CI 低成本 8MiB/1 轮，不可比）；
 //! - 依赖 `linasd-priv` 特权服务、宿主未部署的链路按清单 `degrade_on` 降级，不误报为业务回归；
+//! - 每一步都有 45s 墙钟上限：卡住的步骤记为一条可定位的失败，不会把整条旅程拖成整体挂死；
 //! - 性能硬预算来自清单（评审可见），漂移基线来自 `journey_perf_baseline.json`（仅本地比对）。
 
 use axum::{
@@ -19,12 +20,17 @@ use linasd::{AppState, config::Config, init_app, totp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
 const MANIFEST: &str = include_str!("journeys_manifest.json");
 const BASELINE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/journey_perf_baseline.json");
+
+/// 单个步骤的墙钟上限。远高于任何一步的性能预算（最大 2500ms），
+/// 但远低于整个二进制 420s 的 CI 上限：卡住的步骤必须变成一条可定位的失败，
+/// 而不是把整条旅程拖成"整体挂死"。
+const STEP_TIMEOUT_SECS: u64 = 45;
 
 const OWNER_USER: &str = "alice";
 const OWNER_PASS: &str = "Owner-Strong-Pass-2026";
@@ -352,7 +358,7 @@ struct PerfRecord {
     budget_ms: u64,
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn core_user_journeys() {
     let m = manifest();
     let t = boot().await;
@@ -380,8 +386,26 @@ async fn core_user_journeys() {
             };
 
             let started = Instant::now();
-            let (status, resp_body, new_cookie) =
-                req(&t.app, method, &uri, cookie.as_deref(), payload).await;
+            // 单步超时：卡住的步骤记为一次可定位的失败，而不是让整条旅程挂到二进制超时。
+            let (status, resp_body, new_cookie) = match tokio::time::timeout(
+                Duration::from_secs(STEP_TIMEOUT_SECS),
+                req(&t.app, method, &uri, cookie.as_deref(), payload),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    ran_steps += 1;
+                    failures.push(Failure {
+                        scope: format!("{}/{}", journey.id, step.op),
+                        detail: format!(
+                            "{} {} 在 {}s 内没有返回（步骤超时，疑似外部依赖阻塞）",
+                            step.method, uri, STEP_TIMEOUT_SECS
+                        ),
+                    });
+                    continue;
+                }
+            };
             let ms = started.elapsed().as_millis();
 
             // 降级判定：命中清单允许的错误码即跳过本旅程余下步骤，不算业务回归。
