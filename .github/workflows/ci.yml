@@ -93,6 +93,22 @@ jobs:
           done
           exit $failed
 
+      - name: Core user journeys and performance baseline gate
+        run: |
+          set -uo pipefail
+          # 核心用户旅程：10 条端到端链路（装机 → 登录/MFA → 资料 → 用户组 → 文件 → 共享 →
+          # 应用 → 备份 → 监控 → 审计），步骤与状态码由 journeys_manifest.json 驱动，
+          # 清单里标了 perf.budget_ms 的步骤同时受性能硬预算门禁。
+          # 单独成步：失败时能一眼区分是"分用例业务回归"还是"旅程链路/性能回归"。
+          # --test-threads=1：全部旅程共享一个应用实例，单线程保证计时干净、避免互相挤占。
+          if timeout 420 cargo test -p linasd --locked --test user_journeys -- --test-threads=1 --nocapture; then
+            echo "PASS user_journeys"
+          else
+            code=$?
+            echo "::error title=core user journeys::exit=$code (124=timeout)"
+            exit 1
+          fi
+
       - name: Build release binaries
         run: cargo build --release --locked -p linasd -p linasd-priv
 

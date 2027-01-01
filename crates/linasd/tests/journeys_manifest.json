@@ -1,0 +1,131 @@
+{
+  "version": 2,
+  "updated_at": "2027-01-01",
+  "note": "核心用户旅程单一事实源。user_journeys.rs 按本清单逐条驱动控制面 API，断言每步状态码与跨旅程不变量；新增或调整旅程必须先改本清单。perf 字段是可选的性能门禁：写了 budget_ms 的步骤必须在此预算内返回，超时即失败；不写 perf 的步骤只做契约断言。密码哈希主导的步骤（setup_owner/login/totp/reverify/create_user）不设 perf 预算，因为其耗时取决于 Argon2 参数（生产 64MiB/3 轮，CI 低成本 8MiB/1 轮），不可比。degrade_on 列出允许降级的错误码：命中即把该旅程标记为降级并跳过其余步骤（用于依赖 linasd-priv 特权服务、宿主未部署的链路），不视为业务回归。",
+  "budgets": {
+    "read_ms": 1200,
+    "aggregate_ms": 2000,
+    "write_ms": 2500
+  },
+  "journeys": [
+    {
+      "id": "J01",
+      "title": "首次装机到可用桌面",
+      "intent": "用户拿到设备后能否自助完成属主初始化并进入桌面",
+      "steps": [
+        { "op": "setup_status", "method": "GET", "path": "/api/v1/setup/status", "expect": 200, "auth": "none" },
+        { "op": "setup_owner", "method": "POST", "path": "/api/v1/setup/owner", "expect": 201, "auth": "none" },
+        { "op": "login", "method": "POST", "path": "/api/v1/auth/login", "expect": 200, "auth": "none" },
+        { "op": "dashboard", "method": "GET", "path": "/api/v1/dashboard/overview", "expect": 200, "perf": { "budget_ms": 2000 } }
+      ]
+    },
+    {
+      "id": "J02",
+      "title": "登录、MFA 与会话闭环",
+      "intent": "开启二次验证后，登录必须先过 MFA 才拿到可用会话",
+      "steps": [
+        { "op": "totp_setup", "method": "POST", "path": "/api/v1/auth/mfa/totp/setup", "expect": 200 },
+        { "op": "totp_enable", "method": "POST", "path": "/api/v1/auth/mfa/totp/enable", "expect": 200 },
+        { "op": "logout", "method": "POST", "path": "/api/v1/auth/logout", "expect": 204 },
+        { "op": "login_mfa", "method": "POST", "path": "/api/v1/auth/login", "expect": 200, "auth": "none" },
+        { "op": "me_blocked", "method": "GET", "path": "/api/v1/auth/me", "expect": 401, "auth": "pending" },
+        { "op": "mfa_verify", "method": "POST", "path": "/api/v1/auth/mfa/verify", "expect": 200, "auth": "pending" },
+        { "op": "me", "method": "GET", "path": "/api/v1/auth/me", "expect": 200 }
+      ]
+    },
+    {
+      "id": "J03",
+      "title": "个人资料、偏好与敏感操作二次验证",
+      "intent": "用户改个人资料与认证策略前必须完成二次验证",
+      "steps": [
+        { "op": "account_profile", "method": "GET", "path": "/api/v1/account/profile", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "account_preferences", "method": "GET", "path": "/api/v1/account/preferences", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "auth_policy_get", "method": "GET", "path": "/api/v1/settings/auth-policy", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "reverify", "method": "POST", "path": "/api/v1/auth/reverify", "expect": 200 },
+        { "op": "auth_policy_get_after", "method": "GET", "path": "/api/v1/settings/auth-policy", "expect": 200, "perf": { "budget_ms": 1200 } }
+      ]
+    },
+    {
+      "id": "J04",
+      "title": "用户与群组治理",
+      "intent": "管理员建用户、建组、加成员并停用/恢复用户",
+      "steps": [
+        { "op": "users_list", "method": "GET", "path": "/api/v1/users", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "user_create", "method": "POST", "path": "/api/v1/users", "expect": 201 },
+        { "op": "groups_list", "method": "GET", "path": "/api/v1/groups", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "group_create", "method": "POST", "path": "/api/v1/groups", "expect": 201, "perf": { "budget_ms": 2500 } },
+        { "op": "group_add_member", "method": "POST", "path": "/api/v1/groups/{group_id}/members", "expect": 200, "perf": { "budget_ms": 2500 } },
+        { "op": "user_disable", "method": "POST", "path": "/api/v1/users/{user_id}/disable", "expect": 200, "perf": { "budget_ms": 2500 } },
+        { "op": "user_enable", "method": "POST", "path": "/api/v1/users/{user_id}/enable", "expect": 200, "perf": { "budget_ms": 2500 } },
+        { "op": "users_list_after", "method": "GET", "path": "/api/v1/users", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "groups_list_after", "method": "GET", "path": "/api/v1/groups", "expect": 200, "perf": { "budget_ms": 1200 } }
+      ]
+    },
+    {
+      "id": "J05",
+      "title": "文件浏览与回收站",
+      "intent": "用户在文件管理器里建目录、看到内容、删除后能在回收站找回",
+      "steps": [
+        { "op": "files_datasets", "method": "GET", "path": "/api/v1/files/datasets", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "files_mkdir", "method": "POST", "path": "/api/v1/files/mkdir", "expect": 201, "perf": { "budget_ms": 2500 }, "degrade_on": ["LINAS-DEP-001"] },
+        { "op": "files_write", "method": "PUT", "path": "/api/v1/files/content", "expect": 201, "perf": { "budget_ms": 2500 } },
+        { "op": "files_list", "method": "GET", "path": "/api/v1/files", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "files_delete", "method": "POST", "path": "/api/v1/files/delete", "expect": 200, "perf": { "budget_ms": 2500 } },
+        { "op": "files_trash", "method": "GET", "path": "/api/v1/files/trash", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "files_trash_restore", "method": "POST", "path": "/api/v1/files/trash/restore", "expect": 200, "perf": { "budget_ms": 2500 } }
+      ]
+    },
+    {
+      "id": "J06",
+      "title": "共享文件夹与协议服务状态",
+      "intent": "用户能看到共享文件夹和 SMB/NFS/WebDAV 协议服务是否真的在跑",
+      "steps": [
+        { "op": "shares_list", "method": "GET", "path": "/api/v1/shares", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "shares_protocol_status", "method": "GET", "path": "/api/v1/shares/protocol/status", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "shares_protocol_sessions", "method": "GET", "path": "/api/v1/shares/protocol/sessions", "expect": 200, "perf": { "budget_ms": 1200 } }
+      ]
+    },
+    {
+      "id": "J07",
+      "title": "应用中心与容器运行时",
+      "intent": "用户看得到已装应用、仓库来源，并在容器引擎缺失时看到明确的未就绪状态",
+      "steps": [
+        { "op": "apps_list", "method": "GET", "path": "/api/v1/apps", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "apps_repositories", "method": "GET", "path": "/api/v1/apps/repositories", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "containers_runtime", "method": "GET", "path": "/api/v1/containers/runtime", "expect": 200 }
+      ]
+    },
+    {
+      "id": "J08",
+      "title": "备份目标与任务",
+      "intent": "用户能看到备份覆盖度、目标连通性与任务列表",
+      "steps": [
+        { "op": "backup_overview", "method": "GET", "path": "/api/v1/backup/overview", "expect": 200, "perf": { "budget_ms": 2000 } },
+        { "op": "backup_targets", "method": "GET", "path": "/api/v1/backup/targets", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "backup_jobs", "method": "GET", "path": "/api/v1/backup/jobs", "expect": 200, "perf": { "budget_ms": 1200 } }
+      ]
+    },
+    {
+      "id": "J09",
+      "title": "监控、告警与通知",
+      "intent": "用户能拿到指标、看到告警与未读通知",
+      "steps": [
+        { "op": "monitor_metrics", "method": "GET", "path": "/api/v1/monitor/metrics", "expect": 200, "perf": { "budget_ms": 2000 } },
+        { "op": "alerts_list", "method": "GET", "path": "/api/v1/alerts", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "alerts_rules", "method": "GET", "path": "/api/v1/alerts/rules", "expect": 200, "perf": { "budget_ms": 1200 } },
+        { "op": "notifications_messages", "method": "GET", "path": "/api/v1/notifications/messages", "expect": 200, "perf": { "budget_ms": 1200 } }
+      ]
+    },
+    {
+      "id": "J10",
+      "title": "审计链与安全态势",
+      "intent": "操作留痕且哈希链完整，安全态势面板数据可用",
+      "steps": [
+        { "op": "audit_events", "method": "GET", "path": "/api/v1/audit/events", "expect": 200, "perf": { "budget_ms": 2000 } },
+        { "op": "audit_verify", "method": "GET", "path": "/api/v1/audit/verify", "expect": 200, "perf": { "budget_ms": 2000 } },
+        { "op": "security_overview", "method": "GET", "path": "/api/v1/security/overview", "expect": 200, "perf": { "budget_ms": 2000 } },
+        { "op": "security_tokens", "method": "GET", "path": "/api/v1/security/tokens", "expect": 200, "perf": { "budget_ms": 1200 } }
+      ]
+    }
+  ]
+}

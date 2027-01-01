@@ -32,6 +32,7 @@
 | 应用模板 | 模板仅 5 个（Jellyfin/Nextcloud/Immich/Vaultwarden/Home Assistant） | 新增 qBittorrent、AList、Transmission、Syncthing，共 9 个内置模板；均通过 Compose 安全策略（不挂 Docker Socket、不 privileged、不挂敏感宿主路径） | 已实现并同步 |
 | 在线更新体验 | 自动检查只提示、不自动下载 | 新增 `auto_download` 配置：发现新版本后可后台预下载并校验到数据分区，不写槽、不重启；安装仍需管理员确认 | 已实现；全量压缩镜像策略保持（O-14） |
 | 操作体验 | 多处原始 JSON 弹窗与浏览器原生对话框 | 全部原始 JSON 编辑表单替换为字段化表单、动态行编辑、键值行或勾选列表（账户偏好、LDAP/AD、SSO、SSH、Syslog、UPS、磁盘电源、外接自动挂载、计划任务、认证策略、云端远端/任务、同步文件夹、PC 备份、K8s、Seek、SMB/NFS/WebDAV 参数、反向代理请求头、应用策略/治理/下载策略、VM 网卡/磁盘/PCI、风扇曲线）；原生 `confirm`/`prompt`/`alert` 全部替换为站内模态框 `uiConfirm`/`uiPrompt`；外接存储改为按挂载点行内开关，修复原 UI 调用不存在的 GET `/storage/external/auto-mount` 与 PUT 请求体不符问题；修复偏好 PUT 请求体形状与 SSO 列表域名字段展示 | 已完成前端替换并通过语法检查；尚未做真实浏览器端到端验收 |
+| 端到端回归门禁 | 仅有分用例集成测试（15 个测试文件），无"用户链路"级门禁与性能基线 | 新增 `52-user-journeys.md`：10 条核心用户旅程（J-01..J-10）由 `crates/linasd/tests/journeys_manifest.json` 单一事实源驱动，`crates/linasd/tests/user_journeys.rs` 在一个应用实例内跑完全部旅程并断言跨旅程不变量；清单内 `perf.budget_ms` 构成性能硬预算门禁（Q-01..Q-08）；CI 新增独立步骤 "Core user journeys and performance baseline gate" | 已实现并同步 J-01..J-10、Q-01..Q-08；浏览器 UI 自动化仍缺（见 §5 第 10 条） |
 
 ## 3. 实际目录与进程（覆盖 50-stack 旧描述）
 
@@ -63,7 +64,7 @@
 7. **国内网盘原生备份未集成**：备份目标仍为标准本地/USB/S3/SFTP/WebDAV/LINAS；百度网盘、阿里云盘无原生集成（PRD 以标准协议为边界，不宣称已支持）。
 8. **i18n 未完成**：O-08 要求中英文资源，实际以中文硬编码为主。
 9. **系统盘物理损坏恢复**：A/B 只防升级失败，不防系统盘硬件损坏；多盘系统冗余/恢复介质制作器仍未实现（O-09/O-13）。
-10. **操作体验遗留**：全量原始 JSON 编辑表单及浏览器原生 `confirm`/`prompt`/`alert` 已清理；仍存在只读 JSON 诊断折叠（`PRE` 组件，仅用于查看日志/属性/事件详情）和由后端路径校验决定的手填服务器绝对路径字段（后续可增加目录选择器）；尚无浏览器自动化回归测试。
+10. **操作体验遗留**：全量原始 JSON 编辑表单及浏览器原生 `confirm`/`prompt`/`alert` 已清理；仍存在只读 JSON 诊断折叠（`PRE` 组件，仅用于查看日志/属性/事件详情）和由后端路径校验决定的手填服务器绝对路径字段（后续可增加目录选择器）；尚无浏览器自动化回归测试。控制面 API 层面已有 10 条核心用户旅程端到端门禁（`52-user-journeys.md`，J-01..J-10），但它不覆盖浏览器 DOM 与前端渲染，UI 自动化仍缺。
 
 ## 6. 本轮验证记录（v1.1）
 
