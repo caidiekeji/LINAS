@@ -157,6 +157,7 @@
 | v1.3 | 00-index、52、92 | CI 作业编排拆分：集成测试 5 分片并行、旅程门禁独立作业，消除"作业超时把门禁饿死"的结构性风险 | J-01..J-10、Q-01..Q-08 |
 | v1.4 | 00-index、52、92 | 集成测试运行时对齐生产多线程运行时；特权代理调用增加"不可用快速失败"窗口与更短单次超时，把"外部依赖缺失"从分钟级阻塞压到单次超时 | J-01..J-10、Q-01..Q-08 |
 | v1.8 | 00-index、92、ci.yml | 新增 `kernel/` 自研内核工程（Linux 6.12.123 源码基线 + 补丁集 + NAS 配置 fragment + build.py）与独立 CI 编译/ZFS 联编流水线 | 无新增编号 |
+| v1.9 | 00-index、92、kernel/*、image/*、.github/workflows/image.yml | 自研内核接入整机镜像与安装介质：默认 `--kernel linas`（`--kernel debian` 回退），prepare-ci-cache 编译内核/生成匹配 initramfs/重编 ZFS 模块，UKI uname 与 manifest 内核版本门禁 | 无新增编号 |
 | v1.7 | 00-index、92 | 一功能一页面按 data-gap-key 精确归属；全局安全响应头（CSP/nosniff/frame/referrer/permissions）；CSS 颜色字面量清零并统一 token 管理，附契约门禁 | 无新增编号 |
 | v1.6 | 00-index、92 | 结果型 JSON 全部改为可视化（geViz 字段表/标签/表格/缩进树 + 原始折叠），替换 gap_ext/pages 的裸 JSON 弹窗与 toast；新增防回归契约门禁 | 无新增编号 |
 | v1.5 | 00-index、52、92 | 文件管理器七项交互落地（右键菜单/多选批量/拖拽/视图排序/详情预览/剪贴板），按钮统一图标化；新增内核/契约/DOM 三层前端门禁（76 项）与图标存在性、栅格列数、窄屏 stretch 门禁；登记真实渲染验收发现并修复的 3 个布局缺陷 | F-20..F-27（实现侧）、J-05（补充前端覆盖）、Q 不适用 |

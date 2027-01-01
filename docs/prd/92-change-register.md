@@ -151,7 +151,14 @@
 - 构建器 `kernel/build.py`：支持完整编译（bzImage + modules + modules_install + depmod + Module.symvers 打包 `vmlinuz-<release>`、`modules-<release>.tar.gz`、`build-info.json`）与 `--prepare-only`。
 - CI：新增 `.github/workflows/kernel.yml`（`kernel/**` 变更或手动触发），真实编译内核、校验产物并上传 artifact，并在 `debian:trixie` 容器内对自研内核源码编译 `zfs-dkms`（OpenZFS）验证 ZFS 模块兼容；主 `ci.yml` 门禁也纳入 `kernel/tests` 单元测试（7/7 本地通过）。
 - 新增 `.gitattributes` 强制 `*.patch` 与 `kernel/**` 保持 LF，防止 Windows checkout CRLF 导致补丁失败。
-- **当前边界**：`image/build.py` 默认仍用 Debian 原厂内核（稳定路径）；自研内核替换整机 rootfs 模块目录 + 对应 ZFS 模块重编 + UKI 打包为下一阶段接入项。
+- **当前边界**（Phase 1 结束时）：`image/build.py` 当时仍默认用 Debian 原厂内核；该边界已由 §6.7 接续完成整机镜像接入。
+
+## 6.7 自研内核接入整机镜像与安装介质（Phase 2，2027-01-02）
+
+- **内核配置补齐与严格校验**：`kernel/config/linas-nas.config` 新增 `EXFAT_FS`/`NTFS3_FS`（含 `NTFS3_FS_POSIX_ACL`）、`WIREGUARD`、`MACVLAN`/`IPVLAN`、`INET_DIAG`/`INET_UDP_DIAG`/`UNIX_DIAG`/`NETLINK_DIAG`；`kernel/build.py` 的 `verify_fragment_symbols` 从"符号存在"升级为"值生效"（`=y` 必须最终 `y`、`=m` 必须最终 `m` 或 `y`，整数/字符串精确一致），依赖不满足被 Kconfig 静默关闭会在 CI 编译前直接失败。`package_modules` 打包前剥离 `modules_install` 生成的 `build`/`source` 绝对路径符号链接，避免污染目标 rootfs。
+- **缓存准备链**（`image/prepare-ci-cache.sh`）：移除原 Debian 6.12.123 内核头文件快照下载；改为在 `debian:trixie` 容器内安装内核/DKMS/initramfs-tools 构建依赖，运行 `python3 kernel/build.py` 编译 `6.12.123-linas1` 到 `image/.cache/linas-kernel/`；安装模块树与 `config` 后执行 `update-initramfs -c -k <release>` 生成匹配 initramfs；随后用 DKMS 针对自研内核源码编译 OpenZFS 并把 `zfs.ko`/`spl.ko` 写入 `image/.cache/zfs-modules/<release>/`；缓存就绪判据全部改为自研 release 产物。
+- **镜像构建接入**（`image/build.py`）：新增 `--kernel {linas,debian}`（默认 `linas`）与 `select_kernel()`，校验缓存内 `build-info.json`/`vmlinuz`/`modules-<release>.tar.gz`/`initrd.img` 完整后解析 release；自研模式下 UKI 使用自研 vmlinuz+initrd，`verify_uki` 额外断言 `.uname` 段包含自研 release；rootfs overlay 注入完整 `usr/lib/modules/<release>/` 模块树（含 `modules.dep`/`modules.builtin` 并纳入 `verify_disk`）与对应 release 的 `extra/zfs.ko`、`extra/spl.ko`；安装器 busybox initrd 的模块规划重构为 `plan_installer_modules`/`read_installer_module`，兼容 `.ko` 与 `.ko.xz` 并直接从自研模块树取模块；磁盘 manifest 新增 `kernel_mode`、`kernel_release`。`--kernel debian` 保留原厂路径可回退。
+- **CI 门禁**：`.github/workflows/image.yml` 缓存纳入 `image/.cache/linas-kernel` 且缓存键包含 `kernel/version.env`、`kernel/series`、`kernel/config/linas-nas.config`、`kernel/patches/**`、`kernel/build.py` 指纹；构建后新增校验步骤断言 manifest 的 `kernel_mode=linas`、`kernel_release` 与 `build-info.json` 一致且 ZFS/内核产物非空。`kernel/tests` 增至 8 项（严格 fragment 校验、符号链接剥离），新增 `image/tests/test_kernel_selection.py` 7 项（缓存缺失可操作报错、release/路径解析、不完整缓存拒绝、回退路径、模块包解压读取、`.ko`/`.ko.xz` 依赖规划、CLI/manifest 契约）。
 
 ## 7. 维护规则
 

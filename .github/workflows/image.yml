@@ -67,14 +67,15 @@ jobs:
       - name: Install Python image tooling
         run: python3 -m pip install --no-cache-dir pefile cryptography
 
-      - name: Cache Debian packages, ZFS modules, and K3s binary
+      - name: Cache Debian packages, self-maintained kernel, ZFS modules, and K3s binary
         uses: actions/cache@v4
         with:
           path: |
             image/.cache/trixie-debs
+            image/.cache/linas-kernel
             image/.cache/zfs-modules
             image/.cache/tools/k3s
-          key: linas-img-cache-v2-6.12.123-${{ hashFiles('image/prepare-ci-cache.sh', 'image/profiles.json') }}
+          key: linas-img-cache-v3-linas-kernel-${{ hashFiles('image/prepare-ci-cache.sh', 'image/profiles.json', 'kernel/version.env', 'kernel/series', 'kernel/config/linas-nas.config', 'kernel/patches/**', 'kernel/build.py') }}
 
       - name: Prepare runtime package signing key
         env:
@@ -106,6 +107,27 @@ jobs:
           python3 image/build.py --profile minimal --layout compact --size-gib 16 --iso --update-bundle \
             --version "${LINAS_VERSION}" --channel "${LINAS_CHANNEL}" \
             --release-notes "LINAS ${LINAS_VERSION} 在线更新：A/B 双槽切换、双 ESP 同步、签名校验与数据库回滚保护"
+
+      - name: Verify image is built on the self-maintained LINAS kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          info = json.loads(Path("image/.cache/linas-kernel/build-info.json").read_text())
+          rel = info["release"]
+          assert "-linas" in rel, f"unexpected kernel release: {rel}"
+          manifest = Path(f"image/out/linas-{os.environ['LINAS_VERSION']}-amd64-minimal-16g.manifest.txt")
+          text = manifest.read_text()
+          assert "kernel_mode=linas" in text, "manifest does not record linas kernel mode"
+          assert f"kernel_release={rel}" in text, f"manifest kernel missing {rel}"
+          kernel_cache = Path("image/.cache/linas-kernel")
+          for name in (f"vmlinuz-{rel}", f"modules-{rel}.tar.gz", f"initrd.img-{rel}"):
+              assert (kernel_cache / name).stat().st_size > 1024, f"missing kernel artifact: {name}"
+          for mod in ("zfs.ko", "spl.ko"):
+              assert (Path("image/.cache/zfs-modules") / rel / mod).stat().st_size > 1024, f"missing ZFS module: {mod}"
+          print("image kernel verified:", rel)
+          PY
 
       - name: Verify image checksums, ISO structure, and signed update bundle
         run: |

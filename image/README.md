@@ -168,13 +168,16 @@ python3 image/build.py --profile minimal --layout compact --size-gib 8 --iso
 
 项目默认在 **GitHub Actions** 构建镜像（`.github/workflows/image.yml`）：每次推送到 `main` 自动构建精简 8 GiB 镜像，
 产物上传到对应 Actions 运行的 Artifacts；也可在 Actions 页面手动触发 `Build LINAS Image`。
-CI 通过 `image/prepare-ci-cache.sh` 准备 Debian 13 包缓存并编译匹配当前基础镜像内核的 ZFS 模块。
+CI 通过 `image/prepare-ci-cache.sh` 准备 Debian 13 包缓存，并在 `debian:trixie` 容器内编译自研内核
+`6.12.123-linas1`（`kernel/build.py`）、生成版本匹配的 `initramfs` 以及针对自研内核源码编译的 OpenZFS
+`zfs.ko`/`spl.ko`。`image/build.py` 默认 `--kernel linas` 使用自研内核打包 rootfs 模块、UKI 与安装器；
+需要临时回退 Debian 原厂内核时显式传入 `--kernel debian`（并保留原厂内核的构建缓存）。
 
-本地调试时再执行：
+本地调试时再执行（默认使用自研内核；首次需要先运行 `image/prepare-ci-cache.sh` 生成内核/initrd/ZFS 模块）：
 
 ```bash
-# 默认精简 8 GiB（首次需要 Debian 13 基础镜像、工具包缓存与 ZFS 模块）
-python3 image/build.py
+# 默认自研内核 + 精简 8 GiB 精简布局（回退原厂内核追加 --kernel debian）
+python3 image/build.py --kernel linas --layout compact --size-gib 16
 
 # 完整工厂测试 32 GiB
 python3 image/build.py --profile full --layout factory --size-gib 32

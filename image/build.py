@@ -35,8 +35,13 @@ TOOLS = CACHE / "tools"
 PKG = TOOLS / "pkgroot"
 EXTRACT = CACHE / "extract"
 TRIXIE_DEBS = CACHE / "trixie-debs"
-KERNEL_VERSION = "6.12.123+deb13-amd64"
-ZFS_MODULES = CACHE / "zfs-modules" / KERNEL_VERSION
+# 原厂 Debian 内核（--kernel debian 回退路径）与自研内核（默认路径，由 kernel/build.py 产出）
+STOCK_KERNEL_VERSION = "6.12.123+deb13-amd64"
+LINAS_KERNEL_CACHE = CACHE / "linas-kernel"
+KERNEL_MODE = "debian"
+KERNEL_VERSION = STOCK_KERNEL_VERSION
+ZFS_MODULES = CACHE / "zfs-modules" / STOCK_KERNEL_VERSION
+LINAS_KERNEL_INFO: dict = {}
 # 固定到带日期的不可变快照：Debian 的 `latest` 目录每次刷新内容都会变，写死的 sha256 会立刻失效
 # 并中断镜像构建（2026-12-31 上游刷新即触发过一次）。升级基础镜像时同时改 URL 与 sha256。
 DEBIAN_TAR_URL = "https://cloud.debian.org/images/cloud/trixie/20261231-2709/debian-13-nocloud-amd64-20261231-2709.tar.xz"
@@ -133,6 +138,71 @@ def ensure_download(url: str, dest: Path, expected_sha256: str | None = None) ->
     os.replace(part, dest)
 
 
+def select_kernel(mode: str) -> None:
+    """选择镜像使用的内核：linas（自研，默认）或 debian（原厂回退）。"""
+    global KERNEL_MODE, KERNEL_VERSION, ZFS_MODULES, LINAS_KERNEL_INFO
+    if mode == "debian":
+        KERNEL_MODE = "debian"
+        KERNEL_VERSION = STOCK_KERNEL_VERSION
+        ZFS_MODULES = CACHE / "zfs-modules" / KERNEL_VERSION
+        LINAS_KERNEL_INFO = {}
+        return
+    if mode != "linas":
+        raise ValueError(f"unknown kernel mode: {mode}")
+    info_path = LINAS_KERNEL_CACHE / "build-info.json"
+    if not info_path.is_file():
+        raise RuntimeError(
+            f"自研内核缓存缺失：{info_path}。请先运行 image/prepare-ci-cache.sh 生成自研内核与 ZFS 模块，"
+            "或临时使用 --kernel debian 回退到 Debian 原厂内核。")
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    release = str(info.get("release", "")).strip()
+    if not release:
+        raise RuntimeError(f"自研内核 build-info.json 缺少 release：{info_path}")
+    required = [
+        LINAS_KERNEL_CACHE / f"vmlinuz-{release}",
+        LINAS_KERNEL_CACHE / f"modules-{release}.tar.gz",
+        LINAS_KERNEL_CACHE / f"initrd.img-{release}",
+    ]
+    missing = [str(p) for p in required if not p.is_file() or p.stat().st_size == 0]
+    if missing:
+        raise RuntimeError(
+            "自研内核缓存不完整，缺少：" + ", ".join(missing)
+            + "。请重新运行 image/prepare-ci-cache.sh，或临时使用 --kernel debian。")
+    KERNEL_MODE = "linas"
+    KERNEL_VERSION = release
+    LINAS_KERNEL_INFO = info
+    ZFS_MODULES = CACHE / "zfs-modules" / release
+
+
+def kernel_vmlinuz() -> Path:
+    if KERNEL_MODE == "linas":
+        return LINAS_KERNEL_CACHE / f"vmlinuz-{KERNEL_VERSION}"
+    return EXTRACT / f"_boot_vmlinuz-{KERNEL_VERSION}"
+
+
+def kernel_initrd() -> Path:
+    if KERNEL_MODE == "linas":
+        return LINAS_KERNEL_CACHE / f"initrd.img-{KERNEL_VERSION}"
+    return EXTRACT / f"_boot_initrd.img-{KERNEL_VERSION}"
+
+
+def linas_modules_root() -> Path:
+    """解压自研内核模块包到构建目录，返回包含 lib/modules/<release> 的根目录。"""
+    root = BUILD / "kernel-modules"
+    rel = root / "lib" / "modules" / KERNEL_VERSION
+    if not (rel / "modules.dep").is_file():
+        if root.exists():
+            shutil.rmtree(root)
+        root.mkdir(parents=True)
+        archive = LINAS_KERNEL_CACHE / f"modules-{KERNEL_VERSION}.tar.gz"
+        if not archive.is_file():
+            raise RuntimeError(f"自研内核模块包缺失：{archive}")
+        run(["tar", "-xzf", str(archive), "-C", str(root)])
+        if not (rel / "modules.dep").is_file():
+            raise RuntimeError(f"自研内核模块包缺少 modules.dep：{archive}")
+    return root
+
+
 def ensure_base() -> None:
     CACHE.mkdir(parents=True, exist_ok=True)
     tar = CACHE / "debian-13-nocloud-amd64.tar.xz"
@@ -156,14 +226,19 @@ def ensure_base() -> None:
              f"count={count_mib}", "status=none"])
     EXTRACT.mkdir(parents=True, exist_ok=True)
     artifacts = {
-        f"_boot_vmlinuz-{KERNEL_VERSION}": f"/boot/vmlinuz-{KERNEL_VERSION}",
-        f"_boot_initrd.img-{KERNEL_VERSION}": f"/boot/initrd.img-{KERNEL_VERSION}",
         "os-release": "/usr/lib/os-release",
         "_etc_passwd": "/etc/passwd",
         "_etc_group": "/etc/group",
         "_etc_shadow": "/etc/shadow",
         "_etc_gshadow": "/etc/gshadow",
     }
+    if KERNEL_MODE == "debian":
+        # 自研内核的 vmlinuz/initrd 来自 image/.cache/linas-kernel，不需要从原厂 rootfs 抽取
+        artifacts = {
+            f"_boot_vmlinuz-{KERNEL_VERSION}": f"/boot/vmlinuz-{KERNEL_VERSION}",
+            f"_boot_initrd.img-{KERNEL_VERSION}": f"/boot/initrd.img-{KERNEL_VERSION}",
+            **artifacts,
+        }
     for name, target in artifacts.items():
         dest = EXTRACT / name
         if not dest.exists() or dest.stat().st_size == 0:
@@ -660,6 +735,11 @@ TasksMax=infinity
 WantedBy=multi-user.target
 """)
         os.chmod(k3s_unit, 0o644)
+
+    # 自研内核（--kernel linas）注入完整模块树；原厂回退路径复用基础 rootfs 自带模块。
+    if KERNEL_MODE == "linas":
+        modules_src = linas_modules_root() / "lib" / "modules" / KERNEL_VERSION
+        copy_tree(modules_src, overlay / "usr/lib/modules" / KERNEL_VERSION)
 
     # OpenZFS 2.3.9 modules compiled against the exact image kernel.
     zfs_dir = overlay / "usr/lib/modules" / KERNEL_VERSION / "extra"
@@ -1371,8 +1451,8 @@ def build_uki(layout: Layout, slot: str = "a") -> Path:
     partlabel = layout.by_role[role]["name"]
     cmdline = (f"root=PARTLABEL={partlabel} rootfstype=ext4 "
                "rootwait ro console=tty0 console=ttyS0,115200n8")
-    vmlinuz = EXTRACT / f"_boot_vmlinuz-{KERNEL_VERSION}"
-    initrd = immutable_initrd(EXTRACT / f"_boot_initrd.img-{KERNEL_VERSION}")
+    vmlinuz = kernel_vmlinuz()
+    initrd = immutable_initrd(kernel_initrd())
     run(["python3", PKG / "usr/bin/ukify", "build",
          "--stub", PKG / "usr/lib/systemd/boot/efi/linuxx64.efi.stub",
          "--linux", vmlinuz, "--initrd", initrd,
@@ -1400,7 +1480,13 @@ assert pe.OPTIONAL_HEADER.Subsystem == 10
 sections = {{s.Name.rstrip(b'\\0').decode(): s.SizeOfRawData for s in pe.sections}}
 for need in ('.linux', '.initrd', '.cmdline', '.osrel', '.uname'):
     assert need in sections and sections[need] > 0, (need, sections)
+expected_uname = {KERNEL_VERSION!r}
+uname_sections = [s for s in pe.sections if s.Name.rstrip(b'\\0').decode() == '.uname']
+assert uname_sections, 'UKI missing .uname section'
+uname_raw = uname_sections[0].get_data().rstrip(b'\\0').decode(errors='replace')
+assert expected_uname in uname_raw, (expected_uname, uname_raw)
 print('UKI sections:', sections)
+print('UKI uname:', uname_raw)
 """
     out = run(["python3", "-c", code], capture=True)
     print(out.strip())
@@ -1518,6 +1604,12 @@ def verify_disk(disk: Path, layout: Layout, profile: dict) -> dict:
         "/etc/linas/update.pub", "/etc/tmpfiles.d/linas.conf",
         "/etc/systemd/system/multi-user.target.wants/linas-iscsi-load.service",
     ]
+    if KERNEL_MODE == "linas":
+        # 自研内核必须带完整模块树与 depmod 索引（原厂路径由基础 rootfs 自带）
+        required.extend([
+            f"/usr/lib/modules/{KERNEL_VERSION}/modules.dep",
+            f"/usr/lib/modules/{KERNEL_VERSION}/modules.builtin",
+        ])
     features = profile.get("features", {})
     optional = {
         "docker": ["/usr/bin/docker", "/usr/sbin/dockerd", "/usr/bin/containerd", "/usr/sbin/runc",
@@ -1566,34 +1658,41 @@ def _cpio_entry(name: str, data: bytes = b"", mode: int = 0o100644,
     return bytes(out)
 
 
-def build_installer_initrd(dest: Path) -> tuple[Path, list[str]]:
-    """Build a tiny busybox initrd that mounts the ISO and switches to the live rootfs."""
-    modules_dep = subprocess.check_output(
-        ["debugfs", "-R", f"cat /lib/modules/{KERNEL_VERSION}/modules.dep",
-         str(CACHE / "debian-rootfs.ext4")], text=True, stderr=subprocess.DEVNULL)
+INSTALLER_WANTED_MODULES = [
+    "loop", "cdrom", "isofs", "overlay", "sr_mod", "sd_mod", "libata", "ata_piix",
+    "virtio_pci", "ahci", "libahci", "virtio_scsi", "virtio_blk",
+    "nvme", "nvme-core", "usb-common", "usbcore",
+    "xhci-hcd", "xhci-pci", "xhci-pci-renesas", "ehci-hcd", "ehci-pci",
+    "usb-storage", "uas", "vfat", "fat", "nls_cp437", "nls_ascii", "nls_utf8",
+    # LIVE.IMG 是 ext4；缺少 ext4（及其依赖 jbd2/mbcache）时 mount /lower 报 ENODEV；
+    # ext4 开启 metadata_csum 时还要通过 crypto API 加载 crc32c 实现，否则报 "Cannot load crc32c driver"。
+    "ext4", "crc32c_generic",
+]
+
+
+def plan_installer_modules(dep_text: str, wanted: list[str] | None = None) -> list[str]:
+    """由 modules.dep 计算安装器 initrd 需要的模块路径（依赖优先、去重）。
+
+    兼容原厂内核的 .ko.xz 与自研内核的未压缩 .ko。
+    """
+    wanted = INSTALLER_WANTED_MODULES if wanted is None else wanted
     dep_map: dict[str, list[str]] = {}
-    for line in modules_dep.splitlines():
+    for line in dep_text.splitlines():
         if ":" not in line:
             continue
         mod, deps = line.split(":", 1)
         dep_map[mod.strip()] = [d.strip() for d in deps.split() if d.strip()]
-    wanted_names = [
-        "loop.ko.xz", "cdrom.ko.xz", "isofs.ko.xz", "overlay.ko.xz",
-        "sr_mod.ko.xz", "sd_mod.ko.xz", "libata.ko.xz", "ata_piix.ko.xz", "virtio_pci.ko.xz",
-        "ahci.ko.xz", "libahci.ko.xz", "virtio_scsi.ko.xz", "virtio_blk.ko.xz",
-        "nvme.ko.xz", "nvme-core.ko.xz", "usb-common.ko.xz", "usbcore.ko.xz",
-        "xhci-hcd.ko.xz", "xhci-pci.ko.xz", "xhci-pci-renesas.ko.xz",
-        "ehci-hcd.ko.xz", "ehci-pci.ko.xz", "usb-storage.ko.xz", "uas.ko.xz",
-        "vfat.ko.xz", "fat.ko.xz", "nls_cp437.ko.xz", "nls_ascii.ko.xz",
-        # LIVE.IMG 是 ext4；缺少 ext4（及其依赖 jbd2/mbcache/crc16）时 mount /lower 报 ENODEV；
-        # ext4 开启 metadata_csum 时还要通过 crypto API 加载 crc32c 实现，否则报 "Cannot load crc32c driver"。
-        "ext4.ko.xz", "crc32c_generic.ko.xz",
-    ]
-    by_name = {}
+    by_name: dict[str, str] = {}
     for path in dep_map:
-        by_name.setdefault(Path(path).name, path)
+        name = Path(path).name
+        if name.endswith(".xz"):
+            name = name[:-3]
+        if name.endswith(".ko"):
+            name = name[:-3]
+        by_name.setdefault(name, path)
     ordered: list[str] = []
     seen: set[str] = set()
+
     def add(mod: str) -> None:
         if mod in seen or mod not in dep_map:
             return
@@ -1601,27 +1700,61 @@ def build_installer_initrd(dest: Path) -> tuple[Path, list[str]]:
         for dep in dep_map[mod]:
             add(dep)
         ordered.append(mod)
-    for name in wanted_names:
+
+    for name in wanted:
         if name in by_name:
             add(by_name[name])
+    return ordered
+
+
+def read_installer_module(rel_path: str, dump_dir: Path) -> bytes | None:
+    """读取单个内核模块内容（.xz 自动解压）；模块不存在返回 None。"""
+    if KERNEL_MODE == "linas":
+        src = linas_modules_root() / "lib" / "modules" / KERNEL_VERSION / rel_path
+        if not src.is_file():
+            return None
+        raw = src.read_bytes()
+    else:
+        dump = dump_dir / ("stock-" + Path(rel_path).name)
+        if dump.exists():
+            dump.unlink()
+        subprocess.run(["debugfs", "-R", f"dump /lib/modules/{KERNEL_VERSION}/{rel_path} {dump}",
+                        str(CACHE / "debian-rootfs.ext4")],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        if not dump.exists() or dump.stat().st_size == 0:
+            return None
+        raw = dump.read_bytes()
+    if rel_path.endswith(".xz"):
+        try:
+            return lzma.decompress(raw)
+        except lzma.LZMAError:
+            return raw
+    return raw
+
+
+def build_installer_initrd(dest: Path) -> tuple[Path, list[str]]:
+    """Build a tiny busybox initrd that mounts the ISO and switches to the live rootfs."""
+    if KERNEL_MODE == "linas":
+        modules_dep = (linas_modules_root() / "lib" / "modules" / KERNEL_VERSION
+                       / "modules.dep").read_text(encoding="utf-8")
+    else:
+        modules_dep = subprocess.check_output(
+            ["debugfs", "-R", f"cat /lib/modules/{KERNEL_VERSION}/modules.dep",
+             str(CACHE / "debian-rootfs.ext4")], text=True, stderr=subprocess.DEVNULL)
+    ordered = plan_installer_modules(modules_dep)
     mod_dir = BUILD / "installer-modules"
     if mod_dir.exists():
         shutil.rmtree(mod_dir)
     mod_dir.mkdir(parents=True)
     module_files: list[tuple[str, bytes]] = []
     for mod in ordered:
-        cpath = f"/lib/modules/{KERNEL_VERSION}/{mod}"
-        dump = mod_dir / (Path(mod).name + ".xz")
-        subprocess.run(["debugfs", "-R", f"dump {cpath} {dump}",
-                        str(CACHE / "debian-rootfs.ext4")], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, check=True)
-        if not dump.exists() or dump.stat().st_size == 0:
+        content = read_installer_module(mod, mod_dir)
+        if content is None:
             continue
-        try:
-            content = lzma.decompress(dump.read_bytes())
-        except lzma.LZMAError:
-            content = dump.read_bytes()
-        module_files.append((Path(mod).name[:-3], content))
+        name = Path(mod).name
+        if name.endswith(".xz"):
+            name = name[:-3]
+        module_files.append((name, content))
     insmod_lines = "\n".join(f"/bin/busybox insmod /modules/{name} 2>/dev/null || true"
                              for name, _ in module_files)
     init = f"""#!/bin/busybox sh
@@ -1696,7 +1829,7 @@ def build_installer_uki(layout: Layout, initrd: Path) -> Path:
     cmdline = "linas.installer=1 console=tty0 console=ttyS0,115200n8"
     run(["python3", PKG / "usr/bin/ukify", "build",
          "--stub", PKG / "usr/lib/systemd/boot/efi/linuxx64.efi.stub",
-         "--linux", EXTRACT / f"_boot_vmlinuz-{KERNEL_VERSION}", "--initrd", initrd,
+         "--linux", kernel_vmlinuz(), "--initrd", initrd,
          "--cmdline", cmdline, "--os-release", f"@{EXTRACT / 'os-release'}",
          "--uname", KERNEL_VERSION, "--output", efi])
     verify_uki(efi)
@@ -1907,7 +2040,11 @@ def main() -> None:
     parser.add_argument("--update-bundle", action="store_true",
                         help="also build the signed A/B online update bundle under image/out/updates/<version>")
     parser.add_argument("--release-notes", default="")
+    parser.add_argument("--kernel", choices=["linas", "debian"], default="linas",
+                        help="linas = self-maintained kernel from kernel/ (default); debian = stock Debian kernel fallback")
     args = parser.parse_args()
+    select_kernel(args.kernel)
+    print(f"kernel mode={KERNEL_MODE} release={KERNEL_VERSION}", flush=True)
     version = args.version
     if not version:
         cargo = (ROOT / "Cargo.toml").read_text()
@@ -1972,7 +2109,8 @@ def main() -> None:
     suffix = f"{args.profile}-{size_gib}g" if args.profile != "full" or layout_mode != "factory" else f"{size_gib}g"
     out_base = OUT / f"linas-{version}-amd64-{suffix}"
     raw_sha = sha256_file(disk)
-    lines = [f"raw_sha256={raw_sha}", f"raw_bytes={layout.total_bytes}", f"disk_guid={layout.disk_guid}"]
+    lines = [f"raw_sha256={raw_sha}", f"raw_bytes={layout.total_bytes}", f"disk_guid={layout.disk_guid}",
+             f"kernel_mode={KERNEL_MODE}", f"kernel_release={KERNEL_VERSION}"]
     for p in layout.parts:
         lines.append(f"partition {p['name']} start_lba={p['start']} end_lba={p['end']} "
                      f"partuuid={p['unique']} role={p['role']}")

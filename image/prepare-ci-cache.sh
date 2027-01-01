@@ -1,16 +1,28 @@
 #!/usr/bin/env bash
-# Prepare Debian package cache and ZFS kernel modules on a GitHub-hosted runner.
+# Prepare Debian package cache, self-maintained LINAS kernel (+ matching initramfs
+# and ZFS modules) on a GitHub-hosted runner.
 # Must run on an amd64 Linux host with Docker and the repository mounted.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-KERNEL_VERSION="6.12.123+deb13-amd64"
+read_env() {
+  local key="$1"
+  sed -n "s/^${key}=//p" kernel/version.env | tail -n 1 | tr -d '"' | tr -d "'"
+}
+KERNEL_BASE="$(read_env KERNEL_BASE_VERSION)"
+KERNEL_SUFFIX="$(read_env KERNEL_LINAS_SUFFIX)"
+KERNEL_VERSION="${KERNEL_BASE}${KERNEL_SUFFIX}"
+LINAS_KERNEL_DIR="image/.cache/linas-kernel"
 ZFS_MODULES_DIR="image/.cache/zfs-modules/${KERNEL_VERSION}"
 DEB_CACHE_DIR="image/.cache/trixie-debs"
 
-if [[ -f "${ZFS_MODULES_DIR}/zfs.ko" && -f "${ZFS_MODULES_DIR}/spl.ko" ]] \
+if [[ -f "${LINAS_KERNEL_DIR}/vmlinuz-${KERNEL_VERSION}" \
+   && -f "${LINAS_KERNEL_DIR}/modules-${KERNEL_VERSION}.tar.gz" \
+   && -f "${LINAS_KERNEL_DIR}/initrd.img-${KERNEL_VERSION}" \
+   && -f "${LINAS_KERNEL_DIR}/build-info.json" \
+   && -f "${ZFS_MODULES_DIR}/zfs.ko" && -f "${ZFS_MODULES_DIR}/spl.ko" ]] \
    && compgen -G "${DEB_CACHE_DIR}/zfsutils-linux_*.deb" >/dev/null \
    && compgen -G "${DEB_CACHE_DIR}/btrfs-progs_*.deb" >/dev/null \
    && compgen -G "${DEB_CACHE_DIR}/duperemove_*.deb" >/dev/null \
@@ -24,13 +36,16 @@ if [[ -f "${ZFS_MODULES_DIR}/zfs.ko" && -f "${ZFS_MODULES_DIR}/spl.ko" ]] \
   exit 0
 fi
 
-mkdir -p "$DEB_CACHE_DIR" "$ZFS_MODULES_DIR"
+mkdir -p "$DEB_CACHE_DIR" "$ZFS_MODULES_DIR" "$LINAS_KERNEL_DIR"
 
 docker run --rm \
   -v "${ROOT}:/work" \
   -w /work \
   -e DEBIAN_FRONTEND=noninteractive \
   -e KERNEL_VERSION="${KERNEL_VERSION}" \
+  -e KERNEL_BASE="${KERNEL_BASE}" \
+  -e LINAS_KERNEL_DIR="${LINAS_KERNEL_DIR}" \
+  -e ZFS_MODULES_DIR="${ZFS_MODULES_DIR}" \
   debian:trixie bash -euxo pipefail -c '
     rm -f /etc/apt/apt.conf.d/docker-clean
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources
@@ -55,62 +70,71 @@ PY
     apt-get install -y --no-install-recommends \
       build-essential autoconf automake libtool pkg-config file lsb-release \
       dkms libssl-dev libelf-dev bc bison flex libncurses-dev zstd \
+      xz-utils cpio kmod patch \
       python3-setuptools python3-cffi libffi-dev \
-      uuid-dev libblkid-dev libudev-dev zlib1g-dev libaio-dev libattr1-dev gawk
-    # Debian 官方索引当前把 trixie 内核回退到 6.12.117，而基础镜像快照 20261231-2709 内置 6.12.123；
-    # 头文件版本必须与镜像内核严格一致，故按内容哈希从 snapshot.debian.org 拉取配套的 6.12.123-1 内核包，
-    # 并用本地实算固定过的 sha256 校验（升级基础镜像快照时需同步更新这里与 KERNEL_VERSION）。
-    KERNEL_DEBS="/tmp/kernel-debs"
-    mkdir -p "${KERNEL_DEBS}"
-    fetch_kernel_deb() {
-      local sha1="$1" sha256="$2" out="$3"
-      curl -fsSL --retry 4 --retry-delay 5 --max-time 600 -o "${KERNEL_DEBS}/${out}" "https://snapshot.debian.org/file/${sha1}"
-      echo "${sha256}  ${KERNEL_DEBS}/${out}" | sha256sum -c -
-    }
-    fetch_kernel_deb be22361d3c8b3642f2321325673acfe48002d6ee fe22b39046fe56d222f8274c55fbd2cffb2a7484d5bc9f07873089ee748cc14d "linux-headers-6.12.123+deb13-amd64.deb"
-    fetch_kernel_deb 30281674737c7a7d390f659bef25a8748d8b5536 e45c2d6fccda7bd31b82e16a6e1ff8c999e6b922a88192f0481cf220275cdfa8 "linux-headers-6.12.123+deb13-common.deb"
-    fetch_kernel_deb cb2101c38cbc1e1e4f5c3798f97e94de3bce7e51 76adee6cf11abf80d881aca653fa1229615dd4197f56946962efda504d64e3ee "linux-kbuild-6.12.123+deb13.deb"
-    fetch_kernel_deb 677678e0f66cee4babde0e5b93e685b75568bc84 50739186065921e7210598e639f3eef8c58d85b1a59125a6fc8041abfd8373d1 "linux-image-6.12.123+deb13-amd64-unsigned.deb"
-    apt-get install -y --no-install-recommends "${KERNEL_DEBS}"/*.deb
-    test -d "/usr/src/linux-headers-${KERNEL_VERSION}"
+      uuid-dev libblkid-dev libudev-dev zlib1g-dev libaio-dev libattr1-dev gawk \
+      initramfs-tools
     apt-get install -y --no-install-recommends zfs-dkms || true
     dpkg --configure -a || true
 
-    mkdir -p /lib/modules/"${KERNEL_VERSION}"
-    ln -sfn "/usr/src/linux-headers-${KERNEL_VERSION}" "/lib/modules/${KERNEL_VERSION}/build"
-
     ZFS_VERSION="$(awk -F= "/^PACKAGE_VERSION=/{gsub(/\"/,\"\",\$2);print \$2}" /usr/src/zfs-*/dkms.conf | head -1)"
     test -n "${ZFS_VERSION}"
-    copy_module() {
+
+    # 1) 编译自研内核（补丁零 fuzz 应用、fragment 生效校验均在 kernel/build.py 内完成）
+    python3 kernel/build.py \
+      --work-dir /tmp/linas-kernel-work \
+      --out "${LINAS_KERNEL_DIR}" \
+      --jobs "$(nproc)"
+    REL="${KERNEL_VERSION}"
+    KOUT="${LINAS_KERNEL_DIR}"
+    test -s "${KOUT}/vmlinuz-${REL}"
+    test -s "${KOUT}/modules-${REL}.tar.gz"
+    test -s "${KOUT}/config"
+
+    # 2) 安装自研内核模块树与配置，生成版本匹配的 initramfs（供 UKI 使用）
+    tar -xzf "${KOUT}/modules-${REL}.tar.gz" -C /
+    mkdir -p /boot "/lib/modules/${REL}"
+    cp -f "${KOUT}/config" "/boot/config-${REL}"
+    ln -sfn "/tmp/linas-kernel-work/linux-${KERNEL_BASE}" "/lib/modules/${REL}/build"
+    update-initramfs -c -k "${REL}"
+    cp -f "/boot/initrd.img-${REL}" "${KOUT}/initrd.img-${REL}"
+    test -s "${KOUT}/initrd.img-${REL}"
+
+    # 3) 针对自研内核源码编译 OpenZFS（ZFS 模块必须与镜像内核 vermagic 完全一致）
+    ln -sfn "/tmp/linas-kernel-work/linux-${KERNEL_BASE}" "/lib/modules/${REL}/build"
+    dkms add -m zfs -v "${ZFS_VERSION}" || true
+    dkms build -m zfs -v "${ZFS_VERSION}" -k "${REL}" --force
+    copy_ko() {
       local name="$1"
       local base
-      for base in "/lib/modules/${KERNEL_VERSION}/updates/dkms" \
-                  "/var/lib/dkms/zfs/${ZFS_VERSION}/build/module" \
-                  "/var/lib/dkms/zfs/${ZFS_VERSION}/${KERNEL_VERSION}/module"; do
+      for base in "/var/lib/dkms/zfs/${ZFS_VERSION}/${REL}/module" \
+                  "/var/lib/dkms/zfs/${ZFS_VERSION}/build/module"; do
         if [ -f "${base}/${name}.ko" ]; then
-          cp -f "${base}/${name}.ko" "image/.cache/zfs-modules/${KERNEL_VERSION}/${name}.ko"
+          cp -f "${base}/${name}.ko" "${ZFS_MODULES_DIR}/${name}.ko"
           return 0
         fi
         if [ -f "${base}/${name}.ko.xz" ]; then
-          xz -dc "${base}/${name}.ko.xz" > "image/.cache/zfs-modules/${KERNEL_VERSION}/${name}.ko"
+          xz -dc "${base}/${name}.ko.xz" > "${ZFS_MODULES_DIR}/${name}.ko"
           return 0
         fi
       done
       return 1
     }
-    if ! copy_module zfs || ! copy_module spl; then
-      MODDIR="/var/lib/dkms/zfs/${ZFS_VERSION}/build/module"
-      dkms add -m zfs -v "${ZFS_VERSION}" || true
-      dkms build -m zfs -v "${ZFS_VERSION}" -k "${KERNEL_VERSION}" --force
-      cp -f "${MODDIR}/zfs.ko" "${MODDIR}/spl.ko" "image/.cache/zfs-modules/${KERNEL_VERSION}/"
-    fi
-    ls -lh "image/.cache/zfs-modules/${KERNEL_VERSION}"/*.ko
-    test -f "image/.cache/zfs-modules/${KERNEL_VERSION}/spl.ko"
-    test -f "image/.cache/zfs-modules/${KERNEL_VERSION}/zfs.ko"
+    copy_ko zfs
+    copy_ko spl
+    ls -lh "${ZFS_MODULES_DIR}"/{zfs,spl}.ko
+    test -s "${ZFS_MODULES_DIR}/spl.ko"
+    test -s "${ZFS_MODULES_DIR}/zfs.ko"
 
     mkdir -p image/.cache/trixie-debs
     cp -f /var/cache/apt/archives/*.deb image/.cache/trixie-debs/
   '
+
+test -s "${LINAS_KERNEL_DIR}/vmlinuz-${KERNEL_VERSION}"
+test -s "${LINAS_KERNEL_DIR}/modules-${KERNEL_VERSION}.tar.gz"
+test -s "${LINAS_KERNEL_DIR}/initrd.img-${KERNEL_VERSION}"
+test -s "${ZFS_MODULES_DIR}/zfs.ko"
+test -s "${ZFS_MODULES_DIR}/spl.ko"
 
 # K3s 离线组件：复用 build.py 的固定版本、URL 与 SHA-256 校验下载到缓存目录
 python3 - <<'PYK3S'

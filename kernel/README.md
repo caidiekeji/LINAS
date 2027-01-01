@@ -75,10 +75,21 @@ python3 kernel/build.py --out kernel/out --jobs "$(nproc)"
 3. 上传内核产物 artifact（保留 14 天）；
 4. 在 `debian:trixie` 容器内针对自研内核源码编译 `zfs-dkms`（OpenZFS 2.3.9），验证 ZFS 模块兼容。
 
-## 镜像集成与后续阶段
+## 镜像集成（Phase 2，已接入）
 
-当前镜像构建 `image/build.py` 默认仍使用 Debian 原厂 `6.12.123+deb13-amd64` 内核（稳定路径）。
-自研内核接入整机镜像需要完成两件事（下一阶段）：
-1. 用自研内核产物替换 rootfs 中的 `vmlinuz` 与 `/lib/modules/<release>`，重编或注入针对
-   `6.12.123-linas1` 编译的 `zfs.ko`/`spl.ko`；
-2. 在 UKI 打包前执行 `depmod`，并用 ukify 生成 `uname`/`osrel` 匹配的 UKI（支持 A/B 双槽回滚到原厂内核）。
+整机镜像默认使用自研内核：`image/build.py --kernel linas`（默认值），`--kernel debian` 仅作原厂内核回退：
+
+1. `image/prepare-ci-cache.sh` 在 `debian:trixie` 容器内执行 `python3 kernel/build.py` 编译自研内核，
+   将 `vmlinuz`、`modules-<release>.tar.gz`、`config` 与 `build-info.json` 输出到 `image/.cache/linas-kernel/`；
+   随后安装模块树、用 `update-initramfs` 生成与自研内核匹配的 `initrd.img-<release>`，并用 DKMS 针对
+   自研内核源码编译 OpenZFS 得到 `zfs.ko`/`spl.ko`（缓存到 `image/.cache/zfs-modules/<release>/`）。
+2. `image/build.py` 校验缓存并完成：自研内核 vmlinuz/initrd 打成 A/B 双槽 UKI（`verify_uki` 断言
+   `.uname` 等于自研 release）、完整模块树与 ZFS 模块注入 rootfs `/usr/lib/modules/<release>/`、
+   安装器 busybox initrd 从自研模块树提取 `ext4/overlay/loop/ahci/virtio/nvme` 等模块、
+   磁盘 manifest 写入 `kernel_mode=linas` 与 `kernel_release=<release>`。
+3. `.github/workflows/image.yml` 缓存键纳入 `kernel/**` 指纹，并在构建后断言镜像 manifest 记录的
+   `kernel_release` 与 `build-info.json` 一致。
+
+尚未覆盖的后续项：
+- 在 QEMU/真机用自研内核 UKI 完成冷启动验收（当前由 CI 完成编译、ZFS 联编与镜像构建校验）；
+- 在线更新从自研内核槽回滚到原厂内核槽的跨版本场景演练（两者 `/lib/modules` 目录已隔离）。
