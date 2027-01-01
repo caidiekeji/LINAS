@@ -297,15 +297,36 @@ jobs:
             cat "${ISO}.sha256" "${IMG}.img.gz.sha256"
             echo '\`\`\`'
           } > "$NOTES"
+          # GitHub Release API 偶发 5xx（大资产上传期间尤其明显）。发布必须可自愈：
+          # 任何一次调用失败都按指数退避重试，而不是让整个 40 分钟的镜像构建白跑。
+          gh_retry() {
+            local attempt=1 max=5 rc=0
+            until "$@"; do
+              rc=$?
+              if [ "$attempt" -ge "$max" ]; then
+                echo "::error::发布命令连续失败 ${max} 次（exit ${rc}）：$*" >&2
+                return "$rc"
+              fi
+              echo "::warning::发布命令失败（exit ${rc}），第 ${attempt}/${max} 次重试：$*" >&2
+              sleep $((attempt * 15))
+              attempt=$((attempt + 1))
+            done
+          }
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${EDIT_FLAGS}
+            gh_retry gh release edit "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${EDIT_FLAGS}
           else
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${CREATE_FLAGS}
+            gh_retry gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${CREATE_FLAGS}
           fi
-          gh release upload "$TAG" --clobber \
-            "${ISO_RELEASE_ASSETS[@]}" \
-            "${IMG}.img.gz" "${IMG}.img.gz.sha256" "${IMG}.img.sha256" "${IMG}.manifest.txt" \
+          RELEASE_ASSETS=(
+            "${ISO_RELEASE_ASSETS[@]}"
+            "${IMG}.img.gz" "${IMG}.img.gz.sha256" "${IMG}.img.sha256" "${IMG}.manifest.txt"
             "${UPDATE_ASSETS[@]}"
+          )
+          # 逐个资产上传：单个资产失败只重试该资产（--clobber 会清理半截上传），
+          # 避免整组重传 3 GiB+ 数据再次撞上平台 5xx。
+          for asset in "${RELEASE_ASSETS[@]}"; do
+            gh_retry gh release upload "$TAG" --clobber "$asset"
+          done
 
           # latest 标签是滚动发布：上传成功后再清理旧版本的安装介质与镜像资产，
           # 避免 Release 无限膨胀（每个版本约 3.7 GiB）。当前版本的资产一律保留。
