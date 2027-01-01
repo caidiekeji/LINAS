@@ -137,6 +137,22 @@
 - **CSS 禁止硬编码，统一 token 管理**：清理 `style.css`、`fm.css`、`desktop.css`、`fnos.css`、`liquid-glass.css`、`media-apps.css` 的全部颜色字面量（`#hex`/`rgb()`/`hsl()`）与 JS 内联样式中的硬编码色值（含 `var(--danger, #xxx)` 这类兜底硬编码）；白色/黑色透明度统一映射到 `--c-white-aXX` / `--c-black-aXX`；新增语义令牌 `--menubar-pill-bg`、`--menubar-dot-glow`、`--dock-tip-ink`、`--warning-solid`、`--maint-banner-bg`、`--c-black` 等，并将 fnos.css 深色私有令牌块上移至 `tokens.css` 深色块统一收口。
 - **防回归门禁**：`fm-contract.test.js` 新增「一功能一页面，卡片靠 data-gap-key 精确归属」与「CSS 禁止硬编码颜色，必须统一走 tokens.css 令牌」两条契约测试（含对新增令牌的定义断言）。前端测试 79/79 通过。
 
+
+## 6.6 自研内核工程 Phase 1（fork Linux 内核源码，2027-01-02）
+
+用户明确选择「自己 fork 内核源码自研」。本阶段交付可运行的内核源码工程与 CI 真实编译流水线：
+
+- 新建 `kernel/` 工程：基线为上游 **Linux 6.12.123 LTS**（`kernel/version.env` 固定官方 kernel.org 下载 URL 与 SHA256 `392e4f76…d37d5`）。
+- 补丁集 `kernel/patches/`（quilt 风格 `series` 管理，构建时强制 `patch -p1 --fuzz=0` 零模糊应用，已应用则幂等跳过）：
+  - `0001-linas-release-and-banner.patch`：`EXTRAVERSION = -linas1`（`uname -r` 与 `/lib/modules` 目录与 Debian 原厂隔离，回滚不冲突）+ `/proc/version` 带 `LINAS-NAS` 标识；
+  - `0002-linas-proc-info.patch`：新增 `/proc/linas` 只读节点（`linas_info.c`），输出 product/release/arch。
+  - 两补丁均基于下载的上游 v6.12.123 真实源码用 `diff -u` 生成，本机 `patch` 实测零 fuzz 应用且与预期文件字节级一致。
+- NAS 配置 fragment `kernel/config/linas-nas.config`：panic/oops 5 秒自动重启自愈、EXT4/BTRFS/XFS/F2FS、MD 阵列与设备映射、AES-NI/DM-Crypt 加密、Docker/K3s 完整 cgroup/namespace/nftables、主流 1G/2.5G/10G 网卡与可选 BBR。`build.py` 在 `merge_config.sh` + `olddefconfig` 后校验 fragment 内所有符号在 `.config` 中存在，防止 Kconfig 拼写漂移。
+- 构建器 `kernel/build.py`：支持完整编译（bzImage + modules + modules_install + depmod + Module.symvers 打包 `vmlinuz-<release>`、`modules-<release>.tar.gz`、`build-info.json`）与 `--prepare-only`。
+- CI：新增 `.github/workflows/kernel.yml`（`kernel/**` 变更或手动触发），真实编译内核、校验产物并上传 artifact，并在 `debian:trixie` 容器内对自研内核源码编译 `zfs-dkms`（OpenZFS）验证 ZFS 模块兼容；主 `ci.yml` 门禁也纳入 `kernel/tests` 单元测试（7/7 本地通过）。
+- 新增 `.gitattributes` 强制 `*.patch` 与 `kernel/**` 保持 LF，防止 Windows checkout CRLF 导致补丁失败。
+- **当前边界**：`image/build.py` 默认仍用 Debian 原厂内核（稳定路径）；自研内核替换整机 rootfs 模块目录 + 对应 ZFS 模块重编 + UKI 打包为下一阶段接入项。
+
 ## 7. 维护规则
 
 1. 任何 PRD 外新增能力必须先在 `00-index.md` 编号反查表中登记或明确标“实验/范围外”；禁止只写代码不更新 PRD。

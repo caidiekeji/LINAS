@@ -1,0 +1,5 @@
+# 内核补丁与内核构建脚本在 Windows 检出时必须保持 LF，否则 patch/make 在 Linux 构建失败
+*.patch text eol=lf
+kernel/** text eol=lf
+kernel/*.py text eol=lf
+kernel/tests/*.py text eol=lf

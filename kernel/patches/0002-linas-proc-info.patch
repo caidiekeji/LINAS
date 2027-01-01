@@ -1,0 +1,61 @@
+From: LINAS Kernel Team <kernel@linas.local>
+Subject: [LINAS 2/2] Expose /proc/linas kernel identity node
+
+动机：
+为监控代理、安装器与运维排障提供稳定的自研内核身份节点 /proc/linas。
+只在内核启动 subsys_initcall 阶段注册一个只读 procfs 文件（0444），
+不修改任何现有内核数据结构或执行路径。
+
+API 依赖仅限长期稳定的 proc_create_single / seq_printf / utsname。
+---
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -16,6 +16,8 @@
+ obj-$(CONFIG_MULTIUSER) += groups.o
+ obj-$(CONFIG_VHOST_TASK) += vhost_task.o
+ 
++obj-y += linas_info.o
++
+ ifdef CONFIG_FUNCTION_TRACER
+ # Do not trace internal ftrace files
+ CFLAGS_REMOVE_irq_work.o = $(CC_FLAGS_FTRACE)
+--- /dev/null
++++ b/kernel/linas_info.c
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * LINAS kernel identity node: /proc/linas
++ *
++ * Read-only identity information for monitoring agents and the installer.
++ * Format is key: value per line for stable machine parsing.
++ */
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/utsname.h>
++
++static int linas_info_show(struct seq_file *m, void *unused)
++{
++	seq_printf(m, "product: LINAS NAS Kernel\n");
++	seq_printf(m, "release: %s\n", init_uts_ns.name.release);
++	seq_printf(m, "arch: %s\n", init_uts_ns.name.machine);
++	return 0;
++}
++
++static int __init linas_info_init(void)
++{
++	if (!proc_create_single("linas", 0444, NULL, linas_info_show))
++		return -ENOMEM;
++	return 0;
++}
++
++static void __exit linas_info_exit(void)
++{
++	remove_proc_entry("linas", NULL);
++}
++
++subsys_initcall(linas_info_init);
++module_exit(linas_info_exit);
++MODULE_LICENSE("GPL");
+

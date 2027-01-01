@@ -1,0 +1,4 @@
+# LINAS 内核补丁清单（按顺序以 patch -p1 应用）
+# 每个补丁必须：1) 仅针对 series 中基线版本编写；2) 带动机说明；3) 能通过补丁应用测试。
+0001-linas-release-and-banner.patch
+0002-linas-proc-info.patch

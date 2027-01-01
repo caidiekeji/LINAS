@@ -1,0 +1,138 @@
+name: linas-kernel
+
+# 自研内核 CI：真实编译内核并验证 ZFS 模块可针对自研内核源码编译。
+# 仅在 kernel/ 或本工作流变更、或手动触发时运行，避免普通前端提交消耗编译资源。
+
+on:
+  push:
+    paths:
+      - "kernel/**"
+      - ".github/workflows/kernel.yml"
+  workflow_dispatch:
+    inputs:
+      verify_zfs:
+        description: "是否编译 OpenZFS 模块验证与自研内核兼容"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linas-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Kernel project unit tests (fast gate)
+        run: |
+          python3 -m unittest discover -s kernel/tests -v
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev dwarves libncurses-dev \
+            zlib1g-dev zstd xz-utils curl patch kmod cpio python3
+
+      - name: Cache kernel source tarball
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/linas-kernel-cache
+          key: linas-kernel-tarball-${{ hashFiles('kernel/version.env') }}
+
+      - name: Fetch kernel source into cache (verified sha256)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/linas-kernel-cache
+          SRC_TGZ=$(python3 - <<'PY'
+          import sys; sys.path.insert(0, "kernel")
+          import build
+          c = build.load_version_env()
+          print(f"linux-{c['KERNEL_BASE_VERSION']}.tar.xz")
+          PY
+          )
+          if [ ! -f "/tmp/linas-kernel-cache/${SRC_TGZ}" ]; then
+            URL=$(python3 -c "import sys; sys.path.insert(0,'kernel'); import build; print(build.load_version_env()['KERNEL_TARBALL_URL'])")
+            curl -fsSL --retry 5 --retry-all-errors -o "/tmp/linas-kernel-cache/${SRC_TGZ}" "$URL"
+          fi
+
+      - name: Build LINAS kernel (bzImage + modules)
+        run: |
+          mkdir -p /tmp/linas-kernel-work
+          SRC_TGZ=$(ls /tmp/linas-kernel-cache/linux-*.tar.xz | head -1)
+          cp -f "$SRC_TGZ" /tmp/linas-kernel-work/
+          python3 kernel/build.py \
+            --work-dir /tmp/linas-kernel-work \
+            --out "$RUNNER_TEMP/kernel-out" \
+            --jobs "$(nproc)"
+
+      - name: Verify kernel artifacts
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          out = Path(os.environ["RUNNER_TEMP"]) / "kernel-out"
+          info = json.loads((out / "build-info.json").read_text())
+          print(json.dumps(info, ensure_ascii=False, indent=2))
+          rel = info["release"]
+          assert info["base_version"] in rel, f"release 不包含基线版本: {rel}"
+          assert info.get("extraversion_suffix", "") in rel, f"release 缺少自研标识: {rel}"
+          assert (out / info["vmlinuz"]).stat().st_size > 1024 * 1024, "bzImage 体积异常"
+          assert (out / info["modules_tarball"]).stat().st_size > 1024 * 1024, "模块包体积异常"
+          assert (out / "Module.symvers").stat().st_size > 0, "缺少 Module.symvers（ZFS 联编必需）"
+          print(f"Kernel artifacts OK: release={rel}")
+          PY
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linas-kernel-artifacts
+          path: |
+            ${{ runner.temp }}/kernel-out/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Verify OpenZFS modules compile against LINAS kernel
+        if: github.event_name != 'workflow_dispatch' || inputs.verify_zfs
+        run: |
+          set -euo pipefail
+          REL=$(python3 -c "import json,os;print(json.load(open(os.environ['RUNNER_TEMP']+'/kernel-out/build-info.json'))['release'])")
+          BASE=$(python3 -c "import sys;sys.path.insert(0,'kernel');import build;print(build.load_version_env()['KERNEL_BASE_VERSION'])")
+          KSRC="/tmp/linas-kernel-work/linux-${BASE}"
+          test -f "${KSRC}/Module.symvers"
+          test -f "${KSRC}/include/generated/autoconf.h"
+          echo "Building OpenZFS for release=${REL} against ${KSRC}"
+
+          docker run --rm \
+            -v "${KSRC}:/kbuild:ro" \
+            -e KREL="${REL}" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            debian:trixie bash -euxo pipefail -c '
+              rm -f /etc/apt/apt.conf.d/docker-clean
+              printf '%s\n' 'deb http://deb.debian.org/debian trixie main contrib non-free-firmware' 'deb http://deb.debian.org/debian-security trixie-security main contrib non-free-firmware' > /etc/apt/sources.list.d/linas.list
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                ca-certificates build-essential autoconf automake libtool pkg-config \
+                dkms libssl-dev libelf-dev bc bison flex zstd \
+                uuid-dev libblkid-dev libudev-dev zlib1g-dev libaio-dev libattr1-dev gawk \
+                zfs-dkms
+              # 自研内核源码树（只读挂载）链接到 modules/<KREL>/build
+              mkdir -p /lib/modules/${KREL}
+              ln -sfn /kbuild /lib/modules/${KREL}/build
+              VER=$(awk -F= "/^PACKAGE_VERSION=/{gsub(/\"/,\"\",\$2);print \$2}" /usr/src/zfs-*/dkms.conf | head -1)
+              echo "OpenZFS version: ${VER}"
+              dkms add -m zfs -v "${VER}" || true
+              dkms build -m zfs -v "${VER}" -k "${KREL}"
+              MODDIR="/var/lib/dkms/zfs/${VER}/${KREL}/module"
+              if [ ! -d "${MODDIR}" ]; then MODDIR="/var/lib/dkms/zfs/${VER}/build/module"; fi
+              ls -lh "${MODDIR}"
+              find "${MODDIR}" -name "zfs.ko*" -o -name "spl.ko*" | grep -q zfs
+              find "${MODDIR}" -name "zfs.ko*" -o -name "spl.ko*" | grep -q spl
+            '

@@ -1,0 +1,33 @@
+From: LINAS Kernel Team <kernel@linas.local>
+Subject: [LINAS 1/2] Brand kernel release (-linas1) and proc banner
+
+动机：
+1) 自研内核必须与 Debian 原厂内核可区分（uname -r 为 6.12.123-linas1），
+   保证 /lib/modules 目录隔离、UKI 启动项区分与升级回滚路径清晰。
+2) /proc/version 输出带 LINAS-NAS 标识，现场排障可直接辨认内核来源。
+
+仅改字符串宏，不改变任何内核代码执行路径。
+---
+--- a/Makefile
++++ b/Makefile
+@@ -2,7 +2,7 @@
+ VERSION = 6
+ PATCHLEVEL = 12
+ SUBLEVEL = 123
+-EXTRAVERSION =
++EXTRAVERSION = -linas1
+ NAME = Baby Opossum Posse
+ 
+ # *DOCUMENTATION*
+--- a/init/version.c
++++ b/init/version.c
+@@ -36,7 +36,7 @@
+ early_param("hostname", early_hostname);
+ 
+ const char linux_proc_banner[] =
+-	"%s version %s"
++	"%s version %s (LINAS-NAS)"
+ 	" (" LINUX_COMPILE_BY "@" LINUX_COMPILE_HOST ")"
+ 	" (" LINUX_COMPILER ") %s\n";
+ 
+

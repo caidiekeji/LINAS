@@ -16,3 +16,6 @@ __pycache__/
 /.agents/
 /.claude/
 /node_modules
+
+/kernel/out/
+/kernel/.build/

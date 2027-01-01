@@ -53,6 +53,7 @@ jobs:
         run: |
           python3 -m unittest discover -s image/tests -p 'test_*.py' -v
           python3 -m unittest discover -s packaging/tests -p 'test_*.py' -v
+          python3 -m unittest discover -s kernel/tests -p 'test_*.py' -v
 
       - name: Systemd unit, migration, config syntax and frontend gates
         run: |
