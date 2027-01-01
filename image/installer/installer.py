@@ -329,29 +329,7 @@ def write_and_verify_image(src: Path, dst: Path, expected_bytes_min: int = 0) ->
     part_size = block_size(str(dst))
     if image_size > part_size:
         raise RuntimeError(f"映像 {src.name} ({image_size} B) 超过目标分区 ({part_size} B)，拒绝写入")
-    with src.open("rb") as probe:
-        is_gzip = probe.read(2) == b"\x1f\x8b"
-    if is_gzip:
-        # ISO 内的 LIVE.IMG 为 gzip -1 压缩的 ext4（内置 Docker 后控制 ISO < 2 GiB）。
-        # 流式解压写入目标分区，避免把整份镜像展开到安装器内存/临时盘。
-        import gzip
-        trailer = src.stat().st_size
-        with src.open("rb") as tail:
-            tail.seek(max(0, trailer - 4))
-            raw_size = int.from_bytes(tail.read(4), "little")
-        if raw_size and raw_size > part_size:
-            raise RuntimeError(f"解压后映像 ({raw_size} B) 超过目标分区 ({part_size} B)，拒绝写入")
-        chunk = 4 * MIB
-        with gzip.open(src, "rb") as inp, dst.open("wb", buffering=chunk) as out:
-            while True:
-                buf = inp.read(chunk)
-                if not buf:
-                    break
-                out.write(buf)
-            out.flush()
-            os.fsync(out.fileno())
-    else:
-        run(["dd", f"if={src}", f"of={dst}", "bs=4M", "conv=fsync", "status=none"])
+    run(["dd", f"if={src}", f"of={dst}", "bs=4M", "conv=fsync", "status=none"])
     if expected_bytes_min and part_size < expected_bytes_min:
         raise RuntimeError(f"目标分区容量异常: {dst}")
 
