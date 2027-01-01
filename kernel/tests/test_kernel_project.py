@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import tempfile
@@ -122,20 +123,67 @@ class KernelProjectStaticTests(unittest.TestCase):
         self.assertIn("CONFIG_PANIC_ON_OOPS", seen)
         self.assertIn("CONFIG_EXT4_FS", seen)
         self.assertIn("CONFIG_NF_TABLES", seen)
+        # 整机镜像实际依赖的驱动（外接盘 / 容器网络 / 套接字诊断 / WireGuard）
+        for key in ("CONFIG_EXFAT_FS", "CONFIG_NTFS3_FS", "CONFIG_WIREGUARD",
+                    "CONFIG_MACVLAN", "CONFIG_IPVLAN", "CONFIG_INET_DIAG", "CONFIG_UNIX_DIAG"):
+            self.assertIn(key, seen)
 
     def test_verify_fragment_symbols(self):
-        cfg = self_cfg = Path(tempfile.mkdtemp()) / ".config"
+        tmp = Path(tempfile.mkdtemp())
+        cfg = tmp / ".config"
         try:
-            cfg.write_text("CONFIG_A=y\n# CONFIG_B is not set\nCONFIG_C=m\n", encoding="utf-8")
-            frag = cfg.parent / "frag.config"
-            frag.write_text("CONFIG_A=y\nCONFIG_B=y\nCONFIG_C=m\n", encoding="utf-8")
+            cfg.write_text(
+                "CONFIG_A=y\n# CONFIG_B is not set\nCONFIG_C=m\n"
+                "CONFIG_D=y\nCONFIG_E=%s\nCONFIG_PANIC_TIMEOUT=5\n" % '"cubic"',
+                encoding="utf-8")
+            frag = tmp / "frag.config"
+            # A=y 请求 y 最终 y；C=m 最终 m；D 请求 m 最终 y（更强）；E/整数精确一致
+            frag.write_text("CONFIG_A=y\nCONFIG_C=m\n"
+                            "CONFIG_D=m\nCONFIG_E=\"cubic\"\nCONFIG_PANIC_TIMEOUT=5\n",
+                            encoding="utf-8")
             kb.verify_fragment_symbols(cfg, frag)
             # 未知符号必须报错（例如拼错的 R8126）
             frag.write_text("CONFIG_A=y\nCONFIG_TYPO_NOT_EXIST=m\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 kb.verify_fragment_symbols(cfg, frag)
+            # 请求 y 但最终未启用（依赖不满足）必须报错
+            frag.write_text("CONFIG_A=y\nCONFIG_B=y\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                kb.verify_fragment_symbols(cfg, frag)
+            # 请求 m 但最终 n 必须报错
+            cfg.write_text("CONFIG_A=y\n# CONFIG_C is not set\n", encoding="utf-8")
+            frag.write_text("CONFIG_C=m\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                kb.verify_fragment_symbols(cfg, frag)
+            # 请求 y 但最终 m（更弱）必须报错
+            cfg.write_text("CONFIG_A=m\n", encoding="utf-8")
+            frag.write_text("CONFIG_A=y\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                kb.verify_fragment_symbols(cfg, frag)
+            # 整数/字符串值不一致必须报错
+            cfg.write_text("CONFIG_PANIC_TIMEOUT=0\nCONFIG_DEFAULT_TCP_CONG=\"reno\"\n", encoding="utf-8")
+            frag.write_text("CONFIG_PANIC_TIMEOUT=5\nCONFIG_DEFAULT_TCP_CONG=\"cubic\"\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                kb.verify_fragment_symbols(cfg, frag)
         finally:
-            shutil.rmtree(cfg.parent, ignore_errors=True)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_package_modules_strips_build_symlinks(self):
+        if os.name != "posix":
+            self.skipTest("符号链接测试仅在 POSIX 宿主执行")
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            mod_root = tmp / "lib" / "modules" / "6.12.123-linas1"
+            mod_root.mkdir(parents=True)
+            (mod_root / "modules.dep").write_text("", encoding="utf-8")
+            (mod_root / "build").symlink_to("/tmp/linas-kernel-work/linux-6.12.123")
+            (mod_root / "source").symlink_to("/tmp/linas-kernel-work/linux-6.12.123")
+            kb.strip_dev_symlinks(mod_root)
+            self.assertFalse((mod_root / "build").is_symlink())
+            self.assertFalse((mod_root / "source").is_symlink())
+            self.assertTrue((mod_root / "modules.dep").is_file())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

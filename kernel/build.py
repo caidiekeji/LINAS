@@ -141,31 +141,63 @@ def prepare_source(cfg: dict[str, str], work_dir: Path) -> Path:
     return src
 
 
-def verify_fragment_symbols(config_path: Path, fragment: Path) -> list[str]:
-    """校验 fragment 中的 CONFIG_ 符号都真实存在 .config 中（防止拼错 Kconfig 符号）。
-
-    注：值为 =y/=m 的符号在依赖不满足时可能被置为 '# CONFIG_X is not set'，
-    或特定条件符号被忽略；这里只强制要求符号在 .config 中有记录，返回未生效项用于告警。
-    """
-    text = config_path.read_text(encoding="utf-8", errors="replace")
-    present = set()
-    for line in text.splitlines():
-        line = line.strip()
+def parse_config_values(config_path: Path) -> dict[str, str]:
+    """把 .config 解析为 {CONFIG_X: value}，未启用符号统一记为 n。"""
+    values: dict[str, str] = {}
+    for raw in config_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
         if line.startswith("# CONFIG_") and line.endswith(" is not set"):
-            present.add(line.split()[1].rstrip())
+            values[line.split()[1].rstrip()] = "n"
         elif line.startswith("CONFIG_") and "=" in line:
-            present.add(line.split("=", 1)[0].strip())
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    return values
+
+
+def verify_fragment_symbols(config_path: Path, fragment: Path) -> list[str]:
+    """校验 fragment 中每个 CONFIG_ 符号都进入最终 .config 且确实生效。
+
+    - 符号未出现在 .config（拼错或当前内核不存在）→ 报错。
+    - 请求 =y 但最终不是 y，或请求 =m 但最终是 n（依赖不满足或被覆盖）→ 报错；
+      请求 =m 最终为 y 视为满足（更强）。
+    - 其他值（整数/字符串）必须与 .config 完全一致。
+
+    返回最终 .config 中存在的全部符号（供审计）。
+    """
+    values = parse_config_values(config_path)
     missing: list[str] = []
+    unsatisfied: list[str] = []
     for raw in fragment.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        key = line.split("=", 1)[0].strip()
-        if key not in present:
+        key, want = (part.strip() for part in line.split("=", 1))
+        if key not in values:
             missing.append(key)
+            continue
+        got = values[key]
+        if want == "m":
+            if got not in ("y", "m"):
+                unsatisfied.append(f"{key}: 请求 =m，最终 ={got}")
+        elif got != want:
+            unsatisfied.append(f"{key}: 请求 ={want}，最终 ={got}")
     if missing:
         raise RuntimeError("内核 fragment 中存在不被当前内核版本识别的配置符号：" + ", ".join(missing))
-    return sorted(present)
+    if unsatisfied:
+        raise RuntimeError("内核 fragment 配置项未生效（依赖不满足或被 Kconfig 覆盖）：" + "; ".join(unsatisfied))
+    return sorted(values)
+
+
+def strip_dev_symlinks(module_root: Path) -> None:
+    """删除 modules_install 生成的 build/source 绝对路径符号链接。
+
+    它们指向构建机上的临时内核源码目录，不能进入可分发模块包，否则安装到
+    目标 rootfs 后会留下悬空链接（或覆盖目标主机的 /lib/modules/<rel>/build）。
+    """
+    for name in ("build", "source"):
+        link = module_root / name
+        if link.is_symlink() or link.exists():
+            link.unlink()
 
 
 def build_config(source_dir: Path, fragment: Path = CONFIG_FRAGMENT) -> None:
@@ -198,9 +230,11 @@ def package_modules(source_dir: Path, out_dir: Path, release: str, jobs: int) ->
         run_cmd(["depmod", "-b", str(staging), "-a", release], check=False)
     else:
         print("[warn] 未找到 depmod，跳过模块依赖索引生成（需 kmod 包）", flush=True)
+    mod_root = staging / "lib" / "modules" / release
+    strip_dev_symlinks(mod_root)
     archive = out_dir / f"modules-{release}.tar.gz"
     with tarfile.open(archive, "w:gz") as tf:
-        tf.add(staging / "lib" / "modules" / release, arcname=f"lib/modules/{release}")
+        tf.add(mod_root, arcname=f"lib/modules/{release}")
     shutil.rmtree(staging)
     return archive
 
