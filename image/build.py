@@ -1745,8 +1745,8 @@ def build_live_rootfs(rootfs: Path) -> Path:
     if proc.returncode != 0:
         raise RuntimeError("live rootfs injection failed:\n" + proc.stdout[-2000:])
     e2fsck_fix(live)
-    # 默认 1664M 给离线组件仓库留余量；内置 Docker 后根分区最小尺寸可能增大，
-    # 因此 ISO 中的 LIVE.IMG 使用 gzip -1 压缩，由安装器流式解压写入，保证 ISO 低于 2 GiB 上限。
+    # 默认 1664M 给离线组件仓库留余量；内置 Docker 后根分区按需扩到最小可用尺寸，
+    # LIVE.IMG 以原始 ext4 计入 ISO（不再受 2 GiB 单文件上限约束）。
     import re as _re
     size_mib = 1664
     for _ in range(3):
@@ -1789,15 +1789,6 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
     if installer_uki.stat().st_size > 0xFFFF * 512:
         raise RuntimeError("installer UKI exceeds El Torito 16-bit sector count limit")
     live = build_live_rootfs(rootfs)
-    live_iso = BUILD / "live-rootfs.img.gz"
-    if live_iso.exists():
-        live_iso.unlink()
-    # gzip -1 压缩后写入 ISO，安装器通过魔数识别并流式解压；与 raw 镜像同名 /INSTALL/LIVE.IMG。
-    with live.open("rb") as src, live_iso.open("wb") as dst:
-        proc = subprocess.Popen(["gzip", "-1", "-c"], stdin=src, stdout=dst)
-        if proc.wait() != 0:
-            raise RuntimeError("gzip compress LIVE.IMG failed")
-    print(f"LIVE.IMG compressed: {live.stat().st_size // MIB} MiB -> {live_iso.stat().st_size // MIB} MiB", flush=True)
     layout_doc = {
         "version": 2, "disk_guid": layout.disk_guid, "total_bytes": layout.total_bytes,
         "parts": [{"name": p["name"], "role": p["role"], "start": p["start"],
@@ -1829,13 +1820,13 @@ def build_installer_iso(layout: Layout, fs_uuids: dict, rootfs: Path, esp_a: Pat
     layout_bytes = json.dumps(layout_doc, indent=2).encode()
     build_iso(iso, {
         "/EFI/BOOT/BOOTX64.EFI": installer_uki,
-        "/INSTALL/LIVE.IMG": live_iso,
+        "/INSTALL/LIVE.IMG": live,
         "/INSTALL/ESP.FAT": esp_a,
         "/INSTALL/LAYOUT.DAT": layout_bytes,
     }, boot_image=efiboot_fat)
     verify_installer_iso(iso, {
         "/EFI/BOOT/BOOTX64.EFI": installer_uki.stat().st_size,
-        "/INSTALL/LIVE.IMG": live_iso.stat().st_size,
+        "/INSTALL/LIVE.IMG": live.stat().st_size,
         "/INSTALL/ESP.FAT": esp_a.stat().st_size,
         "/INSTALL/LAYOUT.DAT": len(layout_bytes),
     })

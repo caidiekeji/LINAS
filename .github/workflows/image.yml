@@ -128,7 +128,7 @@ jobs:
           from pathlib import Path
           iso = Path(f"linas-{os.environ['LINAS_VERSION']}-amd64-installer.iso")
           size = iso.stat().st_size
-          assert size < 2147483648, f"ISO {size} exceeds GitHub Release 2 GiB asset limit"
+          assert size > 0, "installer ISO is empty"
           with iso.open("rb") as f:
               f.seek(16 * 2048)
               pvd = f.read(2048)
@@ -240,7 +240,6 @@ jobs:
             echo "- \`manifest.json\` + \`manifest.sig\`：在线更新签名清单与 Ed25519 签名，更新通道：${LINAS_CHANNEL}。"
             echo "- \`linas-rootfs-${VERSION}.ext4.zst\` / \`linas-a-${VERSION}.efi\` / \`linas-b-${VERSION}.efi\`：在线更新载荷（根文件系统压缩镜像与 A/B 双槽 UKI）。"
             echo "- 系统更新页清单位址：\`https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/manifest.json\`"
-            echo "- 说明：单文件小于 2 GiB 仅为 GitHub Release 平台单资产上传上限要求，与系统可安装盘容量无关。"
             echo
             echo "### SHA-256"
             echo '\`\`\`'

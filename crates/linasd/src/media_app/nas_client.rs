@@ -296,6 +296,9 @@ impl NasClient {
 }
 
 fn is_token_line(s: &str) -> bool {
+    // 调用方传入的原始行带 CRLF；必须先去掉行尾再校验控制字符，
+    // 否则 Set-Cookie / Content-Type 等响应头会被全部丢弃。
+    let s = s.trim_end_matches(['\r', '\n']);
     s.len() >= 3
         && s.contains(':')
         && s.chars()
@@ -530,5 +533,13 @@ mod tests {
         assert!(normalize_base_addr("http://example.com:8443").is_err());
         assert!(normalize_base_addr("http://192.168.1.10:8443").is_err());
         assert!(normalize_base_addr("127.0.0.1:notaport").is_err());
+    }
+
+    #[test]
+    fn response_header_lines_with_crlf_are_accepted() {
+        assert!(is_token_line("set-cookie: linas_session=abc; Path=/; HttpOnly\r\n"));
+        assert!(is_token_line("Content-Type: application/json\r\n"));
+        assert!(!is_token_line("set-cookie linas_session=abc\r\n"));
+        assert!(!is_token_line("set-cookie: bad\x00value\r\n"));
     }
 }
