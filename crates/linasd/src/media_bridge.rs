@@ -43,7 +43,7 @@ pub fn internal_token_path() -> PathBuf {
     PathBuf::from("/run/linas/internal-api.token")
 }
 
-fn valid_token(raw: &str) -> Option<String> {
+pub(crate) fn valid_token(raw: &str) -> Option<String> {
     let token = raw.trim();
     // 令牌由 `crypto::random_token(32)` 生成，是 32 字节的 base64url(no-pad) 文本：43 个字符，
     // 字母表包含 '-' 与 '_'。旧实现只接受纯字母数字，导致刚写入的令牌再次读取时永远校验失败。

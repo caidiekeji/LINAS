@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::{
     error::{ApiError, ApiResult},
-    media_bridge::{MediaLeaseDto, load_or_create_token},
+    media_bridge::{MediaLeaseDto, load_or_create_token, valid_token},
 };
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -124,8 +124,8 @@ impl NasClient {
     fn read_token(&self) -> Result<String, String> {
         if let Ok(raw) = std::fs::read_to_string(&self.token_path) {
             let t = raw.trim();
-            if t.len() >= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return Ok(t.to_string());
+            if let Some(token) = valid_token(t) {
+                return Ok(token);
             }
         }
         load_or_create_token(&self.token_path).map_err(|e| format!("读取内部桥 token 失败: {e}"))
@@ -190,9 +190,20 @@ impl NasClient {
             let v: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
             let msg = v["detail"]
                 .as_str()
+                .or_else(|| v["error"]["message"].as_str())
                 .or_else(|| v["title"].as_str())
-                .unwrap_or("未登录或会话已过期");
-            return Err(msg.chars().take(200).collect());
+                .map(|s| s.chars().take(200).collect())
+                .unwrap_or_else(|| {
+                    format!(
+                        "主 NAS 内部接口返回 HTTP {}: {}",
+                        reply.status.as_u16(),
+                        String::from_utf8_lossy(&reply.body)
+                            .chars()
+                            .take(160)
+                            .collect::<String>()
+                    )
+                });
+            return Err(msg);
         }
         reply.json()
     }

@@ -125,6 +125,9 @@ async fn post(app: &Router, uri: &str, cookie: Option<&str>, body: Value) -> Res
 }
 
 async fn boot_nas() -> NasHarness {
+    // 必须在 Config::for_test 读取 LINAS_INTERNAL_TOKEN_FILE 之前初始化共享令牌文件，
+    // 否则主 NAS 使用默认路径、影音子应用使用临时路径，内部桥会因令牌不一致返回 401。
+    let _ = shared_token_file();
     let dir = tempfile::tempdir().unwrap();
     let (router, state) = linasd::init_app(Config::for_test(dir.path().join("nas")))
         .await
