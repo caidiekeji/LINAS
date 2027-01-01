@@ -3052,6 +3052,7 @@ pub async fn init_app(
         .layer(middleware::from_fn(crate::security::shutdown_guard))
         .layer(middleware::from_fn(
             crate::request_id::request_id_middleware,
-        ));
+        ))
+        .layer(middleware::from_fn(crate::security::security_headers));
     Ok((router, state))
 }

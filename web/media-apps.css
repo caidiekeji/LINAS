@@ -1076,16 +1076,16 @@ input[type="range"]::-webkit-slider-thumb{border-color:var(--c-rgb-18-42-34-a24)
 .viewer-hls-bar select.hidden,.viewer-hls-bar button.hidden{display:none}
 .viewer-hls-bar .viewer-time{min-width:74px;font-size:11px;font-variant-numeric:tabular-nums;color:var(--c-rgb-238-244-240-a92,var(--c-white))}
 .viewer-hls-bar .viewer-bitrate{font-size:11px;font-variant-numeric:tabular-nums;color:var(--c-rgb-238-244-240-a72,var(--c-white));margin-left:auto}
-.viewer-hls-bar .viewer-bitrate.net-weak{color:var(--c-warning,#f5a524);font-weight:600}
+.viewer-hls-bar .viewer-bitrate.net-weak{color:var(--c-warning, var(--warning));font-weight:600}
 .viewer-hls-bar .viewer-bitrate:empty{display:none}
 .viewer-hls-bar .hls-vol{width:64px;flex:0 1 64px;min-width:44px}
 .viewer-hls-bar .vbtn{position:relative;min-width:34px;min-height:34px;justify-content:center;flex:0 0 auto}
 .viewer-hls-bar .vbtn-tag{position:absolute;right:2px;bottom:0;font-size:8px;font-weight:700;line-height:1}
-.viewer-subtitle{position:absolute;left:5%;right:5%;bottom:8%;text-align:center;color:#fff;font-weight:600;line-height:1.35;pointer-events:none;z-index:2;white-space:pre-line;text-shadow:0 1px 3px #000,0 0 2px #000;padding:0 4px}
+.viewer-subtitle{position:absolute;left:5%;right:5%;bottom:8%;text-align:center;color:var(--on-accent);font-weight:600;line-height:1.35;pointer-events:none;z-index:2;white-space:pre-line;text-shadow:0 1px 3px var(--c-black),0 0 2px var(--c-black);padding:0 4px}
 .viewer-subtitle:empty{display:none}
 .sub-settings-grid{display:grid;gap:12px}
 .sub-settings-grid label{display:grid;grid-template-columns:80px 1fr auto;align-items:center;gap:8px;font-size:13px}
-.sub-settings-grid input[type="range"]{width:100%;accent-color:var(--c-accent,var(--c-brand,#3b82f6))}
+.sub-settings-grid input[type="range"]{width:100%;accent-color:var(--c-accent, var(--c-brand, var(--accent)))}
 .sub-settings-grid .st-check-line{display:flex;gap:8px;align-items:center}
 .vstatus-box{display:flex;flex-direction:column;align-items:center;gap:10px;max-width:420px;padding:18px 20px;border-radius:14px;background:color-mix(in srgb,var(--c-060908) 78%,transparent);pointer-events:auto}
 .vstatus-box b{font-size:14px;color:var(--c-white)}

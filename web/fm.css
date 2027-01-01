@@ -38,7 +38,7 @@
 .fm-ibtn:hover { background: var(--surface-hover); color: var(--text-strong); }
 .fm-ibtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .fm-ibtn:disabled { opacity: .4; cursor: not-allowed; }
-.fm-ibtn.is-danger:hover { background: var(--danger); color: #fff; }
+.fm-ibtn.is-danger:hover { background: var(--danger); color: var(--on-accent); }
 .fm-ibtn.is-active { color: var(--accent); }
 
 .fm-selbar {
@@ -129,7 +129,7 @@
   color: transparent;
 }
 .fm-check .nav-ico { width: 13px; height: 13px; }
-.fm-item.is-selected .fm-check { background: var(--accent); border-color: var(--accent); color: #fff; }
+.fm-item.is-selected .fm-check { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .fm-view-list .fm-item.is-selected { background: var(--accent-soft); }
 .fm-view-grid .fm-item.is-selected { border-color: var(--accent); background: var(--accent-soft); }
 
@@ -183,8 +183,8 @@
 .fm-menu-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .fm-menu-item.is-danger { color: var(--danger); }
 .fm-menu-item.is-danger .nav-ico { color: var(--danger); }
-.fm-menu-item.is-danger:hover:not(:disabled) { background: var(--danger); color: #fff; }
-.fm-menu-item.is-danger:hover:not(:disabled) .nav-ico { color: #fff; }
+.fm-menu-item.is-danger:hover:not(:disabled) { background: var(--danger); color: var(--on-accent); }
+.fm-menu-item.is-danger:hover:not(:disabled) .nav-ico { color: var(--on-accent); }
 .fm-menu-item:disabled { opacity: .42; cursor: not-allowed; }
 .fm-menu-sep { height: 1px; margin: 4px 8px; background: var(--line-soft); }
 

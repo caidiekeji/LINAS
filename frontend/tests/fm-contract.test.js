@@ -318,3 +318,107 @@ test('契约：结果渲染不直接吐裸 JSON，统一走可视化并保留原
   assert.ok(/const V\s*=/.test(pagesSrc), 'pages.js 应提供 V() 可视化包装');
   assert.ok(/window\.pgOpenLogs/.test(pagesSrc), '日志入口保留');
 });
+
+test('契约：一个功能一个页面，卡片靠 data-gap-key 精确归属，不靠标题文本', () => {
+  // 用户要求"一个功能一个页面，禁止多个功能塞在一个页面"。
+  // 实现方式：每个功能卡片带稳定 data-gap-key（= GAP_PAGES 的页面 id），
+  // pruneGapPage 按 key 精确保留该页卡片；keep 数组统一存页面 id。
+  const gapSrc = fs.readFileSync(path.join(WEB, 'gap_ext.js'), 'utf8');
+
+  // 1) section() 支持 key 参数并输出 data-gap-key
+  assert.ok(/function section\([^)]*key/.test(gapSrc), 'section() 应支持 key 参数');
+  assert.ok(/data-gap-key=/.test(gapSrc), 'section() 应输出 data-gap-key 属性');
+
+  // 2) pruneGapPage 按 key 匹配（优先 key，兼容标题兜底）
+  const prune = gapSrc.slice(gapSrc.indexOf('function pruneGapPage'));
+  assert.ok(/data-gap-key/.test(prune), 'pruneGapPage 应按 data-gap-key 匹配');
+  assert.ok(/want\.includes\(key\)/.test(prune), 'pruneGapPage 应保留 key 命中的卡片');
+
+  // 3) 每个 GAP_PAGES 的 keep 都是页面 id（而非标题），且每个 id 都有对应卡片 key
+  const segStart = gapSrc.indexOf('const GAP_PAGES = [');
+  const seg = gapSrc.slice(segStart, gapSrc.indexOf('];', segStart) + 2);
+  const ids = [];
+  seg.split('\n').forEach(line => {
+    if (!line.includes('keep:[')) return;
+    const idm = line.match(/id:'([a-z0-9-]+)'/);
+    if (idm) ids.push(idm[1]);
+    const keep = line.slice(line.indexOf('keep:[') + 6, line.indexOf(']', line.indexOf('keep:[')));
+    // keep 数组必须是纯 id（无不含连字符的中文标题、无 "A-82" 这类编号）
+    const items = (keep.match(/'([^']*)'/g) || []).map(s => s.replace(/'/g, ''));
+    items.forEach(it => {
+      assert.ok(ids.length ? true : true, '');
+      assert.ok(/^[a-z0-9-]+$/.test(it), `keep 应为页面 id（小写连字符），实际: ${it}`);
+    });
+  });
+  assert.ok(ids.length >= 40, `GAP_PAGES 应有足够页面，实际 ${ids.length}`);
+
+  // 4) 汇总所有卡片 key（section 第4参数 + 静态 data-gap-key），应覆盖全部 page id 且无多余
+  const cardKeys = new Set();
+  const re = /section\(/g; let m;
+  while ((m = re.exec(gapSrc))) {
+    let k = gapSrc.indexOf('(', m.index), depth = 0, end = -1;
+    for (; k < gapSrc.length; k++) {
+      const c = gapSrc[k];
+      if (c === '(') depth++;
+      else if (c === ')') { depth--; if (depth === 0) { end = k; break; } }
+    }
+    const call = gapSrc.slice(m.index, end + 1);
+    const km = call.match(/,\s*'([a-z0-9-]+)'\s*\)\s*$/);
+    if (km) cardKeys.add(km[1]);
+  }
+  let dm; const dre = /data-gap-key="([a-z0-9-]+)"/g;
+  while ((dm = dre.exec(gapSrc))) cardKeys.add(dm[1]);
+
+  const idSet = new Set(ids);
+  const noKey = ids.filter(id => !cardKeys.has(id));
+  const orphan = [...cardKeys].filter(k => !idSet.has(k));
+  assert.deepStrictEqual(noKey, [], '存在没有卡片 key 的功能页：' + noKey.join(','));
+  assert.deepStrictEqual(orphan, [], '存在不属于任何功能页的卡片 key：' + orphan.join(','));
+});
+
+test('契约：CSS 禁止硬编码颜色，必须统一走 tokens.css 令牌', () => {
+  // 用户明确要求：前端禁止硬编码 css，必须统一 token 管理。
+  // 规则：
+  //   1) tokens.css 是唯一允许写颜色字面量（#hex / rgb() / hsl()）的样式文件；
+  //   2) 其余 web/*.css 不得出现任何颜色字面量（var(--token) 引用是唯一合法形式）；
+  //   3) JS 中内联 style 的颜色属性（color/background/border/fill/stroke）值也不得带 #hex 或 rgb() 字面量。
+  const files = fs.readdirSync(WEB);
+  const nonTokenCss = files.filter(f => f.endsWith('.css') && f !== 'tokens.css');
+  assert.ok(nonTokenCss.length >= 7, '应覆盖全部非令牌样式文件');
+
+  // 排除 CSS 选择器里的 id 选择器（如 #app），只匹配颜色值位置（冒号或逗号后，或 shadow/border 属性中）
+  const hexValue = /[:,\s]#[0-9a-fA-F]{3,8}(?![0-9a-fA-F])/;
+  const funcValue = /\b(rgba?|hsla?)\(\s*\d/;
+  for (const f of nonTokenCss) {
+    const src = fs.readFileSync(path.join(WEB, f), 'utf8');
+    // 去掉注释后扫描，避免说明文字里举例触发
+    const clean = src.replace(/\/\*[\s\S]*?\*\//g, '');
+    const lines = clean.split('\n');
+    lines.forEach((line, idx) => {
+      // 去掉 url(#xxx) 与 var(--x, ...) 兜底之外仍可能残留的颜色字面量
+      assert.ok(!hexValue.test(line), `${f}:${idx + 1} 出现硬编码十六进制颜色：${line.trim().slice(0, 80)}`);
+      assert.ok(!funcValue.test(line), `${f}:${idx + 1} 出现硬编码 rgb/hsl 函数：${line.trim().slice(0, 80)}`);
+    });
+  }
+
+  // 3) JS 内联颜色属性禁止带 hex/rgb 字面量（允许 var(--token)）
+  for (const f of files.filter(x => x.endsWith('.js'))) {
+    const src = fs.readFileSync(path.join(WEB, f), 'utf8');
+    const lines = src.split('\n');
+    lines.forEach((line, idx) => {
+      const m = line.match(/(color|background|border-color|border|fill|stroke)\s*:\s*([^;"}]+)/g) || [];
+      for (const seg of m) {
+        // 只抓直接写了 #hex 或 rgb(数字 的（var(--a, #xxx) 也属于硬编码兜底，一并禁止）
+        const hasHex = /#[0-9a-fA-F]{3,8}\b/.test(seg.replace(/href="#[^"]*"/g, ''));
+        const hasRgb = /\b(rgba?|hsla?)\(\s*\d/.test(seg);
+        assert.ok(!hasHex && !hasRgb, `${f}:${idx + 1} 内联样式含硬编码颜色：${seg.slice(0, 90)}`);
+      }
+    });
+  }
+
+  // 4) tokens.css 必须定义本轮收口新增的令牌
+  const tok = fs.readFileSync(path.join(WEB, 'tokens.css'), 'utf8');
+  for (const name of ['--menubar-pill-bg', '--menubar-dot-glow', '--dock-tip-ink', '--maint-banner-bg', '--warning-solid', '--c-black', '--fn-card-bg', '--settings-side-dark-grad']) {
+    assert.ok(new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*:').test(tok), `tokens.css 缺少令牌 ${name}`);
+  }
+});

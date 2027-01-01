@@ -129,6 +129,14 @@
 - 真实渲染验证（无头浏览器，深色主题）：字段表、对象数组表格、标签数组、深嵌套缩进树、空对象均渲染正确；表格修复了在 `.kv` 1fr 列中被压扁的问题（`.v.ge-wide` 整行 + `.ge-table` 样式）。
 - 门禁：`fm-contract.test.js` 新增"结果渲染不直接吐裸 JSON"断言，前端测试 77/77 通过。
 
+
+## 6.5 本轮验证（一功能一页面精确归属、全局安全响应头、CSS 统一 token，2027-01-02）
+
+- **一功能一页面（禁止多功能塞一页）**：定位根因为 `gap_ext.js` 靠中文标题匹配裁剪卡片（`pruneGapPage`），而部分 keep 与 section 标题带编号不一致（如 `恢复模式与紧急密码重置` vs `（A-100）`），导致卡片删不掉、跨页混入。改为每个功能卡片带稳定 `data-gap-key`（等于 `GAP_PAGES` 的页面 id），`keep` 统一存页面 id，按 id 精确匹配（保留标题兜底兼容）。46 个页面 id 与全部卡片 key 双向一一对应；用 linkedom 验证多卡片页裁剪后只剩该功能卡片。
+- **新增安全响应头中间件**（`security::security_headers`，挂载于 `init_app` 全局最外层）：所有响应默认带 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: same-origin`、`Permissions-Policy`（关闭 camera/mic/geolocation/payment）；仅当响应 `Content-Type: text/html` 且未自带 CSP 时附加完整 CSP（`object-src 'none'`、`base-uri 'self'`、`frame-ancestors 'none'` 等；因前端存在内联 onclick/style，`script-src`/`style-src` 暂含 `'unsafe-inline'`，待后续改事件委托后收紧）。附 Rust 单元测试。
+- **CSS 禁止硬编码，统一 token 管理**：清理 `style.css`、`fm.css`、`desktop.css`、`fnos.css`、`liquid-glass.css`、`media-apps.css` 的全部颜色字面量（`#hex`/`rgb()`/`hsl()`）与 JS 内联样式中的硬编码色值（含 `var(--danger, #xxx)` 这类兜底硬编码）；白色/黑色透明度统一映射到 `--c-white-aXX` / `--c-black-aXX`；新增语义令牌 `--menubar-pill-bg`、`--menubar-dot-glow`、`--dock-tip-ink`、`--warning-solid`、`--maint-banner-bg`、`--c-black` 等，并将 fnos.css 深色私有令牌块上移至 `tokens.css` 深色块统一收口。
+- **防回归门禁**：`fm-contract.test.js` 新增「一功能一页面，卡片靠 data-gap-key 精确归属」与「CSS 禁止硬编码颜色，必须统一走 tokens.css 令牌」两条契约测试（含对新增令牌的定义断言）。前端测试 79/79 通过。
+
 ## 7. 维护规则
 
 1. 任何 PRD 外新增能力必须先在 `00-index.md` 编号反查表中登记或明确标“实验/范围外”；禁止只写代码不更新 PRD。

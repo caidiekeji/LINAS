@@ -2303,6 +2303,39 @@ pub async fn shutdown_guard(req: axum::extract::Request, next: axum::middleware:
     next.run(req).await
 }
 
+/// 统一安全响应头（治理：所有响应默认 hardened，缺一不可）。
+/// 说明：前端大量内联 onclick/style，CSP 的 script-src/style-src 暂需 'unsafe-inline'，
+/// 其余维度（object-src/base-uri/frame-ancestors/connect-src/img-src）已收紧。
+/// 若响应已自带 CSP（如 files.rs 的内联预览 sandbox），则尊重其更严格策略，不覆盖。
+pub async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut resp = next.run(req).await;
+    let is_html = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().starts_with("text/html"))
+        .unwrap_or(false);
+    let h = resp.headers_mut();
+    // 防嗅探：一律禁止 MIME 类型猜测
+    h.entry(header::X_CONTENT_TYPE_OPTIONS).or_insert(HeaderValue::from_static("nosniff"));
+    // 防点击劫持：禁止被任何站点 iframe 嵌入
+    h.entry(header::X_FRAME_OPTIONS).or_insert(HeaderValue::from_static("DENY"));
+    // 不泄露来源路径
+    h.entry(header::REFERRER_POLICY).or_insert(HeaderValue::from_static("same-origin"));
+    // 关闭不需要的浏览器能力
+    h.entry(axum::http::HeaderName::from_static("permissions-policy")).or_insert(HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"));
+    // 仅 HTML 文档给完整 CSP；若响应已自带 CSP（如 files.rs 内联预览 sandbox），不覆盖
+    if is_html && !h.contains_key(header::CONTENT_SECURITY_POLICY) {
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+            ),
+        );
+    }
+    resp
+}
+
 pub async fn power_action(
     State(state): State<AppState>,
     Extension(req): Extension<RequestId>,
@@ -2430,5 +2463,51 @@ mod tests {
             "2026-12-23T12:34:56+00:00"
         );
         assert!(parse_cert_not_after("not-a-date").is_none());
+    }
+
+    #[tokio::test]
+    async fn security_headers_harden_html_and_json_responses() {
+        use axum::{
+            Json, Router,
+            body::Body,
+            http::{Request, header},
+            middleware,
+            routing::get,
+        };
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route(
+                "/html",
+                get(|| async {
+                    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], "<h1>ok</h1>")
+                }),
+            )
+            .route("/api", get(|| async { Json(json!({"ok": true})) }))
+            .layer(middleware::from_fn(super::security_headers));
+
+        let html = app
+            .clone()
+            .oneshot(Request::get("/html").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(html.headers()[header::X_CONTENT_TYPE_OPTIONS].to_str().unwrap(), "nosniff");
+        assert_eq!(html.headers()[header::X_FRAME_OPTIONS].to_str().unwrap(), "DENY");
+        assert_eq!(html.headers()[header::REFERRER_POLICY].to_str().unwrap(), "same-origin");
+        assert!(html
+            .headers()
+            .contains_key(axum::http::HeaderName::from_static("permissions-policy")));
+        let csp = html.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("object-src 'none'") && csp.contains("frame-ancestors 'none'"));
+
+        let json_resp = app
+            .oneshot(Request::get("/api").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(json_resp.headers()[header::X_CONTENT_TYPE_OPTIONS].to_str().unwrap(), "nosniff");
+        assert!(!json_resp.headers().contains_key(header::CONTENT_SECURITY_POLICY));
     }
 }

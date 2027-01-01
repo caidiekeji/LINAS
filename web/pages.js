@@ -577,7 +577,7 @@
           <div class="card"><div class="toolbar"><h3>在线更新</h3>${B('检查更新',"pgUpdateCheck()")}${B('刷新状态','pgReload()')}</div>
             <div class="kv"><div class="k">当前版本</div><div><b>${E(st.version || '—')}</b></div><div class="k">当前启动槽位</div><div>${E(st.active_slot || '—')}</div><div class="k">上一版本可回滚</div><div>${st.rollback_available ? tag('可回滚','ok') : '不可回滚'}</div><div class="k">更新包签名</div><div>${st.update_channel?.signed ? 'Ed25519 / RSA 签名校验已启用' : '未配置公钥'}</div></div>
             ${checkBox}
-            ${updateAvailable ? `<div class="card" style="margin-top:12px;background:rgba(0,122,255,.06)"><h3>发现新版本 ${E(latest)}</h3><p class="sub">${lc.notes ? E(lc.notes) : '包含系统与启动槽位更新。'}</p><div class="toolbar">${(!ready || ready.version !== latest) && !dl.active ? `<button class="btn primary" onclick="pgUpdateDownload()">下载更新包${lc.size_bytes ? '（约 '+E(pgBytes(lc.size_bytes))+'）' : ''}</button>` : ''}${(ready && ready.version === latest) ? `<button class="btn primary" onclick="pgUpdateOpenInstall()">安装更新</button>` : ''}</div></div>` : ''}
+            ${updateAvailable ? `<div class="card" style="margin-top:12px;background:var(--accent-soft)"><h3>发现新版本 ${E(latest)}</h3><p class="sub">${lc.notes ? E(lc.notes) : '包含系统与启动槽位更新。'}</p><div class="toolbar">${(!ready || ready.version !== latest) && !dl.active ? `<button class="btn primary" onclick="pgUpdateDownload()">下载更新包${lc.size_bytes ? '（约 '+E(pgBytes(lc.size_bytes))+'）' : ''}</button>` : ''}${(ready && ready.version === latest) ? `<button class="btn primary" onclick="pgUpdateOpenInstall()">安装更新</button>` : ''}</div></div>` : ''}
             ${(ready && (!updateAvailable || ready.version !== latest)) ? `<div class="card" style="margin-top:12px"><h3>已下载更新包 v${E(ready.version)}</h3><p class="sub">已完成签名、哈希和解压校验。</p><div class="toolbar"><button class="btn primary" onclick="pgUpdateOpenInstall()">安装更新</button></div></div>` : ''}
             <div id="pg-up-dlbox" style="margin-top:12px">${pgUpDlHtml(dl)}</div>
             <div id="pg-up-installbox" style="margin-top:12px"></div>
@@ -678,10 +678,10 @@
     if (state === 'idle' || (!d.version && !d.phase)) return '<p class="sub">尚未下载更新包。</p>';
     const pct = (d.percent == null ? 0 : Number(d.percent));
     const active = !!d.active || state === 'downloading' || state === 'verifying' || state === 'extracting';
-    const bar = `<div style="height:8px;border-radius:999px;background:rgba(127,127,127,.22);overflow:hidden;margin:8px 0"><div style="height:100%;width:${Math.max(0,Math.min(100,pct))}%;background:var(--accent,#0a84ff);transition:width .3s"></div></div>`;
+    const bar = `<div style="height:8px;border-radius:999px;background:var(--line-soft);overflow:hidden;margin:8px 0"><div style="height:100%;width:${Math.max(0,Math.min(100,pct))}%;background:var(--accent);transition:width .3s"></div></div>`;
     if (active) return `<div><div class="toolbar"><b>正在处理 v${E(d.version || '')}：${pgUpDlLabel(d.phase || state)}</b><button class="btn sm" onclick="pgUpdateCancelDownload()">取消下载</button></div>${bar}<div class="sub">${E(d.file || '')} · ${E(pgBytes(d.downloaded_bytes || 0))} / ${E(d.total_bytes ? pgBytes(d.total_bytes) : '未知')} · ${pct}%</div></div>`;
     if (state === 'ready') return `<div><div class="toolbar"><b>更新包 v${E(d.version || '')} 已就绪</b><button class="btn sm primary" onclick="pgUpdateOpenInstall()">安装更新</button></div><div class="sub">${E(d.bundle_dir || '')}</div></div>`;
-    if (state === 'failed') return `<div><div class="toolbar"><b style="color:var(--danger,#d00)">更新包处理失败</b><button class="btn sm" onclick="pgUpdateDownload()">重新下载</button></div><div class="sub">${E(d.error || '未知错误')}</div></div>`;
+    if (state === 'failed') return `<div><div class="toolbar"><b style="color:var(--danger)">更新包处理失败</b><button class="btn sm" onclick="pgUpdateDownload()">重新下载</button></div><div class="sub">${E(d.error || '未知错误')}</div></div>`;
     if (state === 'cancelled') return `<div><div class="toolbar"><b>已取消下载</b><button class="btn sm" onclick="pgUpdateDownload()">重新下载</button></div></div>`;
     return `<p class="sub">${E(pgUpDlLabel(state))}</p>`;
   }
@@ -933,7 +933,7 @@
     if (trial) {
       try {
         const tr = await api('/network/trials/active');
-        trial.innerHTML = tr.active ? `<div class="card" style="border-color:#b45309"><h3>网络配置试用中 ${tag('待确认','warn')}</h3><p class="sub">动作：${E(tr.action||'-')} · 目标：${E(tr.target||'-')} · 到期：${fmtDate(tr.expires_at)}</p><div class="toolbar"><button class="btn sm primary" onclick="pgAct('POST','/network/trials/${encodeURIComponent(tr.trial_token)}/commit',{},'提交并保留本次网络配置？','网络配置已提交')">提交并保留</button><button class="btn sm danger" onclick="pgAct('POST','/network/trials/${encodeURIComponent(tr.trial_token)}/rollback',{},'回滚到修改前的网络配置？','已回滚')">回滚</button></div></div>` : '';
+        trial.innerHTML = tr.active ? `<div class="card" style="border-color:var(--warning-solid)"><h3>网络配置试用中 ${tag('待确认','warn')}</h3><p class="sub">动作：${E(tr.action||'-')} · 目标：${E(tr.target||'-')} · 到期：${fmtDate(tr.expires_at)}</p><div class="toolbar"><button class="btn sm primary" onclick="pgAct('POST','/network/trials/${encodeURIComponent(tr.trial_token)}/commit',{},'提交并保留本次网络配置？','网络配置已提交')">提交并保留</button><button class="btn sm danger" onclick="pgAct('POST','/network/trials/${encodeURIComponent(tr.trial_token)}/rollback',{},'回滚到修改前的网络配置？','已回滚')">回滚</button></div></div>` : '';
       } catch(_) { trial.innerHTML = ''; }
     }
     if (wifi) {
