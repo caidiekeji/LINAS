@@ -106,19 +106,26 @@ PY
     dkms build -m zfs -v "${ZFS_VERSION}" -k "${REL}" --force
     copy_ko() {
       local name="$1"
-      local base
+      local base found=""
       for base in "/var/lib/dkms/zfs/${ZFS_VERSION}/${REL}/module" \
                   "/var/lib/dkms/zfs/${ZFS_VERSION}/build/module"; do
-        if [ -f "${base}/${name}.ko" ]; then
-          cp -f "${base}/${name}.ko" "${ZFS_MODULES_DIR}/${name}.ko"
-          return 0
-        fi
-        if [ -f "${base}/${name}.ko.xz" ]; then
-          xz -dc "${base}/${name}.ko.xz" > "${ZFS_MODULES_DIR}/${name}.ko"
-          return 0
+        if [ -d "${base}" ]; then
+          found="$(find "${base}" -type f -name "${name}.ko*" | head -1)"
+          [ -n "${found}" ] && break
         fi
       done
-      return 1
+      if [ -z "${found}" ]; then
+        echo "cannot locate ${name}.ko under /var/lib/dkms/zfs/${ZFS_VERSION}" >&2
+        find "/var/lib/dkms/zfs/${ZFS_VERSION}" -type f -name "*.ko*" -ls || true
+        return 1
+      fi
+      case "${found}" in
+        *.ko) cp -f "${found}" "${ZFS_MODULES_DIR}/${name}.ko" ;;
+        *.ko.xz) xz -dc "${found}" > "${ZFS_MODULES_DIR}/${name}.ko" ;;
+        *.ko.gz) gzip -dc "${found}" > "${ZFS_MODULES_DIR}/${name}.ko" ;;
+        *.ko.zst) zstd -dc "${found}" > "${ZFS_MODULES_DIR}/${name}.ko" ;;
+        *) echo "unsupported module format: ${found}" >&2; return 1 ;;
+      esac
     }
     copy_ko zfs
     copy_ko spl
