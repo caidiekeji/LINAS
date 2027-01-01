@@ -1,0 +1,250 @@
+/*!
+ * LINAS 文件管理器 · 交互层样式
+ * 对标 fnOS 桌面文件管理器的操作范式：选中态、右键菜单、框选、拖拽落点、详情面板。
+ */
+
+/* ---------- 工具栏与选择条 ---------- */
+
+.fm-toolbar { position: sticky; top: 0; z-index: 3; background: var(--surface-solid); }
+.fm-toolbar .crumb { min-width: 0; }
+
+.fm-crumb { display: flex; align-items: center; gap: 2px; min-width: 0; overflow: hidden; }
+.fm-crumb .fm-ibtn { flex: none; }
+.fm-crumb-cur { color: var(--text); font-weight: 550; padding: 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-crumb-sep { width: 13px; height: 13px; flex: none; color: var(--muted); opacity: .6; }
+
+.fm-search { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.fm-search-input { flex: 1 1 auto; min-width: 84px; max-width: 170px; }
+.fm-sort { display: flex; align-items: center; gap: 4px; flex: none; }
+.fm-sort-select { max-width: 104px; }
+
+/* 全局 .toolbar input/select 带 min-width:140px 与 flex:1，会把搜索框和排序框撑破窄屏栅格；
+   文件管理器内部统一收紧，由外层 flex 容器负责伸缩。 */
+.fm-toolbar .fm-search-input,
+.fm-toolbar .fm-sort-select { flex: 0 1 auto; min-width: 0; }
+.fm-toolbar .fm-search { flex: 1 1 140px; min-width: 0; }
+
+/* 次级入口成组：窄屏换行时整组右对齐，不再像散落的按钮 */
+.fm-toolbar-sub { display: flex; align-items: center; gap: 2px; margin-left: auto; flex: none; }
+
+/* 图标按钮：统一的方形点击区，文字只在 title/aria-label 里 */
+.fm-ibtn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; padding: 0; flex: none;
+  border: 0; border-radius: 8px; background: none;
+  color: var(--muted); cursor: pointer;
+}
+.fm-ibtn .nav-ico { width: 16px; height: 16px; }
+.fm-ibtn:hover { background: var(--surface-hover); color: var(--text-strong); }
+.fm-ibtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.fm-ibtn:disabled { opacity: .4; cursor: not-allowed; }
+.fm-ibtn.is-danger:hover { background: var(--danger); color: #fff; }
+.fm-ibtn.is-active { color: var(--accent); }
+
+.fm-selbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 12px; margin-bottom: 10px;
+  border: 1px solid var(--accent-soft);
+  background: var(--accent-soft);
+  border-radius: var(--radius-sm);
+}
+.fm-sel-count { font-weight: 650; color: var(--accent); margin-right: 2px; }
+.fm-sel-acts { display: flex; align-items: center; gap: 2px; }
+.fm-sel-clip { margin-left: auto; color: var(--accent); font-size: 12px; }
+
+/* ---------- 主区布局 ---------- */
+
+.fm-main { display: flex; align-items: flex-start; gap: 14px; }
+.fm-main.has-detail .fm-items { flex: 1 1 auto; min-width: 0; }
+
+.fm-items {
+  flex: 1 1 auto; min-width: 0;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface-solid);
+  overflow: hidden;
+}
+
+/* ---------- 条目（列表视图） ---------- */
+
+/* 列头与条目共用同一套栅格，名称 / 大小 / 修改时间三列严格对齐 */
+.fm-view-list .fm-head,
+.fm-view-list .fm-item {
+  display: grid;
+  grid-template-columns: 17px 22px minmax(0, 1fr) 92px 146px 28px;
+  gap: 10px;
+  align-items: center;
+}
+.fm-view-list .fm-head {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-muted);
+  font-size: 12px;
+  color: var(--muted);
+  user-select: none;
+}
+.fm-view-list .fm-head .fm-h { cursor: pointer; white-space: nowrap; }
+.fm-view-list .fm-head .fm-h:hover { color: var(--text); }
+.fm-view-list .fm-head .fm-h.is-active { color: var(--accent); font-weight: 650; }
+.fm-view-list .fm-head .fm-h-size { text-align: right; }
+
+.fm-view-list .fm-item {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  cursor: default; user-select: none;
+}
+.fm-view-list .fm-item:last-child { border-bottom: 0; }
+.fm-view-list .fm-item:hover { background: var(--surface-hover); }
+.fm-view-list .fm-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* ---------- 条目（图标视图） ---------- */
+
+.fm-view-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+  gap: 6px; padding: 10px;
+  border: 0; background: none; overflow: visible;
+}
+.fm-view-grid .fm-item {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 12px 6px 10px; text-align: center;
+  border: 1px solid transparent; border-radius: var(--radius-sm);
+  cursor: default; user-select: none;
+}
+.fm-view-grid .fm-item:hover { background: var(--surface-hover); }
+.fm-view-grid .fm-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.fm-view-grid .fm-ico .file-ico { width: 38px; height: 38px; margin: 0; vertical-align: 0; }
+.fm-view-grid .fm-name { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.fm-view-grid .fm-meta { display: none; }
+.fm-view-grid .fm-ibtn { display: none; }
+.fm-view-grid .fm-check { position: absolute; }
+
+/* ---------- 条目内部元素 ---------- */
+
+.fm-item { position: relative; }
+.fm-check {
+  width: 17px; height: 17px; flex: none; border-radius: 5px;
+  border: 1.5px solid var(--line); background: var(--surface-solid);
+  display: inline-flex; align-items: center; justify-content: center;
+  color: transparent;
+}
+.fm-check .nav-ico { width: 13px; height: 13px; }
+.fm-item.is-selected .fm-check { background: var(--accent); border-color: var(--accent); color: #fff; }
+.fm-view-list .fm-item.is-selected { background: var(--accent-soft); }
+.fm-view-grid .fm-item.is-selected { border-color: var(--accent); background: var(--accent-soft); }
+
+.fm-ico { flex: none; display: inline-flex; align-items: center; }
+.fm-name { grid-column: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.fm-size { text-align: right; }
+
+/* 行内只保留一个"更多"入口：完整操作走右键菜单。
+   这里用 display 切换而不是 opacity，否则按钮仍会占据栅格列宽，把名称列挤扁；
+   而且动态插入 DOM 时 opacity 过渡会被节流，按钮会停在可见状态。 */
+.fm-view-list .fm-item .fm-ibtn { display: none; }
+.fm-view-list .fm-item:hover .fm-ibtn,
+.fm-view-list .fm-item.is-selected .fm-ibtn,
+.fm-view-list .fm-item:focus-within .fm-ibtn { display: inline-flex; }
+
+/* ---------- 拖拽 ---------- */
+
+.fm-item.fm-drop-target { outline: 2px dashed var(--accent); outline-offset: -2px; background: var(--accent-soft); }
+.fm-items.fm-drop-bg { outline: 2px dashed var(--accent); outline-offset: -2px; }
+
+.fm-marquee {
+  position: fixed; z-index: 9998; pointer-events: none;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 3px;
+}
+
+/* ---------- 右键菜单 ---------- */
+
+.fm-menu {
+  position: fixed; z-index: 9999; min-width: 196px; max-width: 280px;
+  padding: 5px;
+  background: var(--surface-solid);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-float);
+  animation: fmMenuIn .1s ease-out;
+}
+@keyframes fmMenuIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+
+.fm-menu-item {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  padding: 7px 10px; border: 0; border-radius: 7px;
+  background: none; color: var(--text);
+  font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+}
+.fm-menu-item .nav-ico { width: 15px; height: 15px; flex: none; color: var(--muted); }
+.fm-menu-item:hover:not(:disabled) { background: var(--surface-hover); }
+.fm-menu-item:hover:not(:disabled) .nav-ico { color: var(--accent); }
+.fm-menu-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.fm-menu-item.is-danger { color: var(--danger); }
+.fm-menu-item.is-danger .nav-ico { color: var(--danger); }
+.fm-menu-item.is-danger:hover:not(:disabled) { background: var(--danger); color: #fff; }
+.fm-menu-item.is-danger:hover:not(:disabled) .nav-ico { color: #fff; }
+.fm-menu-item:disabled { opacity: .42; cursor: not-allowed; }
+.fm-menu-sep { height: 1px; margin: 4px 8px; background: var(--line-soft); }
+
+/* ---------- 详情面板 ---------- */
+
+.fm-detail {
+  flex: 0 0 288px; width: 288px; max-width: 40vw;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface-solid);
+  overflow: hidden;
+  position: sticky; top: 46px;
+}
+.fm-detail-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 12px; border-bottom: 1px solid var(--line-soft);
+}
+.fm-detail-title { flex: 1 1 auto; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-detail-head .icon-btn { width: 26px; height: 26px; min-width: 26px; border-radius: 50%; border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 13px; }
+.fm-detail-head .icon-btn:hover { background: var(--line-soft); color: var(--text-strong); }
+.fm-detail-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+
+.fm-preview {
+  border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  background: var(--surface-muted); overflow: hidden;
+  min-height: 96px; display: flex; align-items: center; justify-content: center;
+}
+.fm-preview-img img { display: block; max-width: 100%; max-height: 260px; object-fit: contain; }
+.fm-preview-text {
+  display: block; max-height: 260px; overflow: auto; padding: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+  text-align: left; color: var(--text);
+}
+.fm-preview-none { flex-direction: column; gap: 6px; padding: 22px 10px; }
+
+.fm-detail .kv { display: grid; grid-template-columns: 62px 1fr; gap: 6px 10px; font-size: 12.5px; }
+.fm-detail .kv .k { color: var(--muted); }
+.fm-break { word-break: break-all; }
+
+.fm-detail-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* ---------- 窄屏 ---------- */
+
+@media (max-width: 860px) {
+  /* column 方向下 align-items: flex-start 会让条目区按内容宽度收缩、不再铺满，
+     图标视图会退化成单列、列表条目只占一半宽 —— 必须显式拉伸。 */
+  .fm-main { flex-direction: column; align-items: stretch; }
+  .fm-detail { position: static; width: 100%; max-width: none; flex: 1 1 auto; }
+  .fm-toolbar { position: static; }
+  .fm-toolbar { flex-wrap: wrap; row-gap: 6px; }
+  .fm-toolbar-sub { margin-left: 0; }
+  .fm-toolbar .fm-search-input { max-width: none; }
+  /* 窄屏收起"修改时间"列，保留名称与大小两列，避免名称被压到不可读。
+     列头与条目必须一起收：条目时间列是 .fm-view-list .fm-time，
+     列头时间列是 .fm-h-time（第 6 列的行内入口占位必须保留）。 */
+  .fm-view-list .fm-head,
+  .fm-view-list .fm-item { grid-template-columns: 17px 22px minmax(0, 1fr) 82px 28px; }
+  .fm-view-list .fm-time,
+  .fm-view-list .fm-h-time { display: none; }
+  /* 图标视图在窄屏仍应多列排布；minmax 降到 96px 才能在 320px 宽度下排两列 */
+  .fm-view-grid { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
+}

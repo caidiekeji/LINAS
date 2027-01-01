@@ -433,4 +433,7 @@
   <symbol id="i-bg-color" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-cat="菜单" data-name="背景色"><path d="m6 12 4-8h4l4 8"></path><path d="M8 7.5h8"></path><rect x="4" y="16" width="16" height="4" rx="2"></rect></symbol>
   <symbol id="i-baseline" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-cat="菜单" data-name="文字基线"><path d="M4 20h16"></path><path d="m6 16 6-12 6 12"></path><path d="M8 12h8"></path></symbol>
   <symbol id="i-letter-spacing" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-cat="菜单" data-name="字间距"><path d="m8 13 4-9 4 9"></path><path d="M9.7 9h4.6"></path><path d="M6 19h12"></path><path d="m8 17-2 2 2 2"></path><path d="m16 17 2 2-2 2"></path></symbol>
+  <!-- 文件管理器补充：剪切与关闭，按同一 Lucide 规范（24 网格 / 2 描边 / 圆头圆角） -->
+  <symbol id="i-scissors" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-cat="文件" data-name="剪切"><circle cx="6" cy="6" r="3"></circle><path d="M8.12 8.12 12 12"></path><path d="M20 4 8.12 15.88"></path><circle cx="6" cy="18" r="3"></circle><path d="M14.8 14.8 20 20"></path></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-cat="基础" data-name="关闭"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol>
 </svg>

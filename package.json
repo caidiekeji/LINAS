@@ -1,0 +1,13 @@
+{
+  "name": "linas-frontend-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "LINAS 前端交互回归门禁（文件管理器内核 + DOM 级交互）",
+  "license": "GPL-3.0",
+  "scripts": {
+    "test:frontend": "node --test frontend/tests/*.test.js"
+  },
+  "devDependencies": {
+    "linkedom": "^0.18.5"
+  }
+}

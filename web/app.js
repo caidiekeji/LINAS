@@ -827,28 +827,33 @@ async function renderFileArea() {
     const q=FILE.search!==null ? `/files/search?dataset_id=${encodeURIComponent(FILE.ds)}&q=${encodeURIComponent(FILE.search)}` : `/files?dataset_id=${encodeURIComponent(FILE.ds)}&path=${encodeURIComponent(FILE.path)}`;
     const r=await api(q);
     if(seq!==FILE_RENDER_SEQ) return;
-    const crumbs = FILE.path ? FILE.path.split('/') : [];
-    let crumbHtml = `<button onclick="FILE.path='';FILE.search=null;renderFileArea()">根目录</button>`+crumbs.map((c,i)=>` / <button onclick="FILE.path=${js(crumbs.slice(0,i+1).join('/'))};FILE.search=null;renderFileArea()">${esc(c)}</button>`).join('');
-    const toolbar=`<div class="toolbar"><div class="crumb">${crumbHtml}</div><span style="flex:1"></span><input id="file-search" aria-label="搜索当前数据集文件" placeholder="搜索文件" value="${esc(FILE.search||'')}" style="max-width:180px" onkeydown="if(event.key==='Enter')doSearch()"><button class="btn sm" onclick="doSearch()">搜索</button><button class="btn sm" onclick="FILE.view='trash';renderFileArea()">回收站</button><button class="btn sm" onclick="FILE.view='links';renderFileArea()">分享链接</button><button class="btn sm" onclick="FILE.view='requests';renderFileArea()">文件请求</button></div>`;
-    let body;
-    if(FILE.search!==null) {
-      body = table(['名称','路径','大小','操作'], (r.items||[]).map(f=>[esc(f.name),esc(f.path),f.kind==='directory'?'—':fmtBytes(f.size), f.kind==='directory'?`<button class="btn sm" onclick="FILE.path=${js(f.path)};FILE.search=null;renderFileArea()">打开</button>`:`<a class="btn sm" href="/api/v1/files/content?dataset_id=${encodeURIComponent(FILE.ds)}&path=${encodeURIComponent(f.path)}">下载</a>`]), '未找到匹配文件');
+    // 文件浏览主体交给 fm.js（交互层）：右键菜单、多选/框选、拖拽、视图切换与排序、
+    // 详情预览面板、剪贴板。行为规则集中在 fm-core.js，可被 Node 回归测试覆盖。
+    main.innerHTML='<div id="fm-root"></div>';
+    if(window.FM) {
+      window.FM.mount({
+        mount: $('#fm-root'), ds: FILE.ds, path: FILE.path, items: r.items||[],
+        readonly: !!r.readonly, search: FILE.search,
+        actions: {
+          navigate: (p)=>{ FILE.path=p; FILE.search=null; renderFileArea(); },
+          search: (q)=>{ FILE.search=q||null; renderFileArea(); },
+          setView: (v)=>{ FILE.view=v; renderFileArea(); },
+          refresh: ()=>renderFileArea(),
+          datasetName: ()=> (FILE.datasets.find(d=>d.id===FILE.ds)||{}).name || ''
+        }
+      });
     } else {
-      const items=r.items||[]; const dirs=items.filter(x=>x.kind==='directory'); const files=items.filter(x=>x.kind==='file');
-      body = items.length ? `<div>${dirs.map(d=>`<div class="list-item"><button type="button" class="name link-btn" onclick="FILE.path=${js(d.path)};renderFileArea()"><svg class="file-ico" aria-hidden="true"><use href="/icons.svg#i-folder"></use></svg><span>${esc(d.name)}</span></button><div class="meta">文件夹 · ${fmtDate(d.modified_at)}</div><div class="row-actions"><button class="btn sm" onclick="renameItem(${js(d.name)})">重命名</button><button class="btn sm danger" onclick="deleteFile(${js(d.name)})">删除</button></div></div>`).join('')}${files.map(f=>`<div class="list-item"><div class="name"><a href="/api/v1/files/content?dataset_id=${encodeURIComponent(FILE.ds)}&path=${encodeURIComponent(f.path)}" target="_blank"><svg class="file-ico" aria-hidden="true"><use href="/icons.svg#i-file"></use></svg>${esc(f.name)}</a></div><div class="meta">${fmtBytes(f.size)} · ${fmtDate(f.modified_at)}</div><div class="row-actions"><button class="btn sm" onclick="renameItem(${js(f.name)})">重命名</button><button class="btn sm danger" onclick="deleteFile(${js(f.name)})">删除</button></div></div>`).join('')}</div>` : '<div class="empty">此目录为空</div>';
+      main.innerHTML='<div class="empty">文件管理器交互模块未加载（fm.js）</div>';
     }
-    main.innerHTML=toolbar+body;
   } catch(e){ if(seq===FILE_RENDER_SEQ) main.innerHTML=`<div class="card"><div class="empty">${esc(e.message)}</div></div>`; }
 }
 window.renderFileArea=renderFileArea; window.FILE=FILE;
-window.doSearch=()=>{ FILE.search=$('#file-search').value.trim(); if(!FILE.search) $('#file-main').innerHTML=''; renderFileArea(); };
+// 旧的文件浏览交互（doSearch / renameItem / deleteFile）已由 fm.js 的交互层接管：
+// 搜索、重命名、删除都走 FM 的统一动作与右键菜单，此处不再保留重复实现。
 window.showNewFolder=()=>modal('新建文件夹',`<label>名称</label><input id="nf-name"><div class="form-actions"><button class="btn primary" onclick="doMkdir()">创建</button></div>`);
 window.doMkdir=async()=>{ const name=field('nf-name'); if(!name) return toast('名称','err'); try{await api('/files/mkdir',{method:'POST',body:{dataset_id:FILE.ds,path:FILE.path,name}});closeModal();toast('已创建','ok');renderFileArea()}catch(e){showErr(e)} };
 window.showUpload=()=>{ if(!FILE.ds) return toast('未选择数据集','err'); const inp=$('#upload-file')||(()=>{const i=document.createElement('input');i.type='file';i.id='upload-file';i.className='hidden';i.onchange=doUpload;document.body.appendChild(i);return i})(); inp.value=''; inp.click(); };
 window.doUpload=async()=>{ const f=$('#upload-file').files[0]; if(!f) return; const path=FILE.path?FILE.path+'/'+f.name:f.name; toast('正在上传 '+f.name+'…'); try{ const res=await fetch(`/api/v1/files/content?dataset_id=${encodeURIComponent(FILE.ds)}&path=${encodeURIComponent(path)}&overwrite=true`,{method:'PUT',body:f,credentials:'same-origin'}); if(!res.ok){const d=await res.json().catch(()=>({})); throw new Error(errText(d));} toast('上传完成','ok'); renderFileArea(); }catch(e){showErr(e)} };
-window.deleteFile=async(name,isDir)=>{ if(!await uiConfirm('确定删除 '+name+'？文件将移入回收站。')) return; const path=FILE.path?FILE.path+'/'+name:name; try{await api('/files/delete',{method:'POST',body:{dataset_id:FILE.ds,path}});toast('已移入回收站','ok');renderFileArea()}catch(e){showErr(e)} };
-window.renameItem=(name)=>{ modal('重命名',`<label>新名称</label><input id="rn-name" value="${esc(name)}"><div class="form-actions"><button class="btn primary" onclick="doRename(${js(name)})">保存</button></div>`); };
-window.doRename=async(old)=>{ const nn=field('rn-name'); if(!nn) return; const src=FILE.path?FILE.path+'/'+old:old, dst=FILE.path?FILE.path+'/'+nn:nn; try{await api('/files/move',{method:'POST',body:{dataset_id:FILE.ds,from:src,to:dst}});closeModal();toast('已重命名','ok');renderFileArea()}catch(e){showErr(e)} };
 window.restoreTrash=async id=>{try{await api('/files/trash/restore',{method:'POST',body:{dataset_id:FILE.ds,trash_id:id}});toast('已恢复','ok');renderFileArea()}catch(e){showErr(e)}};
 window.purgeTrash=async id=>{ if(!await uiConfirm(id==='*'?'确定清空回收站？此操作不可恢复。':'确定彻底删除该条目？')) return; try{await api('/files/trash/purge',{method:'POST',body:{dataset_id:FILE.ds,trash_id:id}});toast('已清理','ok');renderFileArea()}catch(e){showErr(e)} };
 window.showNewLink=()=>modal('创建分享链接',`<label>数据集</label><select id="sl-ds">${FILE.datasets.map(d=>`<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}</select><label>相对路径（留空为根目录）</label><input id="sl-path" placeholder="例如 docs/readme.pdf"><div class="form-row"><div><label>权限</label><select id="sl-upload"><option value="0">仅下载</option><option value="1">允许上传</option></select></div><div><label>下载次数上限（0 不限）</label><input id="sl-max" type="number" min="0" value="0"></div></div><div class="form-row"><div><label>密码（可选）</label><input id="sl-pass" type="password"></div><div><label>过期时间（可选）</label><input id="sl-exp" type="datetime-local"></div></div><div class="form-actions"><button class="btn primary" onclick="doCreateLink()">生成链接</button></div>`);

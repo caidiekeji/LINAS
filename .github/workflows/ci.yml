@@ -61,6 +61,23 @@ jobs:
           python3 scripts/verify_config_syntax.py
           find web -name '*.js' -print0 | xargs -0 -n1 node --check
 
+      - name: Frontend interaction unit tests (file manager kernel and DOM)
+        run: |
+          # 文件管理器的交互规则（排序/选择语义/剪贴板冲突处理/右键菜单内容）集中在
+          # web/fm-core.js 这一份纯逻辑里，由 node --test 逐条钉死；
+          # frontend/tests/fm-dom.test.js 再用真实 DOM 验证"点下去有没有反应"。
+          # 只有"语法正确"是不够的：交互行为改坏了必须有自动化信号，
+          # 否则只能靠人工点击发现，而人工不会覆盖"复制到同目录"这类边界。
+          # 用 shell 展开而不是 node --test <目录>：目录形式在不同 Node 版本上行为不一致。
+          npm ci --no-audit --no-fund
+          shopt -s nullglob
+          fe_tests=(frontend/tests/*.test.js)
+          if [ ${#fe_tests[@]} -eq 0 ]; then
+            echo "::error title=frontend tests::未找到 frontend/tests/*.test.js"
+            exit 1
+          fi
+          node --test "${fe_tests[@]}"
+
       - name: Rust type check and clippy (correctness + suspicious)
         run: |
           cargo check --workspace --all-targets --locked

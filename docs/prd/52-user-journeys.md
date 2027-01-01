@@ -12,7 +12,7 @@
 | 单一事实源 | `crates/linasd/tests/journeys_manifest.json`；新增或调整旅程必须先改清单，测试代码不得内置另一份旅程表 |
 | 执行方式 | `crates/linasd/tests/user_journeys.rs` 按清单逐条驱动，一个应用实例内跑完全部旅程 |
 | 门禁位置 | CI 独立作业 `core-user-journeys`（作业名 "core user journeys and performance baseline gate"），与分用例集成测试（分片作业 `integration-tests`）完全分离，失败原因可直接区分 |
-| 不做 | 不做浏览器 UI 自动化（无 headless 浏览器门禁）、不做压测、不做长稳测试 |
+| 不做 | 不做浏览器 UI 自动化（无 headless 浏览器门禁）、不做压测、不做长稳测试；前端 DOM 层由独立的 `frontend/tests/` 三层门禁覆盖（见 §6） |
 
 ## 2. 核心用户旅程（J-01..J-10）
 
@@ -65,3 +65,15 @@
 3. 清单改动后必须通过 `manifest_is_consistent` 静态校验：旅程恰好 10 条、`op` 唯一、路径版本化、预算不小于 200ms、密码哈希主导步骤不得设预算。
 4. 旅程覆盖到独立进程（如媒体应用）时，在对应独立测试文件覆盖，本文件不重复登记。
 5. 门禁失败时先看失败项的 `{旅程}/{op}` 与响应片段；确认是产品缺陷则修产品，确认是清单过期则改清单，两种情况都必须在同一提交里说明。
+
+## 6. 前端 DOM 层门禁（与 J/Q 互补，不占 J/Q 编号）
+
+J-01..J-10 走的是**控制面 HTTP 契约**（`/api/v1` 真实请求），不覆盖浏览器 DOM 与前端渲染。文件管理器的高频交互（右键菜单、多选、拖拽、视图、详情预览、剪贴板）由独立三层门禁覆盖，不进 `journeys_manifest.json`，也不占 `J`/`Q` 编号：
+
+| 层 | 文件 | 覆盖对象 | 命令 |
+| --- | --- | --- | --- |
+| 内核行为 | `frontend/tests/fm-core.test.js` | 排序、选择语义、剪贴板、粘贴冲突、菜单规格（纯函数） | `npm run test:frontend` |
+| 静态契约 | `frontend/tests/fm-contract.test.js` | 导出存在、后端路由存在、图标存在、栅格列数一致、窄屏 stretch、未转义插值 | 同上 |
+| DOM 交互 | `frontend/tests/fm-dom.test.js` | linkedom 真实 DOM 下的事件链与 API 调用参数 | 同上 |
+
+约束：三层测试只依赖 `linkedom` 一个 devDependency；测试与 `node_modules` 不进镜像（`/node_modules` 已忽略，测试位于 `frontend/` 而非 `web/`）；CI 在 `web/*.js` 语法门禁之后执行 `npm run test:frontend`。
