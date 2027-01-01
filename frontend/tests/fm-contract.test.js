@@ -297,3 +297,24 @@ test('契约：窄屏 column 布局必须显式 stretch，否则条目区按内�
   assert.ok(/\.fm-main\s*\{[^}]*align-items:\s*stretch/.test(media[1]),
     '窄屏必须显式 align-items: stretch，否则条目区会塌缩成内容宽度');
 });
+
+test('契约：结果渲染不直接吐裸 JSON，统一走可视化并保留原始折叠', () => {
+  // 用户明确要求"所有的 json 都要做成可视化操作"：
+  // 展示型 JSON 必须走 geViz/geResult（字段表/标签/表格）或 V()，
+  // 不能再用 <pre> 直接包 JSON.stringify。
+  const gapSrc = fs.readFileSync(path.join(WEB, 'gap_ext.js'), 'utf8');
+  const pagesSrc = fs.readFileSync(path.join(WEB, 'pages.js'), 'utf8');
+
+  // 1) 渲染器存在且为可视化（字段表 + 表格 + 原始 JSON 折叠入口）
+  assert.ok(/function geViz\(/.test(gapSrc), 'gap_ext.js 应提供 geViz 可视化渲染器');
+  assert.ok(/function geResult\(/.test(gapSrc), 'gap_ext.js 应提供 geResult 结果弹窗');
+  assert.ok(/function geQuerySummary\(/.test(gapSrc), '已保存查询应有可读摘要');
+
+  // 2) 不再有"弹窗里直接 JSON.stringify"的展示
+  const rawModal = /modal\([^;]*?<\s*pre[^>]*>\$\{\s*(?:esc\()?\s*JSON\.stringify\(/.test(gapSrc);
+  assert.ok(!rawModal, 'gap_ext.js 不应再用 <pre> 直接展示 JSON.stringify 的结果');
+
+  // 3) pages.js 展示型 JSON 走可视化 V()
+  assert.ok(/const V\s*=/.test(pagesSrc), 'pages.js 应提供 V() 可视化包装');
+  assert.ok(/window\.pgOpenLogs/.test(pagesSrc), '日志入口保留');
+});

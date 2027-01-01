@@ -12,6 +12,11 @@
   const E = (s) => esc(s == null ? '' : String(s));
   const list = (x, k='items') => R(x, k==='items' ? [] : [k]);
   const J = (o) => esc(JSON.stringify(o == null ? {} : o, null, 2));
+  // 给人看的 JSON 一律走可视化：字段表/标签/表格 + 可折叠原始 JSON。
+  // gap_ext.js 先于 pages.js 加载并暴露 window.geViz；缺失时降级为纯键值表。
+  const V = (o) => (typeof window.geViz === 'function')
+    ? window.geViz(o)
+    : `<div class="kv">${Object.entries(o || {}).map(([k, v]) => `<div class="k">${E(k)}</div><div>${E(typeof v === 'object' ? JSON.stringify(v) : String(v))}</div>`).join('')}</div>`;
   // 状态键值卡片统一中文化：后端字段名不再直接暴露给用户，布尔/时间/空值做统一格式化
   const KV_LABELS = {
     enabled:'已启用', disabled:'已禁用', status:'状态', version:'版本', hostname:'主机名', message:'说明', service:'服务',
@@ -39,7 +44,7 @@
     return String(v);
   };
   const KV = (obj) => `<div class="kv">${Object.entries(obj || {}).filter(([k,v])=>typeof v !== 'object' || v === null).slice(0, 24).map(([k,v])=>`<div class="k">${E(kvLabel(k))}</div><div>${E(kvValue(k,v))}</div>`).join('')}</div>`;
-  const PRE = (title, obj) => `<details style="margin-top:10px"><summary><b>${E(title)}</b></summary><pre class="code" style="white-space:pre-wrap;max-height:320px;overflow:auto;margin-top:8px">${J(obj)}</pre></details>`;
+  const PRE = (title, obj) => `<details style="margin-top:10px"><summary><b>${E(title)}</b></summary>${V(obj)}</details>`;
   const refreshBtn = '<button class="btn sm" onclick="pgReload()">刷新</button>';
   window.pgReload = () => { if (P.cur && P.views[P.cur]) return pgRender(P.cur); if (typeof REFRESH === 'function') REFRESH(); };
   window.pgAct = (method, path, body, confirmText, okMsg) => run(async () => {
@@ -51,7 +56,7 @@
     const list = (await api('/network/interfaces')).items || [];
     const sel = $('#pg-bw-if'); if (sel) sel.innerHTML = list.map(i=>`<option value="${E(i.name)}">${E(i.name)}</option>`).join('');
   };
-  window.pgOpenLogs = (path, title) => run(async () => { const r = await api(path); modal(title, `<pre class="code" style="white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(typeof r === 'string' ? r : JSON.stringify(r, null, 2))}</pre>`); });
+  window.pgOpenLogs = (path, title) => run(async () => { const r = await api(path); const txt = typeof r === 'string' ? r : (r && (r.logs || r.lines) ? String(r.logs || r.lines) : null); modal(title, txt != null ? `<pre class="code" style="white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(txt)}</pre>` : V(r)); });
   window.pgUploadAvatar = () => run(async () => {
     const f = $('#pg-avatar-file')?.files?.[0]; if (!f) throw new Error('请选择 PNG / JPEG / WebP 头像');
     const res = await fetch('/api/v1/account/avatar', { method:'PUT', credentials:'same-origin', headers:{'Content-Type': f.type}, body: f });
@@ -155,7 +160,7 @@
 
   window.pgRegenerateRecovery = async () => {
     const pw = await uiPrompt({title:'重新生成恢复码',label:'输入当前账户密码',type:'password',hint:'旧恢复码将立即失效'}); if (pw === null) return;
-    run(async () => { const r = await api('/account/recovery-codes/regenerate', { method:'POST', body:{ current_password: pw } }); modal('新恢复码', `<p class="sub">请立即离线保存，关闭后不再显示。</p><pre class="code" style="white-space:pre-wrap">${esc((r.codes || r.recovery_codes || []).join('\n') || JSON.stringify(r,null,2))}</pre>`); });
+    run(async () => { const r = await api('/account/recovery-codes/regenerate', { method:'POST', body:{ current_password: pw } }); const codes = r.codes || r.recovery_codes || []; modal('新恢复码', `<p class="sub">请立即离线保存，关闭后不再显示。</p>` + (codes.length ? `<div class="kv">${codes.map((c, i) => `<div class="k">#${i + 1}</div><div><span class="code">${E(String(c))}</span></div>`).join('')}</div>` : V(r))); });
   };
 
   // ================= 用户与群组 =================
@@ -174,7 +179,7 @@
   window.pgCreateUser = () => {
     modal('新建用户', `<div class="form-row"><div><label>用户名</label><input id="pg-u-name" autocomplete="off"></div><div><label>显示名称</label><input id="pg-u-display"></div><div><label>角色</label><select id="pg-u-role"><option value="user">普通用户</option><option value="admin">管理员</option><option value="operator">运维</option></select></div><div><label>初始密码（留空由系统邀请）</label><input id="pg-u-pass" type="password" autocomplete="new-password"></div><div><label>配额（字节，留空不限）</label><input id="pg-u-quota" type="number"></div></div><div class="form-actions"><button class="btn primary" onclick="run(async()=>{ const q=val('pg-u-quota'); await api('/users',{method:'POST',body:{username:val('pg-u-name'),display_name:val('pg-u-display'),role:val('pg-u-role'),password:val('pg-u-pass')||null,quota_bytes:q?Number(q):null,create_home:true}}); closeModal(); toast('用户已创建','ok'); pgReload(); })">创建</button></div>`);
   };
-  window.pgResetUser = async id => { if (!await uiConfirm('为该用户生成新的临时密码？旧密码立即失效，用户下次登录必须修改。')) return; run(async()=>{ const r = await api('/users/'+encodeURIComponent(id)+'/reset-password',{method:'POST'}); modal('临时密码已重置', `<p class="sub">仅显示一次，请通过安全渠道交给用户。</p><pre class="code" style="white-space:pre-wrap">${J({temp_password:r.temp_password||r.password||r})}</pre>`); }); };
+  window.pgResetUser = async id => { if (!await uiConfirm('为该用户生成新的临时密码？旧密码立即失效，用户下次登录必须修改。')) return; run(async()=>{ const r = await api('/users/'+encodeURIComponent(id)+'/reset-password',{method:'POST'}); modal('临时密码已重置', `<p class="sub">仅显示一次，请通过安全渠道交给用户。</p><div class="kv"><div class="k">临时密码</div><div><span class="code">${E(String(r.temp_password||r.password||''))}</span></div></div>`); }); };
   window.pgGroupMembers = async (id,name) => {
     const [g, users] = await Promise.all([S('/groups/'+encodeURIComponent(id)), S('/users?page_size=200',{items:[]})]);
     const all = R(users).map(u=>`<option value="${E(u.id)}">${E(u.display_name||u.username)}（${E(u.username)}）</option>`).join('');
@@ -544,7 +549,7 @@
   // ================= 系统日志与诊断 =================
   define('logs', '系统日志与诊断', '系统日志查看与诊断包生成/下载分开管理。', [
     { label:'系统日志', render: async el => {
-      const r = await S('/system/logs?limit=300',{}); el.innerHTML = `<div class="card"><div class="toolbar"><h3>最近系统日志</h3>${B('打开原始日志','pgOpenLogs(\'/system/logs?limit=500\',\'系统日志\')')}</div><pre class="code" style="white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(typeof r === 'string' ? r : (r.logs || r.lines || JSON.stringify(r,null,2)))}</pre></div>`;
+      const r = await S('/system/logs?limit=300',{}); el.innerHTML = `<div class="card"><div class="toolbar"><h3>最近系统日志</h3>${B('打开原始日志','pgOpenLogs(\'/system/logs?limit=500\',\'系统日志\')')}</div>${(typeof r === 'string' || (r && (r.logs || r.lines))) ? `<pre class="code" style="white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(typeof r === 'string' ? r : (r.logs || r.lines))}</pre>` : V(r)}</div>`;
     }},
     { label:'诊断包', render: async el => {
       const r = await S('/system/diagnostics/packages',{items:[]}); const rows = R(r).map(p=>[E(p.id),E(p.kind||p.status||'-'),fmtBytes(p.size_bytes||0),fmtDate(p.created_at),`<div class="row-actions"><a class="btn sm" href="/api/v1/system/diagnostics/packages/${encodeURIComponent(p.id)}/download">下载</a>${B('删除','pgAct(\'DELETE\',\'/system/diagnostics/packages/'+encodeURIComponent(p.id)+'\',null,\'删除该诊断包？\',\'已删除\')','sm danger')}</div>`]);
@@ -592,14 +597,14 @@
     }},
     { label:'系统模式与离线', render: async el => {
       const [m, off] = await Promise.all([S('/system/modes'), S('/system/privacy/outbound',{})]);
-      el.innerHTML = `<div class="card"><div class="toolbar"><h3>运行模式</h3>${B('打开离线与预约安装','openView(\'gaps\',\'install-schedules\')')}</div><pre class="code" style="white-space:pre-wrap">${J(m)}</pre></div><div class="card" style="margin-top:14px"><h3>出站隐私</h3><pre class="code" style="white-space:pre-wrap">${J(off)}</pre></div>`;
+      el.innerHTML = `<div class="card"><div class="toolbar"><h3>运行模式</h3>${B('打开离线与预约安装','openView(\'gaps\',\'install-schedules\')')}</div>${V(m)}</div><div class="card" style="margin-top:14px"><h3>出站隐私</h3>${V(off)}</div>`;
     }},
     { label:'设备、时间与认证策略', render: async el => {
       const [loc, tz, ntp, name, idn, auth] = await Promise.all([S('/settings/locale'), S('/settings/timezone'), S('/settings/ntp'), S('/settings/device-name'), S('/system/identity'), S('/settings/auth-policy')]);
       el.innerHTML = `<div class="card"><div class="toolbar"><h3>设备标识</h3><button class="btn sm" onclick="pgEditDeviceName(${js(name.device_name||name.name||'')})">修改名称</button></div>${KV(name)}${PRE('系统身份',idn)}</div>
-      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>区域与语言</h3><button class="btn sm" onclick="pgEditLocale(${js(loc.locale||'zh-CN')})">编辑</button></div><pre class="code" style="white-space:pre-wrap">${J(loc)}</pre></div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>区域与语言</h3><button class="btn sm" onclick="pgEditLocale(${js(loc.locale||'zh-CN')})">编辑</button></div>${V(loc)}</div>
       <div class="card" style="margin-top:14px"><div class="toolbar"><h3>时区与系统时间</h3><button class="btn sm" onclick="pgEditTimezone(${js(tz.timezone||'Asia/Shanghai')})">修改时区</button><button class="btn sm" onclick="pgSetSystemTime()">设置时间</button><button class="btn sm" onclick="pgAct('POST','/system/ntp/sync',{},\'立即与 NTP 服务器同步时间？\',\'时间已同步\')">立即 NTP 同步</button></div>${KV(tz)}</div>
-      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>NTP 服务</h3><button class="btn sm" onclick="pgEditNtp(${js(ntp)})">编辑 NTP</button></div><pre class="code" style="white-space:pre-wrap">${J(ntp)}</pre></div>
+      <div class="card" style="margin-top:14px"><div class="toolbar"><h3>NTP 服务</h3><button class="btn sm" onclick="pgEditNtp(${js(ntp)})">编辑 NTP</button></div>${V(ntp)}</div>
       <div class="card" style="margin-top:14px"><div class="toolbar"><h3>双因素认证与登录策略</h3><button class="btn sm" onclick="pgEditAuthPolicy()">编辑完整认证策略</button></div>
         <p class="sub">双因素认证默认关闭，各角色按需勾选；开启后对应角色的用户下次登录会被要求绑定身份验证器；若当前账户尚未绑定，保存后需先完成绑定。</p>
         <div style="display:grid;gap:10px;margin:10px 0 14px">
@@ -880,7 +885,7 @@
     await api('/k8s/deployments', { method:'POST', body:{ namespace:val('pg-kd-ns'), name:val('pg-kd-name'), image:val('pg-kd-image'), replicas } }); closeModal(); toast('Deployment 已创建', 'ok'); pgReload();
   });
   window.pgScaleK8s = async (ns,name,cur) => { const n = await uiPrompt({title:'调整副本数',label:'目标副本数（1–50）',type:'number',value:String(cur),min:1,max:50}); if (n===null) return; const replicas=Number(n); if(!Number.isInteger(replicas)||replicas<1||replicas>50){ toast('副本数必须为 1–50 的整数','err'); return; } pgAct('POST','/k8s/deployments/'+encodeURIComponent(ns)+'/'+encodeURIComponent(name)+'/scale',{replicas},null,'副本数已更新'); };
-  window.pgK8sLogs = (ns,name) => run(async()=>{ const r=await api('/k8s/logs?namespace='+encodeURIComponent(ns)+'&deployment='+encodeURIComponent(name)); modal('K8s 日志 · '+name, `<pre class="code" style="white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(typeof r==='string'?r:(r.logs||JSON.stringify(r,null,2)))}</pre>`); });
+  window.pgK8sLogs = (ns,name) => run(async()=>{ const r=await api('/k8s/logs?namespace='+encodeURIComponent(ns)+'&deployment='+encodeURIComponent(name)); modal('K8s 日志 · '+name, (typeof r === 'string' || (r && r.logs)) ? `<pre class="code" style="white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(typeof r === 'string' ? r : r.logs)}</pre>` : V(r)); });
 
   // ================= AI 与检索 =================
   define('ai', 'AI 助手与检索', '模型对话、OCR 搜索与向量语义检索分开使用。', [

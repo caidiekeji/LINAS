@@ -136,6 +136,27 @@ pre.log{background:var(--surface-muted);border:1px solid var(--line);border-radi
 .chart{width:100%;height:150px;border:1px solid var(--line);border-radius:9px;background:var(--surface-muted)}
 .kv{display:grid;grid-template-columns:120px 1fr;gap:6px 10px;font-size:13px}
 .kv .k{color:var(--muted)}
+
+/* 结果可视化（gap_ext.js geViz）：表格/嵌套对象跨整行，不在 1fr 列里被压扁 */
+.ge-viz{margin-top:6px}
+.ge-table-wrap{overflow-x:auto;margin:4px 0}
+.ge-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.ge-table th{text-align:left;font-weight:600;color:var(--muted);padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+.ge-table td{padding:6px 8px;border-bottom:1px solid var(--line-soft);vertical-align:top;word-break:break-word}
+.ge-table tr:last-child td{border-bottom:0}
+/* 嵌套 kv / 表格在父 kv 的 1fr 列里改用整行显示 */
+.kv .v{min-width:0}
+/* 宽内容（表格/子对象）跨整行：.v 自身占据 1/-1，再内部自行分列 */
+.kv .v.ge-wide{grid-column:1 / -1;padding-left:0}
+.kv .v.ge-wide > .ge-table-wrap{width:100%}
+.kv .v.ge-wide > .kv.ge-nested{grid-template-columns:110px 1fr;width:100%}
+.ge-viz details > summary{cursor:pointer}
+/* 深嵌套缩进树：每层一行"键: 值"，子级向右缩进 12px */
+.ge-tree{display:flex;flex-direction:column;gap:2px}
+.ge-tree-row{display:flex;align-items:baseline;gap:8px;min-width:0}
+.ge-tree-k{color:var(--muted);flex:0 0 auto;min-width:0}
+.ge-tree-v{flex:1 1 auto;min-width:0;word-break:break-word}
+.ge-tree-sub{padding-left:12px;border-left:2px solid var(--line-soft);margin:2px 0 4px 4px}
 .photo-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px}
 .photo-card{background:var(--surface-solid);border:1px solid var(--line);border-radius:10px;padding:6px;min-width:0}
 .photo-thumb{aspect-ratio:1/1;background:var(--line-soft);border-radius:7px;overflow:hidden;display:grid;place-items:center;margin-bottom:5px}

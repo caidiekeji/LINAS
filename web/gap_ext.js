@@ -71,6 +71,190 @@
   const list = (x,k='items') => (x&&Array.isArray(x[k]))?x[k]:[];
   const E = s => esc(s == null ? '' : String(s));
   const jsonText = v => esc(JSON.stringify(v??{}));
+
+  /* ---------- 结果可视化：把任意接口返回渲染成字段表/列表/状态标签，不再直接吐裸 JSON ----------
+   * 用户要求"所有 JSON 都要做成可视化操作"：
+   *   - 对象 → 键值字段表（.kv），状态类字段自动上色标签
+   *   - 标量数组 → 标签串
+   *   - 对象数组 → 表格（列取自并集，最多 8 列，超出折叠）
+   *   - 深层嵌套 → 递归，最多 4 层，再深降级为代码块
+   * 保留 kbJsonBlock 原文折叠入口，便于排障时查看原始响应。
+   */
+  // 字段名中文化（只覆盖常见键，未知键原样显示）
+  const GE_KEY_LABEL = {
+    ok:'结果', success:'结果', passed:'通过', valid:'有效', available:'可用', ready:'就绪',
+    state:'状态', status:'状态', phase:'阶段', result:'结果', outcome:'结果', level:'级别', severity:'级别',
+    error:'错误', message:'消息', msg:'消息', detail:'详情', details:'详情', reason:'原因', warning:'警告', warnings:'警告',
+    path:'路径', file:'文件', files:'文件', name:'名称', id:'ID', type:'类型', kind:'类型', mode:'模式',
+    size:'大小', bytes:'字节数', count:'数量', total:'总数', used:'已用', free:'可用', percent:'占比',
+    created_at:'创建时间', updated_at:'更新时间', started_at:'开始时间', finished_at:'结束时间', ts:'时间', at:'时间', time:'时间',
+    elapsed_ms:'耗时', duration_ms:'耗时', latency_ms:'耗时', exit_code:'退出码', exit:'退出',
+    hostname:'主机名', ip:'IP 地址', ipv4:'IPv4', ipv6:'IPv6', port:'端口', protocol:'协议', service:'服务', services:'服务',
+    enabled:'已启用', active:'活动', paused:'已暂停', running:'运行中', restart:'重启',
+    image:'镜像', images:'镜像', container:'容器', containers:'容器', tag:'标签', tags:'标签', repo:'仓库', registry:'仓库',
+    source:'来源', target:'目标', src:'来源', dst:'目标', from:'来源', to:'目标',
+    rule:'规则', rules:'规则', action:'动作', priority:'优先级', hits:'命中', matched:'匹配',
+    user:'用户', username:'用户名', uid:'UID', gid:'GID', group:'组', groups:'组', owner:'所有者', permission:'权限', permissions:'权限',
+    dataset:'数据集', pool:'存储池', snapshot:'快照', snapshots:'快照', version:'版本', revision:'修订',
+    free_bytes:'可用空间', total_bytes:'总空间', used_bytes:'已用空间', disk:'磁盘', disks:'磁盘', disk_usage:'磁盘占用',
+    memory:'内存', cpu:'CPU', load:'负载', uptime:'运行时间', temperature:'温度', metrics:'指标',
+    output:'输出', stdout:'标准输出', stderr:'错误输出', code:'代码', command:'命令', cmd:'命令',
+    line:'行号', lines:'行数', entries:'条目', items:'条目', list:'列表', rows:'行', page:'页', pages:'页数'
+  };
+  const GE_KEY_CAT = {
+    ok:'ok', valid:'ok', success:'ok', passed:'ok', available:'ok', ready:'ok', healthy:'ok',
+    active:'ok', running:'ok', enabled:'ok', connected:'ok', synced:'ok',
+    degraded:'warn', warn:'warn', warning:'warn', pending:'warn', queued:'warn', paused:'warn', partial:'warn', soon:'warn',
+    failed:'err', error:'err', critical:'err', fatal:'err', offline:'err', disabled:'err', expired:'err', stopped:'err', unavailable:'err'
+  };
+  function geKeyLabel(k){
+    const s = String(k);
+    if (GE_KEY_LABEL[s]) return GE_KEY_LABEL[s];
+    // 下划线/连字符转空格，首字母大写
+    const t = s.replace(/[_-]+/g,' ').trim();
+    return t.charAt(0).toUpperCase() + t.slice(1);
+  }
+  function geIsStateLike(k, v){
+    if (typeof v !== 'string' || !v) return false;
+    const key = /(state|status|result|outcome|level|severity|health|enabled|active|running|available|ready)$/i.test(String(k));
+    return key || !!GE_KEY_CAT[v.toLowerCase()];
+  }
+  function geValNode(k, v, depth){
+    // 标量
+    if (v === null || v === undefined) return '<span class="sub">—</span>';
+    if (typeof v === 'boolean') return v ? tag('是','ok') : tag('否','muted');
+    if (typeof v === 'number') return `<span class="code">${esc(String(v))}</span>`;
+    if (typeof v === 'string') {
+      if (geIsStateLike(k, v)) {
+        const cat = GE_KEY_CAT[v.toLowerCase()] || 'info';
+        return tag(enumCn ? enumCn(v) || v : v, cat);
+      }
+      if (/^\d{4}-\d{2}-\d{2}T/.test(v)) return esc(fmtDate(v));
+      if (/^[0-9a-f]{32,}$/i.test(v)) return `<span class="code" title="${esc(v)}">${esc(v.slice(0,12))}…</span>`;
+      return esc(v);
+    }
+    // 数组
+    if (Array.isArray(v)) {
+      if (!v.length) return '<span class="sub">（空）</span>';
+      const allScalar = v.every(x => x === null || ['string','number','boolean'].includes(typeof x));
+      if (allScalar) {
+        if (v.length > 12) return `${v.slice(0,12).map(x => tag(String(x), 'info')).join(' ')} <span class="sub">等 ${v.length} 项</span>`;
+        return v.map(x => tag(String(x), 'info')).join(' ');
+      }
+      const allObj = v.every(x => x && typeof x === 'object' && !Array.isArray(x));
+      if (allObj) return geTableFrom(v, depth + 1);
+      return geJsonTree(v, depth + 1);
+    }
+    // 对象
+    if (typeof v === 'object') {
+      const keys = Object.keys(v);
+      if (!keys.length) return '<span class="sub">（空）</span>';
+      if (depth >= 4) return `<pre class="code" style="white-space:pre-wrap;max-height:200px;overflow:auto">${esc(JSON.stringify(v,null,2))}</pre>`;
+      // 粗判"这个值会不会渲染成宽内容（表格/子对象）"，是则整行放，避免在 1fr 列里被压扁
+      const isWide = (x) => Array.isArray(x) ? (x.length > 0 && x.every(y => y && typeof y === 'object' && !Array.isArray(y))) : (x && typeof x === 'object');
+      // 深嵌套（depth>=2）改用缩进树：每层一行 "键: 值"，避免 kv 两列在窄容器里叠成竖排
+      if (depth >= 2) {
+        return `<div class="ge-tree">${keys.map(key => {
+          const val = v[key];
+          const scalar = val === null || val === undefined || ['string','number','boolean'].includes(typeof val);
+          if (scalar) return `<div class="ge-tree-row"><span class="ge-tree-k">${esc(geKeyLabel(key))}</span><span class="ge-tree-v">${geValNode(key, val, depth + 1)}</span></div>`;
+          return `<div class="ge-tree-row"><span class="ge-tree-k">${esc(geKeyLabel(key))}</span></div><div class="ge-tree-sub">${geValNode(key, val, depth + 1)}</div>`;
+        }).join('')}</div>`;
+      }
+      return `<div class="kv ge-nested">${keys.map(key => `<div class="k">${esc(geKeyLabel(key))}</div><div class="v${isWide(v[key]) ? ' ge-wide' : ''}">${geValNode(key, v[key], depth + 1)}</div>`).join('')}</div>`;
+    }
+    return esc(String(v));
+  }
+  // 宽内容（表格/子对象）在 kv 的 1fr 列里会被压扁 —— 用一个 span 标记让它跨整行。
+  function geSpan(html){ return `<div class="ge-span">${html}</div>`; }
+  function geTableFrom(rows, depth){
+    const cols = Array.from(new Set(rows.flatMap(r => Object.keys(r))));
+    const show = cols.slice(0, 8);
+    const th = show.map(c => `<th>${esc(geKeyLabel(c))}</th>`).join('');
+    const trs = rows.map(r => `<tr>${show.map(c => `<td>${geValNode(c, r[c], depth + 1)}</td>`).join('')}</tr>`).join('');
+    const more = cols.length > show.length ? `<div class="sub" style="margin-top:4px">另有 ${cols.length - show.length} 列未显示，展开"原始 JSON"可查看全部</div>` : '';
+    return `<div class="ge-table-wrap"><table class="ge-table"><thead><tr>${th}</tr></thead><tbody>${trs}</tbody></table></div>${more}`;
+  }
+  function geJsonTree(v, depth){
+    if (depth >= 4) return `<pre class="code" style="white-space:pre-wrap;max-height:200px;overflow:auto">${esc(JSON.stringify(v,null,2))}</pre>`;
+    if (Array.isArray(v)) {
+      if (!v.length) return '<span class="sub">（空）</span>';
+      return v.map((x, i) => `<div class="sub" style="margin:2px 0">#${i + 1} ${geValNode('', x, depth + 1)}</div>`).join('');
+    }
+    const keys = Object.keys(v);
+    if (!keys.length) return '<span class="sub">（空）</span>';
+    return `<div class="kv">${keys.map(k => `<div class="k">${esc(geKeyLabel(k))}</div><div>${geValNode(k, v[k], depth + 1)}</div>`).join('')}</div>`;
+  }
+  // 统一的可视化结果块：字段/列表 + 可折叠的原始 JSON（排障用）
+  function geViz(v){
+    let body;
+    try { body = geValNode('', v, 0); }
+    catch (e) { body = `<pre class="code" style="white-space:pre-wrap">${esc(JSON.stringify(v ?? {}, null, 2))}</pre>`; }
+    const raw = esc(JSON.stringify(v ?? {}, null, 2));
+    const hasStructure = v && typeof v === 'object' && Object.keys(v).length > 0;
+    const rawFold = hasStructure
+      ? `<details style="margin-top:8px"><summary class="sub" style="cursor:pointer">${esc('查看原始 JSON')}</summary><pre class="code" style="white-space:pre-wrap;max-height:260px;overflow:auto;margin-top:6px">${raw}</pre></details>`
+      : '';
+    return `<div class="ge-viz">${body}${rawFold}</div>`;
+  }
+  window.geViz = geViz;
+  // 结果弹窗：标题 + 可视化 + 原始折叠
+  function geResult(title, v){ modal(title, geViz(v)); }
+  window.geResult = geResult;
+
+  // 查询条件的可读摘要：把 query 对象拼成"关键词 · 类型 · 范围"一类的短文本，
+  // 不再在表格单元格里塞一整段 JSON。
+  function geQuerySummary(q){
+    if (!q || typeof q !== 'object') return '<span class="sub">—</span>';
+    const parts = [];
+    const push = (label, v) => { if (v !== undefined && v !== null && v !== '') parts.push(`${label}:${v}`); };
+    push('关键词', q.keyword || q.q || q.query);
+    push('范围', q.mode || q.scope);
+    push('类型', q.kind || q.type);
+    push('排序', q.sort);
+    push('目录', q.path);
+    if (q.include_hidden === true) parts.push('含隐藏项');
+    for (const [k, v] of Object.entries(q)) {
+      if (['keyword','q','query','mode','scope','kind','type','sort','path','include_hidden'].includes(k)) continue;
+      if (v === null || v === undefined || v === '' || typeof v === 'object') continue;
+      parts.push(`${geKeyLabel(k)}:${v}`);
+    }
+    if (!parts.length) return '<span class="sub">（无额外条件）</span>';
+    return `<span class="code" style="white-space:normal">${esc(parts.join(' · '))}</span>`;
+  }
+  window.geQuerySummary = geQuerySummary;
+
+  // 负载/内存：把对象摊成"1 分钟 0.42 · 5 分钟 0.31 · 15 分钟 0.25"这种短文本，
+  // 没有对象时退回"—"，不再在 kv 里塞一段 JSON。
+  function geNum(x){ return (x === null || x === undefined || x === '' || isNaN(Number(x))) ? null : Number(x); }
+  function geLoadText(load){
+    if (!load || typeof load !== 'object') return '<span class="sub">—</span>';
+    const parts = [];
+    for (const [k, v] of Object.entries(load)) {
+      const n = geNum(v);
+      parts.push(`${esc(geKeyLabel(k))} ${esc(n === null ? String(v) : n.toFixed(2))}`);
+    }
+    return parts.length ? `<span class="code">${esc(parts.join(' · '))}</span>` : '<span class="sub">—</span>';
+  }
+  function geMemText(mem){
+    if (!mem || typeof mem !== 'object') return '<span class="sub">—</span>';
+    const used = geNum(mem.used ?? mem.used_bytes ?? mem.mem_used);
+    const total = geNum(mem.total ?? mem.total_bytes ?? mem.mem_total);
+    const pct = geNum(mem.percent ?? mem.usage_pct);
+    const parts = [];
+    if (used !== null) parts.push(fmtBytes(used));
+    if (total !== null) parts.push('共 ' + fmtBytes(total));
+    if (pct !== null) parts.push(pct.toFixed(1) + '%');
+    const extra = Object.entries(mem).filter(([k]) => !['used','used_bytes','mem_used','total','total_bytes','mem_total','percent','usage_pct'].includes(k));
+    for (const [k, v] of extra) {
+      if (v === null || typeof v === 'object') continue;
+      parts.push(`${esc(geKeyLabel(k))} ${esc(String(v))}`);
+    }
+    return parts.length ? `<span class="code">${esc(parts.join(' · '))}</span>` : '<span class="sub">—</span>';
+  }
+  window.geLoadText = geLoadText;
+  window.geMemText = geMemText;
+
   async function run(fn, okMsg='操作完成'){ try{ await fn(); if(okMsg) toast(okMsg,'ok'); }catch(e){ showErr(e); } }
   window.geRun = (fn,msg) => run(fn,msg);
   function emptyBox(t){ return `<div class="empty">${esc(t)}</div>`; }
@@ -198,7 +382,7 @@
   async function renderSearchTab(){
     const [datasets,saved,stats,jobs] = await Promise.all([api('/files/datasets'),api('/files/search/saved').catch(()=>({items:[]})),api('/files/search/index/stats').catch(()=>({})),api('/files/search/index/jobs').catch(()=>({items:[]}))]);
     const opts=list(datasets).map(d=>`<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
-    const savedRows=list(saved).map(s=>[esc(s.name),esc(s.dataset_id),`<span class="code">${esc(JSON.stringify(s.query||{}))}</span>`,fmtDate(s.updated_at),btn('删除','geDelSaved('+js(String(s.id))+')','sm danger')]);
+    const savedRows=list(saved).map(s=>[esc(s.name),esc(s.dataset_id),geQuerySummary(s.query),fmtDate(s.updated_at),btn('删除','geDelSaved('+js(String(s.id))+')','sm danger')]);
     const jobRows=list(jobs).map(j=>[esc(j.id),esc(j.dataset_id),stateTag(j.state),esc(j.scanned||0),fmtDate(j.created_at)]);
     const html=section('文件搜索（文件名 / 内容 / 筛选排序）',`<div class="toolbar"><select id="ge-s-ds">${opts}</select><input id="ge-s-q" placeholder="关键词，如 report 或 -tmp" style="min-width:220px"><select id="ge-s-mode"><option value="name">文件名</option><option value="content">内容搜索</option></select><select id="ge-s-sort"><option value="relevance">相关度</option><option value="modified">按修改时间</option><option value="size">按大小</option><option value="name">按名称</option></select><button class="btn sm primary" onclick="geSearch()">搜索</button><button class="btn sm" onclick="geRebuildIndex()">重建索引</button>${btn('保存当前搜索','geSaveSearch()')}</div><div id="ge-search-result"></div>`)+
       section('索引状态与任务',`<p class="sub">已索引条目：${esc(stats.entries??stats.indexed??0)} · 队列任务：${esc(stats.jobs??0)}</p>`+table(['任务 ID','数据集','状态','已扫描','创建时间'],jobRows,'暂无索引任务'))+
@@ -435,8 +619,8 @@
   window.geVerifyBackup = id => run(async()=>{ await api(`/backup/config/${encodeURIComponent(id)}/verify`,{method:'POST',body:{}}); toast('校验完成','ok'); loadGapTab(); });
   window.geDelConfigBackup = id => run(async()=>{ await api('/backup/config/'+encodeURIComponent(id),{method:'DELETE'}); toast('已删除','ok'); loadGapTab(); });
   window.geShowImportPreflight = () => modal('导入配置前检查（仅 Owner）',`<label>备份文件（≤100 MiB，版本不得高于当前系统）</label><input id="ge-imp-file" type="file" accept=".json,.linasbackup,.linasconfig.enc,.enc"><label>备份密码（如导出时启用敏感项加密）</label><input id="ge-imp-pass" type="password"><label>MFA 二次验证：6 位动态码或当前账户密码（已启用 MFA 的 Owner 必填；未启用 MFA 可留空）</label><input id="ge-imp-code" type="password" autocomplete="off" placeholder="6 位动态码 / 当前账户密码"><p class="sub">预检查仅解密到内存并校验完整性，不写入任何配置；结果 10 分钟内有效。通过后需在恢复任务中释放保护并输入 RESTORE CONFIG + Owner 密码应用。</p><div class="form-actions"><button class="btn primary" onclick="geImportPreflight()">上传并检查</button></div>`);
-  window.geImportPreflight = () => run(async()=>{ const f=$('#ge-imp-file')?.files?.[0]; if(!f) throw new Error('请选择备份文件'); if(f.size>100*1024*1024) throw new Error('备份文件超过 100 MiB'); const rv=val('ge-imp-code').trim(); if(rv){ await api('/auth/reverify',{method:'POST',body:/^\d{6}$/.test(rv)?{code:rv}:{password:rv}}); } const b64=await new Promise((res,rej)=>{ const fr=new FileReader(); fr.onload=()=>res(String(fr.result).split(',')[1]||''); fr.onerror=rej; fr.readAsDataURL(f); }); const r=await api('/backup/config/import/preflight',{method:'POST',body:{filename:f.name,content_base64:b64,passphrase:val('ge-imp-pass')||null}}); closeModal(); modal('检查结果',`<div class="kv"><div class="k">来源版本</div><div>${esc(r.preflight?.source_system_version||'—')}</div><div class="k">包含敏感项</div><div>${r.preflight?.include_sensitive?tag('是（将替换凭据与密钥）','warn'):tag('否','ok')}</div><div class="k">表数量</div><div>${(r.preflight?.tables||[]).length}</div><div class="k">有效期至</div><div data-cfg-deadline="${esc(r.expires_at||'')}">${fmtDate(r.expires_at)}</div></div><div class="sub" style="margin-top:8px">${esc((r.preflight?.warnings||[]).join('；'))}</div><pre class="code" style="white-space:pre-wrap;max-height:220px;overflow:auto;margin-top:8px">${esc(JSON.stringify(r.preflight?.tables||[],null,2))}</pre><p class="sub">检查通过未写配置。请在配置恢复任务中释放保护，再点击应用恢复。</p><div class="form-actions"><button class="btn primary" onclick="closeModal();geCfgTick();loadGapTab()">知道了</button></div>`); loadGapTab(); });
-  window.geRestoreProtection = id => run(async()=>{ const r=await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}/protection`); modal('恢复前保护状态',`<pre class="code" style="white-space:pre-wrap">${esc(JSON.stringify(r,null,2))}</pre><label>当前账户密码</label><input id="ge-rp-pass" type="password"><label>确认文本（RELEASE PROTECTION）</label><input id="ge-rp-confirm"><div class="form-actions"><button class="btn danger" onclick="geReleaseProtection(${js(id)})">释放保护</button></div>`); });
+  window.geImportPreflight = () => run(async()=>{ const f=$('#ge-imp-file')?.files?.[0]; if(!f) throw new Error('请选择备份文件'); if(f.size>100*1024*1024) throw new Error('备份文件超过 100 MiB'); const rv=val('ge-imp-code').trim(); if(rv){ await api('/auth/reverify',{method:'POST',body:/^\d{6}$/.test(rv)?{code:rv}:{password:rv}}); } const b64=await new Promise((res,rej)=>{ const fr=new FileReader(); fr.onload=()=>res(String(fr.result).split(',')[1]||''); fr.onerror=rej; fr.readAsDataURL(f); }); const r=await api('/backup/config/import/preflight',{method:'POST',body:{filename:f.name,content_base64:b64,passphrase:val('ge-imp-pass')||null}}); closeModal(); modal('检查结果',`<div class="kv"><div class="k">来源版本</div><div>${esc(r.preflight?.source_system_version||'—')}</div><div class="k">包含敏感项</div><div>${r.preflight?.include_sensitive?tag('是（将替换凭据与密钥）','warn'):tag('否','ok')}</div><div class="k">表数量</div><div>${(r.preflight?.tables||[]).length}</div><div class="k">有效期至</div><div data-cfg-deadline="${esc(r.expires_at||'')}">${fmtDate(r.expires_at)}</div></div><div class="sub" style="margin-top:8px">${esc((r.preflight?.warnings||[]).join('；'))}</div><pre class="code" style="white-space:pre-wrap;max-height:220px;overflow:auto;margin-top:8px">${geViz(r.preflight?.tables||[])}</pre><p class="sub">检查通过未写配置。请在配置恢复任务中释放保护，再点击应用恢复。</p><div class="form-actions"><button class="btn primary" onclick="closeModal();geCfgTick();loadGapTab()">知道了</button></div>`); loadGapTab(); });
+  window.geRestoreProtection = id => run(async()=>{ const r=await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}/protection`); modal('恢复前保护状态',`${geViz(r)}<label>当前账户密码</label><input id="ge-rp-pass" type="password"><label>确认文本（RELEASE PROTECTION）</label><input id="ge-rp-confirm"><div class="form-actions"><button class="btn danger" onclick="geReleaseProtection(${js(id)})">释放保护</button></div>`); });
   window.geReleaseProtection = id => run(async()=>{ await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}/release-protection`,{method:'POST',body:{current_password:val('ge-rp-pass'),confirm:val('ge-rp-confirm')}}); closeModal(); toast('保护已释放','ok'); });
   window.geShowApplyRestore = id => modal('应用配置恢复',`<p class="sub">应用恢复前会创建当前系统配置加密快照；应用后系统会立即重启生效，并进入 <b>10 分钟确认期</b>：重启后请在配置恢复任务中点击“保留新配置”，超时未确认将自动回滚到导入前配置并重启。</p><label>Owner 当前账户密码</label><input id="ge-ap-pass" type="password" autocomplete="current-password"><label>确认文本（请输入 RESTORE CONFIG）</label><input id="ge-ap-confirm" placeholder="RESTORE CONFIG" autocomplete="off"><div class="form-actions"><button class="btn danger" onclick="geApplyRestore(${js(id)})">应用恢复并重启</button><button class="btn" onclick="closeModal()">取消</button></div>`);
   window.geApplyRestore = id => run(async()=>{ const body={current_password:val('ge-ap-pass'),confirm:val('ge-ap-confirm').trim()}; if(!body.current_password) throw new Error('请输入当前账户密码'); if(body.confirm!=='RESTORE CONFIG') throw new Error('确认文本必须为 RESTORE CONFIG'); const r=await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}/apply`,{method:'POST',body}); closeModal(); modal('配置已应用，等待确认',`<p>${tag('已应用','ok')} 新配置已写入，系统${r.reboot_requested?'已请求重启':'重启请求未成功：'+esc(r.reboot_error||'未知原因')}。</p><p><b>确认截止：</b><span data-cfg-deadline="${esc(r.confirm_deadline||'')}">${fmtDate(r.confirm_deadline)}</span>（10 分钟内未点击“保留新配置”将自动回滚并重启）</p><p class="sub">若当前页面因重启断开：重新打开管理台并登录后，进入 控制台 → 系统/运维 → 配置备份 → 配置恢复任务，点击“保留新配置”（需要输入 KEEP NEW CONFIG 与账户密码）。</p><div class="form-actions"><button class="btn primary" onclick="closeModal();loadGapTab()">我知道了</button></div>`); clearInterval(window._GE_CFG_TIMER); window._GE_CFG_TIMER=setInterval(geCfgTick,1000); setTimeout(()=>run(async()=>{ const x=await api(`/backup/config/restore-jobs/${encodeURIComponent(id)}`); window._GE_PENDING_CONFIRM=x; if(x.state==='awaiting_confirmation'){ modal('需要确认保留新配置',`<p>系统重启后需在 10 分钟内确认保留新配置。剩余时间：<b data-cfg-deadline="${esc(x.confirm_deadline||'')}">${fmtDate(x.confirm_deadline)}</b></p><label>Owner 当前账户密码</label><input id="ge-cf-pass" type="password" autocomplete="current-password"><label>确认文本（请输入 KEEP NEW CONFIG）</label><input id="ge-cf-confirm" placeholder="KEEP NEW CONFIG" autocomplete="off"><div class="form-actions"><button class="btn primary" onclick="geConfirmRestore(${js(id)})">保留新配置</button><button class="btn" onclick="closeModal()">稍后处理</button></div>`); geCfgTick(); } }).catch(()=>{}), 1500); loadGapTab(); });
@@ -499,7 +683,7 @@
   window.geAddRoute = () => run(async()=>{ await api('/network/static-routes',{method:'POST',body:{destination:val('ge-rt-dest'),gateway:val('ge-rt-gw'),interface:val('ge-rt-if'),metric:num('ge-rt-metric')||100,enabled:true}}); toast('静态路由已添加并暂存','ok'); loadGapTab(); });
   window.geToggleRoute = (id,en) => run(async()=>{ await api('/network/static-routes/'+encodeURIComponent(id),{method:'PATCH',body:{enabled:en}}); toast('路由状态已更新','ok'); loadGapTab(); });
   window.geDelRoute = id => run(async()=>{ await api('/network/static-routes/'+encodeURIComponent(id),{method:'DELETE'}); toast('路由已删除','ok'); loadGapTab(); });
-  window.geTestFirewall = () => run(async()=>{ const r=await api('/network/firewall/test',{method:'POST',body:{}}); modal('防火墙测试结果',`<pre class="code" style="white-space:pre-wrap">${esc(JSON.stringify(r,null,2))}</pre>`); });
+  window.geTestFirewall = () => run(async()=>{ const r=await api('/network/firewall/test',{method:'POST',body:{}}); geResult('防火墙测试结果', r); });
   window.geAddFw = () => run(async()=>{ await api('/network/firewall',{method:'POST',body:{name:val('ge-fw-name'),action:val('ge-fw-action'),protocol:val('ge-fw-proto'),port_start:val('ge-fw-p1')?num('ge-fw-p1'):null,port_end:val('ge-fw-p2')?num('ge-fw-p2'):null,source:val('ge-fw-src')||'',enabled:true}}); toast('规则已添加并应用','ok'); loadGapTab(); });
   window.geEditFw = (id,x) => modal('编辑防火墙规则',`<label>名称</label><input id="ge-fwe-name" value="${esc(x.name||'')}"><label>动作</label><select id="ge-fwe-action"><option value="accept" ${x.action==='accept'?'selected':''}>允许</option><option value="drop" ${x.action==='drop'?'selected':''}>拒绝</option></select><label>协议</label><select id="ge-fwe-proto"><option value="tcp" ${x.protocol==='tcp'?'selected':''}>tcp</option><option value="udp" ${x.protocol==='udp'?'selected':''}>udp</option><option value="any" ${x.protocol==='any'?'selected':''}>any</option></select><label>端口</label><input id="ge-fwe-p1" value="${esc(x.port_start??'')}"><label>结束端口</label><input id="ge-fwe-p2" value="${esc(x.port_end??'')}"><label>来源 CIDR</label><input id="ge-fwe-src" value="${esc(x.source||'')}"><div class="form-actions"><button class="btn primary" onclick="geSaveFwEdit(${js(id)})">保存</button></div>`);
   window.geSaveFwEdit = id => run(async()=>{ await api('/network/firewall/'+encodeURIComponent(id),{method:'PATCH',body:{name:val('ge-fwe-name'),action:val('ge-fwe-action'),protocol:val('ge-fwe-proto'),port_start:val('ge-fwe-p1')?num('ge-fwe-p1'):null,port_end:val('ge-fwe-p2')?num('ge-fwe-p2'):null,source:val('ge-fwe-src')||''}}); closeModal(); toast('规则已更新','ok'); loadGapTab(); });
@@ -509,7 +693,7 @@
   window.geToggleFw = (id,en) => run(async()=>{ await api('/network/firewall/'+encodeURIComponent(id),{method:'PATCH',body:{enabled:en}}); toast('规则已更新','ok'); loadGapTab(); });
   window.geDelFw = id => run(async()=>{ await api('/network/firewall/'+encodeURIComponent(id),{method:'DELETE'}); toast('规则已删除','ok'); loadGapTab(); });
   window.geAddProxy = () => run(async()=>{ await api('/network/proxies',{method:'POST',body:{hostname:val('ge-px-host'),upstream:val('ge-px-up'),tls:true,enabled:true}}); toast('反向代理已创建','ok'); loadGapTab(); });
-  window.geTestProxy = id => run(async()=>{ const r=await api('/network/proxies/'+encodeURIComponent(id)+'/test',{method:'POST',body:{}}); toast('测试结果：'+JSON.stringify(r),'ok'); loadGapTab(); });
+  window.geTestProxy = id => run(async()=>{ const r=await api('/network/proxies/'+encodeURIComponent(id)+'/test',{method:'POST',body:{}}); toast(r&&r.ok!==false?'测试通过':'测试失败：'+(r&&(r.error||r.message)||'未知错误'), r&&r.ok!==false?'ok':'err'); loadGapTab(); });
   window.geProxyAct = (id,act) => run(async()=>{ await api('/network/proxies/'+encodeURIComponent(id)+'/'+act,{method:'POST',body:{}}); toast('代理状态已更新','ok'); loadGapTab(); });
   window.geDelProxy = id => run(async()=>{ await api('/network/proxies/'+encodeURIComponent(id),{method:'DELETE'}); toast('已删除','ok'); loadGapTab(); });
 
@@ -613,13 +797,13 @@
   window.geRestartDocker = async () => { const c=await uiPrompt({title:'重启 Docker',label:'重启将中断所有容器，输入 RESTART DOCKER 确认',placeholder:'RESTART DOCKER'}); if(c===null) return; if(c!=='RESTART DOCKER'){ toast('确认文本必须为 RESTART DOCKER','err'); return; } run(async()=>{ await api('/containers/runtime/restart',{method:'POST',body:{confirm:c}}); toast('Docker 已重启','ok'); loadGapTab(); }); };
   window.geCleanupRuntime = () => modal('清理容器运行时',`<label>清理项</label><select id="ge-clean-targets" multiple size="4" style="height:auto"><option>containers</option><option>dangling_images</option><option>build_cache</option><option>networks</option></select><label>确认文本（输入 CLEANUP）</label><input id="ge-clean-confirm"><div class="form-actions"><button class="btn danger" onclick="geDoCleanup()">执行清理</button></div>`);
   window.geDoCleanup = () => run(async()=>{ const targets=[...($('#ge-clean-targets')?.selectedOptions||[])].map(o=>o.value); await api('/containers/runtime/cleanup',{method:'POST',body:{targets,confirm:val('ge-clean-confirm')}}); closeModal(); toast('清理完成','ok'); loadGapTab(); });
-  window.geRuntimeEvents = () => run(async()=>{ const r=await api('/containers/runtime/events'); modal('Docker 事件',`<pre class="code" style="white-space:pre-wrap;max-height:55vh;overflow:auto">${esc(JSON.stringify(r,null,2))}</pre>`); });
+  window.geRuntimeEvents = () => run(async()=>{ const r=await api('/containers/runtime/events'); geResult('Docker 事件', r); });
   window.geCreateRaw = () => run(async()=>{ const cmd=val('ge-raw-cmd'); await api('/containers/raw',{method:'POST',body:{name:val('ge-raw-name'),image:val('ge-raw-img'),command:cmd?cmd.split(/\s+/):[],env:{},ports:[]}}); toast('原始容器已创建','ok'); loadGapTab(); });
   window.geAddRegistry = () => run(async()=>{ await api('/registries',{method:'POST',body:{registry:val('ge-reg-host'),username:val('ge-reg-user'),password:val('ge-reg-pass'),insecure_http_lan:chk('ge-reg-http')}}); toast('仓库凭据已添加并登录','ok'); loadGapTab(); });
-  window.geTestRegistry = id => run(async()=>{ const r=await api(`/registries/${encodeURIComponent(id)}/test`,{method:'POST',body:{}}); toast('测试成功：'+JSON.stringify(r),'ok'); loadGapTab(); });
+  window.geTestRegistry = id => run(async()=>{ const r=await api(`/registries/${encodeURIComponent(id)}/test`,{method:'POST',body:{}}); toast(r&&r.ok!==false?'仓库凭据验证通过':'验证失败：'+(r&&(r.error||r.message)||'未知错误'), r&&r.ok!==false?'ok':'err'); loadGapTab(); });
   window.geDelRegistry = id => run(async()=>{ await api('/registries/'+encodeURIComponent(id),{method:'DELETE'}); toast('凭据已删除并登出','ok'); loadGapTab(); });
   window.geRetag = () => run(async()=>{ await api('/images/retag',{method:'POST',body:{from:val('ge-retag-from'),to:val('ge-retag-to')}}); toast('镜像已重打标签','ok'); });
-  window.geDangling = dry => run(async()=>{ const r=await api('/images/dangling',{method:dry?'GET':'POST',body:dry?undefined:{dry_run:false}}); modal(dry?'悬空镜像筛查':'清理结果',`<pre class="code" style="white-space:pre-wrap">${esc(JSON.stringify(r,null,2))}</pre>`); if(!dry) loadGapTab(); });
+  window.geDangling = dry => run(async()=>{ const r=await api('/images/dangling',{method:dry?'GET':'POST',body:dry?undefined:{dry_run:false}}); geResult(dry?'悬空镜像筛查':'清理结果', r); if(!dry) loadGapTab(); });
   window.geEditDlPolicy = () => run(async()=>{ const [r, ds] = await Promise.all([api('/downloads/policy'), api('/files/datasets').catch(()=>({items:[]}))]); const d=r.downloads||r.policy||r||{}; modal('下载服务策略', `${geDlFormHtml(d, list(ds))}<div class="form-actions"><button class="btn primary" onclick="geSaveDlPolicy()">保存策略</button></div>`); });
   window.geSaveDlPolicy = () => run(async()=>{ const d=geReadDownloadsForm(); await api('/downloads/policy',{method:'PUT',body:d}); closeModal(); toast('下载策略已保存','ok'); loadGapTab(); });
   window.geDlService = act => run(async()=>{ await api('/downloads/service',{method:'POST',body:{confirm:act}}); toast('下载服务已更新','ok'); loadGapTab(); });
@@ -764,11 +948,11 @@
   window.geCreateWindow = () => run(async()=>{ const start=new Date(val('ge-mw-start')), end=new Date(val('ge-mw-end')); if(isNaN(start)||isNaN(end)) throw new Error('请填写开始与结束时间'); const r=await api('/system/maintenance/windows',{method:'POST',body:{name:val('ge-mw-name'),start_at:start.toISOString(),end_at:end.toISOString(),scope:val('ge-mw-scope'),reason:val('ge-mw-reason')}}); toast('维护窗口已创建'+(r.warnings?.length?'（'+r.warnings.join('；')+'）':''),'ok'); loadGapTab(); });
   window.geCancelWindow = (id,name) => run(async()=>{ if(!await uiConfirm('取消维护窗口“'+name+'”？外部通知立即恢复，静音期间旧告警不补发。')) return; await api('/system/maintenance/windows/'+encodeURIComponent(id),{method:'DELETE'}); toast('维护窗口已取消','ok'); loadGapTab(); });
   window.geEmergencyMute = async () => { const reason=await uiPrompt({title:'紧急静音',label:'静音原因（1–128 字符）',placeholder:'例如：机柜维护',maxlength:128,hint:'将静音全部常规告警 60 分钟，到期自动恢复'}); if(reason===null) return; run(async()=>{ await api('/system/maintenance/emergency-mute',{method:'POST',body:{reason}}); toast('已紧急静音 60 分钟','ok'); loadGapTab(); }); };
-  window.geStartWs = () => { try{ if(window._geWs) window._geWs.close(); const proto=location.protocol==='https:'?'wss://':'ws://'; const ws=new WebSocket(proto+location.host+'/api/v1/ws/monitor'); window._geWs=ws; const st=$('#ge-ws-state'); if(st) st.textContent='WebSocket 连接中…'; ws.onopen=()=>{ if(st) st.textContent='WebSocket 已连接（实时推送，2 秒间隔）'; }; ws.onmessage=ev=>{ try{ const d=JSON.parse(ev.data); const box=$('#ge-ws-box'); if(box) box.innerHTML=`<div class="kv"><div class="k">时间</div><div>${fmtDate(d.at||new Date().toISOString())}</div><div class="k">负载</div><div>${esc(JSON.stringify(d.load||{}))}</div><div class="k">内存</div><div>${esc(JSON.stringify(d.memory||d.mem||{}))}</div><div class="k">运行时间</div><div>${fmtUptime(d.uptime_seconds||d.uptime||0)}</div><div class="k">活动告警</div><div>${esc(d.active_alerts??'-')}</div></div>`; }catch(_){ const box=$('#ge-ws-box'); if(box) box.textContent=ev.data; } }; ws.onerror=()=>{ if(st) st.textContent='WebSocket 连接失败，已启用 10 秒轮询回退'; geWsPollFallback(); }; ws.onclose=()=>{ if(st&&st.textContent.includes('已连接')) st.textContent='WebSocket 已断开'; }; }catch(e){ showErr(e); } };
+  window.geStartWs = () => { try{ if(window._geWs) window._geWs.close(); const proto=location.protocol==='https:'?'wss://':'ws://'; const ws=new WebSocket(proto+location.host+'/api/v1/ws/monitor'); window._geWs=ws; const st=$('#ge-ws-state'); if(st) st.textContent='WebSocket 连接中…'; ws.onopen=()=>{ if(st) st.textContent='WebSocket 已连接（实时推送，2 秒间隔）'; }; ws.onmessage=ev=>{ try{ const d=JSON.parse(ev.data); const box=$('#ge-ws-box'); if(box) box.innerHTML=`<div class="kv"><div class="k">时间</div><div>${fmtDate(d.at||new Date().toISOString())}</div><div class="k">负载</div><div>${geLoadText(d.load)}</div><div class="k">内存</div><div>${geMemText(d.memory||d.mem)}</div><div class="k">运行时间</div><div>${fmtUptime(d.uptime_seconds||d.uptime||0)}</div><div class="k">活动告警</div><div>${esc(d.active_alerts??'-')}</div></div>`; }catch(_){ const box=$('#ge-ws-box'); if(box) box.textContent=ev.data; } }; ws.onerror=()=>{ if(st) st.textContent='WebSocket 连接失败，已启用 10 秒轮询回退'; geWsPollFallback(); }; ws.onclose=()=>{ if(st&&st.textContent.includes('已连接')) st.textContent='WebSocket 已断开'; }; }catch(e){ showErr(e); } };
   window.geStopWs = () => { if(window._geWs){ window._geWs.close(); window._geWs=null; } if(window._geWsTimer){ clearInterval(window._geWsTimer); window._geWsTimer=null; } const st=$('#ge-ws-state'); if(st) st.textContent='WebSocket 已断开'; };
-  window.geWsPollFallback = () => { if(window._geWsTimer) clearInterval(window._geWsTimer); const tick=async()=>{ try{ const d=await api('/dashboard/overview'); const box=$('#ge-ws-box'); if(box) box.innerHTML=`<div class="sub">轮询回退数据（${fmtDate(new Date().toISOString())}）</div><pre class="code" style="white-space:pre-wrap">${esc(JSON.stringify(d,null,2))}</pre>`; }catch(_){} }; tick(); window._geWsTimer=setInterval(tick,10000); };
+  window.geWsPollFallback = () => { if(window._geWsTimer) clearInterval(window._geWsTimer); const tick=async()=>{ try{ const d=await api('/dashboard/overview'); const box=$('#ge-ws-box'); if(box) box.innerHTML=`<div class="sub">轮询回退数据（${fmtDate(new Date().toISOString())}）</div>${geViz(d)}`; }catch(_){} }; tick(); window._geWsTimer=setInterval(tick,10000); };
   window.geExportMetrics = fmt => run(async()=>{ const res=await fetch(`/api/v1/monitor/metrics/export?format=${encodeURIComponent(fmt)}&hours=24`,{credentials:'same-origin'}); if(!res.ok){ const d=await res.json().catch(()=>({})); throw new Error(errText(d)); } const blob=await res.blob(); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='linas-metrics.'+fmt; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1500); toast('指标已导出','ok'); });
-  window.geDownsample = () => run(async()=>{ const r=await api('/monitor/metrics/downsample',{method:'POST',body:{}}); toast('降采样完成：'+JSON.stringify(r),'ok'); });
+  window.geDownsample = () => run(async()=>{ const r=await api('/monitor/metrics/downsample',{method:'POST',body:{}}); toast('降采样完成' + (r&&r.removed!=null?'（清理 '+r.removed+' 条）':''),'ok'); });
   window.geSaveMetricsRetention = () => run(async()=>{ await api('/monitor/metrics/retention',{method:'PUT',body:{raw_days:num('ge-mr-raw'),rollup_days:num('ge-mr-roll')}}); toast('保留策略已保存','ok'); loadGapTab(); });
   window._geEditBuiltin = null;
   window.geEditRule = (id,r) => {
@@ -812,7 +996,7 @@
   window.geRunShellTask = id => run(async()=>{ const r=await api(`/system/tasks/${encodeURIComponent(id)}/shell-run`,{method:'POST',body:{}}); toast('任务已启动，运行 ID：'+r.run_id,'ok'); loadGapTab(); });
   window.geTaskRuns = (id,name) => run(async()=>{ const r=await api(`/system/tasks/${encodeURIComponent(id)}/runs`); modal('运行历史 · '+name,table(['运行 ID','状态','开始','结束','输出','操作'],list(r).map(x=>[`<span class="code">${esc((x.id||'').slice(0,12))}</span>`,stateTag(x.state),fmtDate(x.started_at),x.finished_at?fmtDate(x.finished_at):'-',`<pre class="code" style="white-space:pre-wrap;max-height:120px;overflow:auto">${esc((x.output||'').slice(-800))}</pre>`,['running','queued'].includes(x.state)?btn('取消','geCancelRun('+js(String(id))+','+js(String(x.id))+')','sm danger'):'']),'暂无运行记录')); });
   window.geCancelRun = (taskId,runId) => run(async()=>{ await api(`/system/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}/cancel`,{method:'POST',body:{}}); toast('运行已取消','ok'); });
-  window.geCleanupOutputs = id => run(async()=>{ const r=await api(`/system/tasks/${encodeURIComponent(id)}/outputs/cleanup`,{method:'POST',body:{confirm:'CLEANUP'}}); toast('已清理输出：'+JSON.stringify(r),'ok'); loadGapTab(); });
+  window.geCleanupOutputs = id => run(async()=>{ const r=await api(`/system/tasks/${encodeURIComponent(id)}/outputs/cleanup`,{method:'POST',body:{confirm:'CLEANUP'}}); toast('已清理输出' + (r&&r.removed!=null?'（'+r.removed+' 项）':''),'ok'); loadGapTab(); });
   window.geToggleFan = async en => { const c=await uiPrompt({title:en?'开启手动风扇控制':'关闭手动风扇控制',label:'输入 FAN CONTROL 确认',placeholder:'FAN CONTROL'}); if(c===null) return; if(c!=='FAN CONTROL'){ toast('确认文本必须为 FAN CONTROL','err'); return; } run(async()=>{ await api('/system/fans/control',{method:'POST',body:{enabled:en,confirm:c}}); toast('风扇控制状态已更新','ok'); loadGapTab(); }); };
   window.geFanCurveRow = (temp=30, duty=20) => `<div class="toolbar ge-fan-row" style="margin:4px 0"><label style="margin:0;min-width:90px">温度 °C</label><input class="ge-fan-temp" type="number" min="30" max="90" value="${E(temp)}" style="max-width:110px"><label style="margin:0;min-width:90px">占空比 %</label><input class="ge-fan-duty" type="number" min="20" max="100" value="${E(duty)}" style="max-width:110px"><button class="btn sm danger" type="button" onclick="this.closest('.ge-fan-row').remove()">移除</button></div>`;
   window.geFanCurveAdd = (temp, duty) => { const box=$('#ge-fan-curve-rows'); if(!box) return; if(box.querySelectorAll('.ge-fan-row').length>=6){ toast('自定义曲线最多 6 个点','warn'); return; } box.insertAdjacentHTML('beforeend', geFanCurveRow(temp??60, duty??70)); };
