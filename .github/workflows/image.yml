@@ -230,12 +230,41 @@ jobs:
             CREATE_FLAGS="--prerelease"
             EDIT_FLAGS="--prerelease"
           fi
+          shopt -s nullglob
+          UPDATE_ASSETS=("${BUNDLE}"/*)
+          if [ ${#UPDATE_ASSETS[@]} -eq 0 ]; then
+            echo "missing update bundle assets in ${BUNDLE}" >&2
+            exit 1
+          fi
+          # 镜像构建不设 2 GiB 上限；GitHub Release 上传接口有单资产 2 GiB 平台硬限制。
+          # 超限时仅改变分发形态：整份 ISO gzip（解压即完整原始 ISO）+ 原始 ISO 分卷；
+          # ISO 内 LIVE.IMG 始终保持未压缩 ext4，安装器无需解压逻辑。
+          ISO_SIZE=$(stat -c %s "${ISO}")
+          ISO_NOTES="$(mktemp)"
+          ISO_RELEASE_ASSETS=("${ISO}.sha256")
+          if [ "${ISO_SIZE}" -lt 2147483648 ]; then
+            ISO_RELEASE_ASSETS=("${ISO}" "${ISO}.sha256")
+            echo "  - 安装 ISO 下载：\`${ISO}\`（原始未压缩）。" > "$ISO_NOTES"
+          else
+            echo "ISO is ${ISO_SIZE} bytes; publishing gzip + raw split parts for GitHub Release asset cap"
+            gzip -1 -c "${ISO}" > "${ISO}.gz"
+            sha256sum "${ISO}.gz" > "${ISO}.gz.sha256"
+            : > "$ISO_NOTES"
+            if [ "$(stat -c %s "${ISO}.gz")" -lt 2147483648 ]; then
+              ISO_RELEASE_ASSETS+=("${ISO}.gz" "${ISO}.gz.sha256")
+              echo "  - 安装 ISO 下载：\`${ISO}.gz\`（解压 \`gzip -d ${ISO}.gz\` 即得完整原始 ISO，校验 \`sha256sum -c ${ISO}.sha256\`）。" >> "$ISO_NOTES"
+            fi
+            split -b 1900m --numeric-suffixes=1 -d --additional-suffix=".part" "${ISO}" "${ISO}.part"
+            ISO_RELEASE_ASSETS+=("${ISO}".part*)
+            echo "  - 原始未压缩 ISO 分卷：\`${ISO}.part*\`（合并 \`cat ${ISO}.part* > ${ISO}\`）；完整未压缩 ISO 亦见 Actions Artifact \`linas-${VERSION}-amd64-installer-iso\`。" >> "$ISO_NOTES"
+          fi
           NOTES="$(mktemp)"
           {
             echo "## LINAS ${VERSION} 镜像、安装介质与在线更新包"
             echo
             echo "- 提交：\`${GITHUB_SHA}\`"
-            echo "- \`${ISO}\`：UEFI 安装 ISO（支持虚拟光驱、U 盘 DD 或 ISO 模式写入；目标盘 ≥ 16GB，数据分区自动吃满剩余空间；关闭 Secure Boot）。"
+            echo "- UEFI 安装 ISO（支持虚拟光驱、U 盘 DD 或 ISO 模式写入；目标盘 ≥ 16GB，数据分区自动吃满剩余空间；关闭 Secure Boot）："
+            cat "$ISO_NOTES"
             echo "- \`${IMG}.img.gz\`：16 GiB 布局压缩系统镜像，可直接写入 ≥16GB 整盘启动。"
             echo "- \`manifest.json\` + \`manifest.sig\`：在线更新签名清单与 Ed25519 签名，更新通道：${LINAS_CHANNEL}。"
             echo "- \`linas-rootfs-${VERSION}.ext4.zst\` / \`linas-a-${VERSION}.efi\` / \`linas-b-${VERSION}.efi\`：在线更新载荷（根文件系统压缩镜像与 A/B 双槽 UKI）。"
@@ -251,13 +280,7 @@ jobs:
           else
             gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" ${CREATE_FLAGS}
           fi
-          shopt -s nullglob
-          UPDATE_ASSETS=("${BUNDLE}"/*)
-          if [ ${#UPDATE_ASSETS[@]} -eq 0 ]; then
-            echo "missing update bundle assets in ${BUNDLE}" >&2
-            exit 1
-          fi
           gh release upload "$TAG" --clobber \
-            "${ISO}" "${ISO}.sha256" \
+            "${ISO_RELEASE_ASSETS[@]}" \
             "${IMG}.img.gz" "${IMG}.img.gz.sha256" "${IMG}.img.sha256" "${IMG}.manifest.txt" \
             "${UPDATE_ASSETS[@]}"
