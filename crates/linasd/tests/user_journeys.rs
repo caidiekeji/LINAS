@@ -7,7 +7,7 @@
 //! - 只走真实 HTTP 契约（`init_app` 出来的 Router + `oneshot`），不 mock 业务层；
 //! - 密码哈希主导的步骤不设性能预算（生产 Argon2 64MiB/3 轮，CI 低成本 8MiB/1 轮，不可比）；
 //! - 依赖 `linasd-priv` 特权服务、宿主未部署的链路按清单 `degrade_on` 降级，不误报为业务回归；
-//! - 每一步都有 45s 墙钟上限：卡住的步骤记为一条可定位的失败，不会把整条旅程拖成整体挂死；
+//! - 每一步都有 120s 墙钟上限：卡住的步骤记为一条可定位的失败，不会把整条旅程拖成整体挂死；
 //! - 性能硬预算来自清单（评审可见），漂移基线来自 `journey_perf_baseline.json`（仅本地比对）。
 
 use axum::{
@@ -30,7 +30,12 @@ const BASELINE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/journey_
 /// 单个步骤的墙钟上限。远高于任何一步的性能预算（最大 2500ms），
 /// 但远低于整个二进制 420s 的 CI 上限：卡住的步骤必须变成一条可定位的失败，
 /// 而不是把整条旅程拖成"整体挂死"。
-const STEP_TIMEOUT_SECS: u64 = 45;
+///
+/// 取 120s 是因为最慢的一步是 J01 的 setup/owner：它会在事务提交后串行同步
+/// POSIX 身份、OS 口令与组定义，三段都要过特权代理。当宿主没有 linasd-priv 时，
+/// 首次调用会等满单次超时（45s），后续调用被快速失败窗口短路，因此该步最坏
+/// 约 45s——120s 留足了 2.7 倍余量，同时仍远低于二进制级 420s 上限。
+const STEP_TIMEOUT_SECS: u64 = 120;
 
 const OWNER_USER: &str = "alice";
 const OWNER_PASS: &str = "Owner-Strong-Pass-2026";

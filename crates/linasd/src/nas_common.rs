@@ -115,6 +115,39 @@ fn priv_conn_cache() -> &'static tokio::sync::Mutex<HashMap<Option<String>, zbus
     PRIV_CONNECTIONS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
+/// 特权代理不可用后的快速失败窗口。
+///
+/// `linasd-priv` 缺席或卡死时，每一次 D-Bus 调用都要等满自身超时（POSIX 同步是 90s）。
+/// 而调用方普遍是"连续多次调用"——创建用户要同步身份、改密码、收敛组，各一次，
+/// 三段串行就是 270s；宿主未部署特权代理时，单个 HTTP 请求会被外部依赖的缺失
+/// 放大成分钟级阻塞，测试更是直接超时。
+///
+/// 因此：一旦调用因"代理不可用/超时"失败，进入冷却窗口；窗口内的后续调用立即
+/// 返回不可用，不再重复等待。任一次调用成功即立刻解除冷却。
+static PRIV_UNAVAILABLE_UNTIL: OnceLock<tokio::sync::Mutex<Option<std::time::Instant>>> =
+    OnceLock::new();
+
+fn priv_unavailable_gate() -> &'static tokio::sync::Mutex<Option<std::time::Instant>> {
+    PRIV_UNAVAILABLE_UNTIL.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+/// 冷却窗口长度：足够覆盖一次"创建用户"这类多段串行调用（乃至整条用例），
+/// 又不至于让恢复后的特权代理长期不可用。
+const PRIV_UNAVAILABLE_COOLDOWN: Duration = Duration::from_secs(300);
+
+async fn priv_agent_cooling_down() -> bool {
+    let guard = priv_unavailable_gate().lock().await;
+    matches!(*guard, Some(until) if until.elapsed() < PRIV_UNAVAILABLE_COOLDOWN)
+}
+
+async fn mark_priv_agent_unavailable() {
+    *priv_unavailable_gate().lock().await = Some(std::time::Instant::now());
+}
+
+async fn clear_priv_agent_unavailable() {
+    *priv_unavailable_gate().lock().await = None;
+}
+
 async fn evict_priv_connection(address: &Option<String>) {
     priv_conn_cache().lock().await.remove(address);
 }
@@ -159,6 +192,11 @@ where
     B: Serialize + zbus::zvariant::DynamicType + Send + Sync,
 {
     let address = bus_address.clone();
+    if priv_agent_cooling_down().await {
+        return Err(PrivCallError::Unavailable(
+            "特权代理近期不可用，已跳过重复等待".into(),
+        ));
+    }
     let fut = async {
         let connection = priv_connection(&address).await?;
         let reply = connection
@@ -185,8 +223,21 @@ where
             .map_err(|e| PrivCallError::Decode(e.to_string()))
     };
     match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
-        Ok(r) => r,
-        Err(_) => Err(PrivCallError::Timeout),
+        Ok(Ok(value)) => {
+            clear_priv_agent_unavailable().await;
+            Ok(value)
+        }
+        Ok(Err(error)) => {
+            // 解码失败说明回复已经回来了，不是代理不可用，不应打开冷却窗口。
+            if !matches!(&error, PrivCallError::Decode(_)) {
+                mark_priv_agent_unavailable().await;
+            }
+            Err(error)
+        }
+        Err(_) => {
+            mark_priv_agent_unavailable().await;
+            Err(PrivCallError::Timeout)
+        }
     }
 }
 
@@ -199,6 +250,11 @@ where
     B: Serialize + zbus::zvariant::DynamicType + Send + Sync,
 {
     let address = bus_address.clone();
+    if priv_agent_cooling_down().await {
+        return Err(PrivCallError::Unavailable(
+            "特权代理近期不可用，已跳过重复等待".into(),
+        ));
+    }
     let fut = async {
         let connection = priv_connection(&address).await?;
         connection
@@ -214,8 +270,18 @@ where
         Ok(())
     };
     match tokio::time::timeout(Duration::from_secs(45), fut).await {
-        Ok(result) => result,
-        Err(_) => Err(PrivCallError::Timeout),
+        Ok(Ok(())) => {
+            clear_priv_agent_unavailable().await;
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            mark_priv_agent_unavailable().await;
+            Err(error)
+        }
+        Err(_) => {
+            mark_priv_agent_unavailable().await;
+            Err(PrivCallError::Timeout)
+        }
     }
 }
 

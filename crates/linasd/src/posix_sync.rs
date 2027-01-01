@@ -122,7 +122,7 @@ async fn call_priv_string(
         &state.config.priv_bus_address,
         method,
         &(req_json,),
-        90,
+        45,
     )
     .await
     .map(|_| ())
