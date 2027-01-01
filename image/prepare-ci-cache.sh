@@ -106,14 +106,12 @@ PY
     dkms build -m zfs -v "${ZFS_VERSION}" -k "${REL}" --force
     copy_ko() {
       local name="$1"
-      local base found=""
-      for base in "/var/lib/dkms/zfs/${ZFS_VERSION}/${REL}/module" \
-                  "/var/lib/dkms/zfs/${ZFS_VERSION}/build/module"; do
-        if [ -d "${base}" ]; then
-          found="$(find "${base}" -type f -name "${name}.ko*" | head -1)"
-          [ -n "${found}" ] && break
-        fi
-      done
+      # DKMS 3.x 产物位于 /var/lib/dkms/zfs/<ver>/<kernel>/<arch>/module/<name>.ko
+      local found=""
+      found="$(find "/var/lib/dkms/zfs/${ZFS_VERSION}/${REL}" -type f -name "${name}.ko*" 2>/dev/null | head -1)"
+      if [ -z "${found}" ]; then
+        found="$(find "/var/lib/dkms/zfs/${ZFS_VERSION}/build" -type f -name "${name}.ko*" 2>/dev/null | head -1)"
+      fi
       if [ -z "${found}" ]; then
         echo "cannot locate ${name}.ko under /var/lib/dkms/zfs/${ZFS_VERSION}" >&2
         find "/var/lib/dkms/zfs/${ZFS_VERSION}" -type f -name "*.ko*" -ls || true
