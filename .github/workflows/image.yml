@@ -62,7 +62,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             e2fsprogs gzip xz-utils zstd curl dpkg-dev python3 python3-pefile python3-cryptography \
-            mtools dosfstools parted openssl
+            mtools dosfstools parted openssl qemu-system-x86 ovmf
 
       - name: Install Python image tooling
         run: python3 -m pip install --no-cache-dir pefile cryptography
@@ -203,6 +203,23 @@ jobs:
               assert actual == expected, f"{name}: {actual} != {expected}"
           print("update bundle verified:", manifest["version"], manifest["root_image_sha256"])
           PY
+
+      - name: UEFI cold boot smoke test (QEMU + OVMF, self-maintained kernel)
+        run: |
+          set -euo pipefail
+          REL="$(python3 -c 'import json;print(json.load(open("image/.cache/linas-kernel/build-info.json"))["release"])')"
+          DISK="${LINAS_BUILD_DIR:-/tmp/linas-image-build}/linas.img"
+          test -f "${DISK}"
+          python3 image/boot_smoke.py --disk "${DISK}" --release "${REL}" \
+            --log image/out/uefi-boot-serial.log --timeout 480
+
+      - name: Upload UEFI boot serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linas-${{ env.LINAS_VERSION }}-uefi-boot-log
+          path: image/out/uefi-boot-serial.log
+          if-no-files-found: ignore
 
       - name: Upload minimal disk image artifact
         uses: actions/upload-artifact@v4
