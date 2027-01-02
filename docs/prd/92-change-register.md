@@ -162,6 +162,8 @@
 - **安装器启动能力防回归**：核对自研内核产物确认安装器所需 `ISO9660_FS`/`VFAT_FS`/`MSDOS_FS`/`BLK_DEV_SR`/`CDROM`/`NLS_*`/`USB_XHCI_HCD`/`USB_EHCI_HCD` 均为内置 `=y`（因此 busybox initrd 只需 14 个外围模块）；新增 `kernel/build.py::INSTALLER_BOOT_SYMBOLS` 与 `verify_installer_boot_symbols()` 在构建期强制这些能力为 `y`/`m`，`image/build.py::select_kernel()` 对缓存内 `config` 再复核一次（缺失即拒绝构建），`prepare-ci-cache.sh` 就绪判据新增 `config`。
 - **发布自愈**：`.github/workflows/image.yml` 发布步骤对 GitHub Release API 的 5xx 增加指数退避重试（`gh_retry`，最多 5 次），并把资产上传改为逐个上传 + `--clobber`，单个大资产失败只重试该资产；2027-01-02 `0.1.0.97`（提交 `58a5f06`）发布成功，latest 资产已切换至自研内核镜像（含 `linas-0.1.0.97-amd64-installer.iso.gz` 与两个分卷）。
 
+- **QEMU/OVMF UEFI 冷启动冒烟验收**（2027-01-02）：新增 `image/boot_smoke.py`（定位 qemu/OVMF 固件、构造 q35+pflash+串口落文件命令、轮询串口日志、致命错误快速失败、超时/退出码兜底）与 11 项单元测试（版本匹配、原厂内核拒绝、无用户态不算通过、panic/根挂载失败/UEFI 失败识别、disk/iso 命令、OVMF 成对校验、假 qemu 进程轮询终止）。`.github/workflows/image.yml` 安装 `qemu-system-x86`/`ovmf`，在镜像校验后冷启动 16 GiB 原始 `linas.img` 并断言 `Linux version 6.12.123-linas1` + systemd 用户态，串口日志作为 artifact 上传。提交 `71c1a04` 运行 53307698800 实测通过（TCG 模式，内核开机 6.3s 进入 systemd），`0.1.0.99` 已发布。
+
 ## 7. 维护规则
 
 1. 任何 PRD 外新增能力必须先在 `00-index.md` 编号反查表中登记或明确标“实验/范围外”；禁止只写代码不更新 PRD。

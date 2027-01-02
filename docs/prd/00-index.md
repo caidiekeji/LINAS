@@ -14,6 +14,7 @@
 
 | 文件 | 角色 | 编号范围 | 何时加载 |
 | --- | --- | --- | --- |
+| v1.11 | 00-index、92、image/*、.github/workflows/image.yml | CI 增加 QEMU/OVMF UEFI 冷启动冒烟验收（`image/boot_smoke.py`），真实冷启动 16 GiB 自研内核镜像并断言内核版本与 systemd 用户态 | 无新增编号 |
 | v1.10 | 00-index、92、kernel/*、image/*、.github/workflows/image.yml | 安装器启动能力防回归（`INSTALLER_BOOT_SYMBOLS` 双重校验 + 缓存 config 就绪判据）；镜像发布步骤对 GitHub 5xx 重试并逐资产上传，0.1.0.97 自研内核镜像已发布至 latest | 无新增编号 |
 | `00-index.md` | 唯一入口、任务路由、编号反查、更新规则 | 无 | 每次任务开始 |
 | `01-conventions.md` | 产品边界、术语、全局规则 G、数据字典 D、能力 Key、校验顺序 | G-01..G-15、D-01..D-55 | 每次任务 |

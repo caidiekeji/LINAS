@@ -92,6 +92,11 @@ python3 kernel/build.py --out kernel/out --jobs "$(nproc)"
 3. `.github/workflows/image.yml` 缓存键纳入 `kernel/**` 指纹，并在构建后断言镜像 manifest 记录的
    `kernel_release` 与 `build-info.json` 一致。
 
+4. `.github/workflows/image.yml` 在镜像构建后执行 `image/boot_smoke.py`：QEMU（q35）+ OVMF 4M 固件
+   headless 冷启动 `/tmp/linas-image-build/linas.img`（virtio 磁盘），从串口日志断言
+   `Linux version 6.12.123-linas1` 与 systemd 用户态（`Reached target` / `Startup finished in`），
+   并识别 kernel panic / 根挂载失败 / UEFI 引导失败等致命错误；串口日志作为 artifact 上传。
+
 尚未覆盖的后续项：
-- 在 QEMU/真机用自研内核 UKI 完成冷启动验收（当前由 CI 完成编译、ZFS 联编与镜像构建校验）；
-- 在线更新从自研内核槽回滚到原厂内核槽的跨版本场景演练（两者 `/lib/modules` 目录已隔离）。
+- 在线更新从自研内核槽回滚到原厂内核槽的跨版本场景演练（两者 `/lib/modules` 目录已隔离）；
+- 安装 ISO（`--iso` 参数已支持）与 Secure Boot 签名 UKI 的 QEMU 启动回归（当前冒烟覆盖未签名 A 槽磁盘镜像）。

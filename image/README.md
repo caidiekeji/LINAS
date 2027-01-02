@@ -150,7 +150,9 @@ python3 image/build.py --profile minimal --layout compact --size-gib 8 --iso
 - 从 `rootfs.ext4` 抽取的 `web/app.js`、`desktop.js`、`style.css`、`desktop.css`、`index.html` 及 `/usr/lib/linas/linasd` 与工作区产物逐字节一致；
 - 本轮新增的个人账户中心（F-80..F-83）、备份与恢复中心（F-90..F-93）、SSE 实时事件及备份取消/恢复/校验报告，已在前一阶段通过临时实例 API 与桌面/移动端浏览器验收。
 
-历史 2026-12-21 的最小镜像曾在 QEMU 5.2 + OVMF 2020.11 中验证 UEFI UKI 引导、systemd 服务、TLS/Nginx 和 D-Bus 提权链路；新镜像的启动与功能回归仍需在整机/QEMU 中重新执行。
+2027-01-02 CI 已自动执行 QEMU/OVMF UEFI 冷启动冒烟验收（`image/boot_smoke.py`，`.github/workflows/image.yml` 步骤「UEFI cold boot smoke test」）：OVMF 4M 固件 + q35 + virtio 磁盘 headless 启动 `/tmp/linas-image-build/linas.img`，串口日志确认自研内核 `Linux version 6.12.123-linas1` 加载并进入 systemd 用户态（`Reached target paths.target - Path Units.` 等），无 panic/根挂载失败；串口日志作为 `linas-<version>-uefi-boot-log` artifact 保留。运行器无 KVM 时自动退回多线程 TCG（本次实测 TCG 下 6.3s 进入 systemd）。Secure Boot 签名 UKI、安装 ISO 冷启动与整机硬件驱动兼容性仍未在此冒烟范围内。
+
+历史 2026-12-21 的最小镜像曾在 QEMU 5.2 + OVMF 2020.11 中验证 UEFI UKI 引导、systemd 服务、TLS/Nginx 和 D-Bus 提权链路。
 
 ## 当前镜像范围与已知限制
 
