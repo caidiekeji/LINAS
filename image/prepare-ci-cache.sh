@@ -22,6 +22,7 @@ if [[ -f "${LINAS_KERNEL_DIR}/vmlinuz-${KERNEL_VERSION}" \
    && -f "${LINAS_KERNEL_DIR}/modules-${KERNEL_VERSION}.tar.gz" \
    && -f "${LINAS_KERNEL_DIR}/initrd.img-${KERNEL_VERSION}" \
    && -f "${LINAS_KERNEL_DIR}/build-info.json" \
+   && -f "${LINAS_KERNEL_DIR}/config" \
    && -f "${ZFS_MODULES_DIR}/zfs.ko" && -f "${ZFS_MODULES_DIR}/spl.ko" ]] \
    && compgen -G "${DEB_CACHE_DIR}/zfsutils-linux_*.deb" >/dev/null \
    && compgen -G "${DEB_CACHE_DIR}/btrfs-progs_*.deb" >/dev/null \

@@ -138,6 +138,42 @@ def ensure_download(url: str, dest: Path, expected_sha256: str | None = None) ->
     os.replace(part, dest)
 
 
+# 安装器 busybox initrd 启动链必需的符号，必须与 kernel/build.py 的 INSTALLER_BOOT_SYMBOLS 一致
+# （image/tests/test_kernel_selection.py 有同步契约测试）。y/m 均可。
+INSTALLER_BOOT_SYMBOLS = (
+    "CONFIG_ISO9660_FS",
+    "CONFIG_BLK_DEV_SR",
+    "CONFIG_CDROM",
+    "CONFIG_VFAT_FS",
+    "CONFIG_MSDOS_FS",
+    "CONFIG_NLS_CODEPAGE_437",
+    "CONFIG_NLS_UTF8",
+    "CONFIG_BLK_DEV_LOOP",
+    "CONFIG_EXT4_FS",
+    "CONFIG_OVERLAY_FS",
+    "CONFIG_BLK_DEV_SD",
+    "CONFIG_SCSI",
+)
+
+
+def verify_linas_kernel_config(config_path: Path) -> None:
+    """在镜像构建期复核自研内核 .config 具备安装器启动必需能力，避免缓存了残缺内核。"""
+    values: dict[str, str] = {}
+    for raw in config_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if line.startswith("# CONFIG_") and line.endswith(" is not set"):
+            values[line.split()[1]] = "n"
+        elif line.startswith("CONFIG_") and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    missing = [f"{sym}={values.get(sym, 'n')}" for sym in INSTALLER_BOOT_SYMBOLS
+               if values.get(sym) not in ("y", "m")]
+    if missing:
+        raise RuntimeError(
+            "自研内核缺少安装器启动必需符号：" + ", ".join(missing)
+            + "。请重新运行 image/prepare-ci-cache.sh 生成完整内核缓存，或临时使用 --kernel debian。")
+
+
 def select_kernel(mode: str) -> None:
     """选择镜像使用的内核：linas（自研，默认）或 debian（原厂回退）。"""
     global KERNEL_MODE, KERNEL_VERSION, ZFS_MODULES, LINAS_KERNEL_INFO
@@ -162,12 +198,14 @@ def select_kernel(mode: str) -> None:
         LINAS_KERNEL_CACHE / f"vmlinuz-{release}",
         LINAS_KERNEL_CACHE / f"modules-{release}.tar.gz",
         LINAS_KERNEL_CACHE / f"initrd.img-{release}",
+        LINAS_KERNEL_CACHE / "config",
     ]
     missing = [str(p) for p in required if not p.is_file() or p.stat().st_size == 0]
     if missing:
         raise RuntimeError(
             "自研内核缓存不完整，缺少：" + ", ".join(missing)
             + "。请重新运行 image/prepare-ci-cache.sh，或临时使用 --kernel debian。")
+    verify_linas_kernel_config(LINAS_KERNEL_CACHE / "config")
     KERNEL_MODE = "linas"
     KERNEL_VERSION = release
     LINAS_KERNEL_INFO = info

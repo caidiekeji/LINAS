@@ -171,6 +171,26 @@ class KernelProjectStaticTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_verify_installer_boot_symbols(self):
+        tmp = Path(tempfile.mkdtemp())
+        cfg = tmp / ".config"
+        try:
+            good = "".join(f"{sym}=y\n" for sym in kb.INSTALLER_BOOT_SYMBOLS)
+            cfg.write_text(good, encoding="utf-8")
+            self.assertEqual(kb.verify_installer_boot_symbols(cfg), [])
+            # m 同样满足（模块由安装器 initrd 按 modules.dep 自动收集）
+            cfg.write_text(good.replace("CONFIG_EXT4_FS=y", "CONFIG_EXT4_FS=m"), encoding="utf-8")
+            self.assertEqual(kb.verify_installer_boot_symbols(cfg), [])
+            # 被关掉（n）必须能被检出，并说明缺失符号
+            cfg.write_text(good.replace("CONFIG_ISO9660_FS=y", "# CONFIG_ISO9660_FS is not set\n")
+                           .replace("CONFIG_VFAT_FS=y\n", ""), encoding="utf-8")
+            missing = kb.verify_installer_boot_symbols(cfg)
+            self.assertEqual(len(missing), 2, missing)
+            self.assertTrue(any("CONFIG_ISO9660_FS" in m for m in missing))
+            self.assertTrue(any("CONFIG_VFAT_FS" in m for m in missing))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_package_modules_resolves_relative_out_and_strips_links(self):
         tmp = Path(tempfile.mkdtemp()).resolve()
         old_cwd = os.getcwd()

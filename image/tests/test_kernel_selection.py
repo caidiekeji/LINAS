@@ -31,7 +31,8 @@ def load_build(tmp: str):
     return mod
 
 
-def make_cache(root: Path, *, with_initrd: bool = True) -> Path:
+def make_cache(root: Path, *, with_initrd: bool = True, with_config: bool = True,
+               boot_symbols_on: bool = True) -> Path:
     cache = root / "linas-kernel"
     cache.mkdir(parents=True, exist_ok=True)
     (cache / "build-info.json").write_text(json.dumps({"release": RELEASE}), encoding="utf-8")
@@ -39,6 +40,17 @@ def make_cache(root: Path, *, with_initrd: bool = True) -> Path:
     (cache / f"modules-{RELEASE}.tar.gz").write_bytes(b"modules")
     if with_initrd:
         (cache / f"initrd.img-{RELEASE}").write_bytes(b"initrd")
+    if with_config:
+        symbols = [
+            "CONFIG_ISO9660_FS", "CONFIG_BLK_DEV_SR", "CONFIG_CDROM", "CONFIG_VFAT_FS",
+            "CONFIG_MSDOS_FS", "CONFIG_NLS_CODEPAGE_437", "CONFIG_NLS_UTF8",
+            "CONFIG_BLK_DEV_LOOP", "CONFIG_EXT4_FS", "CONFIG_OVERLAY_FS",
+            "CONFIG_BLK_DEV_SD", "CONFIG_SCSI",
+        ]
+        lines = [f"{s}=y" for s in symbols]
+        if not boot_symbols_on:
+            lines = [f"{s}=y" for s in symbols[1:]] + ["# CONFIG_ISO9660_FS is not set"]
+        (cache / "config").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return cache
 
 
@@ -78,6 +90,33 @@ class KernelSelectionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             self.build.select_kernel("linas")
         self.assertIn("initrd.img", str(ctx.exception))
+
+    def test_linas_requires_kernel_config_in_cache(self):
+        cache = make_cache(self.tmp, with_config=False)
+        self.build.LINAS_KERNEL_CACHE = cache
+        with self.assertRaises(RuntimeError) as ctx:
+            self.build.select_kernel("linas")
+        self.assertIn("config", str(ctx.exception))
+
+    def test_linas_rejects_kernel_without_installer_boot_capabilities(self):
+        cache = make_cache(self.tmp, boot_symbols_on=False)
+        self.build.LINAS_KERNEL_CACHE = cache
+        with self.assertRaises(RuntimeError) as ctx:
+            self.build.select_kernel("linas")
+        msg = str(ctx.exception)
+        self.assertIn("CONFIG_ISO9660_FS", msg)
+        self.assertIn("prepare-ci-cache.sh", msg)
+
+    def test_installer_boot_symbol_list_matches_kernel_builder(self):
+        import importlib.machinery as machinery
+        import importlib.util as util
+
+        loader = machinery.SourceFileLoader("linas_kernel_build_for_sync", str(ROOT / "kernel" / "build.py"))
+        spec = util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        kb = util.module_from_spec(spec)
+        loader.exec_module(kb)
+        self.assertEqual(tuple(kb.INSTALLER_BOOT_SYMBOLS.keys()), tuple(self.build.INSTALLER_BOOT_SYMBOLS))
 
     def test_debian_fallback_uses_stock_kernel_paths(self):
         self.build.LINAS_KERNEL_CACHE = make_cache(self.tmp)

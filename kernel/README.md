@@ -87,6 +87,8 @@ python3 kernel/build.py --out kernel/out --jobs "$(nproc)"
    `.uname` 等于自研 release）、完整模块树与 ZFS 模块注入 rootfs `/usr/lib/modules/<release>/`、
    安装器 busybox initrd 从自研模块树提取 `ext4/overlay/loop/ahci/virtio/nvme` 等模块、
    磁盘 manifest 写入 `kernel_mode=linas` 与 `kernel_release=<release>`。
+   缓存中的 `.config` 会按 `INSTALLER_BOOT_SYMBOLS`（iso9660/vfat/cdrom/sr_mod/loop/ext4/overlay 等
+   安装器启动必需能力）复核，`kernel/build.py` 构建期与 `image/build.py` 选核期各校验一次，缺失直接失败。
 3. `.github/workflows/image.yml` 缓存键纳入 `kernel/**` 指纹，并在构建后断言镜像 manifest 记录的
    `kernel_release` 与 `build-info.json` 一致。
 

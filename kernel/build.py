@@ -154,6 +154,35 @@ def parse_config_values(config_path: Path) -> dict[str, str]:
     return values
 
 
+# 安装器（busybox initrd）启动链必需的内核能力。这些符号不写在 fragment 里、继承自
+# x86_64 defconfig，一旦上游 defconfig 或 fragment 改动把它们关掉，安装介质将无法挂载
+# 且 CI 的静态校验发现不了（只能等真机/虚拟机安装时黑屏）。因此构建期强制校验。
+INSTALLER_BOOT_SYMBOLS = {
+    "CONFIG_ISO9660_FS": "挂载安装 ISO（iso9660）",
+    "CONFIG_BLK_DEV_SR": "识别光驱 /dev/sr*",
+    "CONFIG_CDROM": "光驱通用层",
+    "CONFIG_VFAT_FS": "挂载 FAT 安装 U 盘",
+    "CONFIG_MSDOS_FS": "FAT 基础支持",
+    "CONFIG_NLS_CODEPAGE_437": "FAT 短文件名代码页",
+    "CONFIG_NLS_UTF8": "FAT/ISO 长文件名",
+    "CONFIG_BLK_DEV_LOOP": "losetup 挂载 LIVE.IMG",
+    "CONFIG_EXT4_FS": "挂载 LIVE.IMG（ext4）",
+    "CONFIG_OVERLAY_FS": "overlay 合并根文件系统",
+    "CONFIG_BLK_DEV_SD": "SATA/USB 磁盘设备",
+    "CONFIG_SCSI": "SCSI 子系统",
+}
+
+
+def verify_installer_boot_symbols(config_path: Path) -> list[str]:
+    """返回最终 .config 中缺失/未启用的安装器启动必需符号（y 或 m 均可）。"""
+    values = parse_config_values(config_path)
+    missing: list[str] = []
+    for sym, why in INSTALLER_BOOT_SYMBOLS.items():
+        if values.get(sym) not in ("y", "m"):
+            missing.append(f"{sym}={values.get(sym, 'n')}（{why}）")
+    return missing
+
+
 def verify_fragment_symbols(config_path: Path, fragment: Path) -> list[str]:
     """校验 fragment 中每个 CONFIG_ 符号都进入最终 .config 且确实生效。
 
@@ -208,6 +237,9 @@ def build_config(source_dir: Path, fragment: Path = CONFIG_FRAGMENT) -> None:
     run_cmd(["bash", str(merge), "-m", str(source_dir / ".config"), str(fragment)], cwd=source_dir)
     run_cmd(["make", "olddefconfig"], cwd=source_dir)
     verify_fragment_symbols(source_dir / ".config", fragment)
+    missing_boot = verify_installer_boot_symbols(source_dir / ".config")
+    if missing_boot:
+        raise RuntimeError("内核缺少安装器启动必需能力（会被编成 n/不存在）：" + "; ".join(missing_boot))
 
 
 def kernel_release(source_dir: Path) -> str:
